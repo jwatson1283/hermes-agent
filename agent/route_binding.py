@@ -96,6 +96,7 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
     from hermes_cli.fallback_config import resolve_entry_api_key
     agent._explicit_route_api_key = resolve_entry_api_key(entry) or None
     agent._explicit_route_entry = entry  # its key_env is re-read on refresh, so a rotated key follows
+    old_requested_provider = getattr(agent, "requested_provider", "")
     # Clear the per-config context_length override so the new model's own context window is
     # resolved instead of the previous model's stale value (#22387).
     agent._config_context_length = None
@@ -125,7 +126,7 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
     agent._ensure_lmstudio_runtime_loaded()  # LM Studio: preload before probing context length
     _update_fallback_context_compressor(agent)
     _reresolve_fallback_reasoning_config(agent)
-    _rescope_fallback_extra_body(agent, old_model, old_provider, old_base_url)
+    _rescope_fallback_extra_body(agent, old_model, old_provider, old_base_url, old_requested_provider)
     if commit_pool_choice and choice is not None:
         choice.commit()
     return old_model, old_provider
