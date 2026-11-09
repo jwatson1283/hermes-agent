@@ -515,6 +515,8 @@ Alongside interactive login, `DashboardAuthProvider` supports **non-interactive,
 
 The bundled **drain** provider (`plugins/dashboard_auth/drain`) uses this mechanism: `HERMES_DASHBOARD_DRAIN_SECRET` enables constant-time bearer auth for `/api/gateway/drain`. It fails closed if the secret is shorter than the entropy minimum (< 256 bits) and is a no-op when unset. Tuning knobs (`scope`, `min_secret_chars`) live under `dashboard.drain_auth` in `config.yaml`.
 
+For machine endpoints, bind exact plugin HTTP paths to the same plugin's registered provider and required scopes with `ctx.register_dashboard_token_route()` (see [Provider-bound dashboard token routes](../../developer-guide/plugins/index.md#provider-bound-dashboard-token-routes)). The binding pins that plugin's provider object; a same-named global replacement gets audited 401 `token_provider_replaced`, not permission to verify the route. Dashboard sessions and Desktop native tickets alone cannot authorize it (401); insufficient scopes return 403. A provider with bound policies is not consulted on other token routes, and bindings are HTTP-only (WebSocket paths need their own authentication).
+
 ## Peer passes (`/api/peer`)
 
 A provider can accept **peer passes** (`supports_peer_pass = True` + `verify_peer_pass(token=...)`): short-lived tokens minted for one agent that let another Hermes agent call this agent's API server through the gateway listener without holding `API_SERVER_KEY`:
