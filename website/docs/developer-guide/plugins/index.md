@@ -395,7 +395,7 @@ They follow the `hermes_state` window: supported through v0.26 and removed no ea
 
 #### Moved modules kept for pinned catalog plugins
 
-Some internal modules moved to the package that owns their work. Pinned catalog plugins import them by their old module name, so each old name below stays importable and gives the same module object as the new one:
+Some internal modules moved to the package that owns their work. Pinned catalog plugins import them by their old module name, so each old name below stays importable inside a Hermes process and gives the same module object as the new one:
 
 | Old module | Module now |
 |---|---|
@@ -460,6 +460,21 @@ Some names moved out of a module that stays. Pinned catalog plugins import them 
 | `handle_function_call` | `model_tools` | `tools.calls` |
 
 These modules are internal under both names: neither is on the published plugin API, and a name inside one can change in any release. The old module and name spellings follow the same window: supported through v0.26 and removed no earlier than v0.27.0. No other moved name is carried.
+
+That window holds inside a Hermes process: the compatibility finder (`hermes_agent/compat`) is installed when `hermes_bootstrap` runs at startup, and it serves each old name above as the same module object as the new one. A process that never imports `hermes_bootstrap` — a plugin's own `pytest` run, for example — gets no such alias and must import the current name.
+
+#### Detect dangerous commands the way the terminal tool does
+
+A plugin that brokers a shell command — a heavy-work runner, a device executor — has to decide which commands to escalate. Import the detector `terminal` itself uses instead of re-deriving the rules, which drift from the allowlist as soon as they are copied:
+
+```python
+from approval.detection.patterns import detect_dangerous_command, detect_hardline_command
+
+dangerous, pattern_key, description = detect_dangerous_command(command)  # (False, None, None) when clean
+hardline, reason = detect_hardline_command(command)                      # never bypassable, even in YOLO
+```
+
+Both are on the [public plugin API](public-api.md). `detect_dangerous_command` returns the first matching rule's key, so a `pre_tool_call` hook can name the rule it escalated on instead of escalating every command.
 
 #### Core PRs that break a pinned catalog plugin
 

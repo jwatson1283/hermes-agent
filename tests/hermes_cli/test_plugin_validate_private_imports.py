@@ -323,3 +323,15 @@ def test_a_published_module_moved_under_hermes_agent_is_public_in_every_spelling
     )})
 
     assert _private_warnings(validate_plugin_dir(plugin)) == []
+
+
+def test_the_approval_detector_is_public_in_both_spellings(tmp_path):
+    """A plugin that escalates dangerous shell commands imports the detector ``terminal`` uses, by the
+    current name or the old one (a MOVES key folds it into the current module), and neither spelling
+    is a private import."""
+    plugin = _plugin(tmp_path / "detector", {"detect.py": (
+        "from approval.detection.patterns import detect_dangerous_command, detect_hardline_command\n"
+        "from tools.approval_detection import detect_dangerous_command as old_detector\n"
+    )})
+
+    assert _private_warnings(validate_plugin_dir(plugin)) == []

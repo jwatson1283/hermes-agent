@@ -43,3 +43,24 @@ def test_the_plugin_title_constants_are_the_values_the_store_writes():
 
     assert (hermes_state_common.TITLE_SOURCE_DERIVED, hermes_state_common.TITLE_SOURCE_LLM) == (
         store.TITLE_SOURCE_DERIVED, store.TITLE_SOURCE_LLM)
+
+
+def test_the_old_approval_detector_name_serves_a_working_detector(monkeypatch):
+    """The alias must serve behaviour, not merely an import.
+
+    A command-brokering plugin that cannot load the detector falls back to escalating *every*
+    command, so an import-only assertion cannot tell a working detector from a dead one. The old
+    name must give the same callable, and that callable must still name the rule it matched.
+    """
+    old = "tools.approval_detection"
+    for name in [n for n in sys.modules if n == old or n.startswith(f"{old}.")]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setattr(sys, "meta_path", [Finder(MOVES), *(f for f in sys.meta_path if not isinstance(f, Finder))])
+
+    from tools.approval_detection import detect_dangerous_command as from_old
+    from approval.detection.patterns import detect_dangerous_command as current
+
+    assert from_old is current
+    assert from_old("npm test") == (False, None, None)
+    is_dangerous, pattern_key, _description = from_old("rm -rf " + "/")
+    assert is_dangerous and pattern_key == "delete in root path", (is_dangerous, pattern_key)
