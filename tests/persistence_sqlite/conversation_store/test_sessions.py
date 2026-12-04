@@ -238,7 +238,9 @@ def test_updated_desc_puts_recent_activity_first(store: Any, seed: Any) -> None:
 
 
 @pytest.mark.parametrize("order", ["started_desc", "started_asc", "updated_desc"])
-def test_paging_windows_are_contiguous_and_disjoint(store: Any, seed: Any, order: str) -> None:
+def test_paging_windows_are_contiguous_and_disjoint(
+    store: Any, seed: Any, order: str
+) -> None:
     """Every ``(limit, offset)`` page must be the slice of the full listing it claims to be.
 
     This is the regression that matters: an ascending page used to be cut from the wrong end of the window, so
@@ -410,8 +412,12 @@ def test_search_honours_limit_and_offset(store: Any, seed: Any) -> None:
         seed(name, "hello")
 
     assert len(store.search_sessions("needle")) == 3
-    assert store.search_sessions("needle", limit=1) == store.search_sessions("needle")[:1]
-    assert store.search_sessions("needle", offset=1) == store.search_sessions("needle")[1:]
+    assert (
+        store.search_sessions("needle", limit=1) == store.search_sessions("needle")[:1]
+    )
+    assert (
+        store.search_sessions("needle", offset=1) == store.search_sessions("needle")[1:]
+    )
 
 
 def test_an_empty_search_is_empty(store: Any, seed: Any) -> None:

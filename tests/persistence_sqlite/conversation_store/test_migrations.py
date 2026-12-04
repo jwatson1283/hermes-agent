@@ -51,7 +51,12 @@ def _columns(db_path: Path, table: str) -> set[str]:
 def _indexes(db_path: Path) -> set[str]:
     connection = _connect(db_path)
     try:
-        return {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+        return {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'"
+            )
+        }
     finally:
         connection.close()
 
@@ -91,7 +96,9 @@ def _droppable_session_column(db_path: Path) -> str:
         if column == "id" or re.search(rf"\b{re.escape(column)}\b", dependants):
             continue
         return column
-    raise AssertionError("no droppable column on sessions; the migration test needs a new subject column")
+    raise AssertionError(
+        "no droppable column on sessions; the migration test needs a new subject column"
+    )
 
 
 def _seed_and_downgrade(store_home: Path) -> tuple[Path, str, str]:
@@ -100,7 +107,9 @@ def _seed_and_downgrade(store_home: Path) -> tuple[Path, str, str]:
     db_path = store_home / "state.db"
     handle = open_conversation_store(db_path)
     try:
-        handle.create_session("old-session", "cli", title="Old Session", model="test-model")
+        handle.create_session(
+            "old-session", "cli", title="Old Session", model="test-model"
+        )
         handle.append_messages(
             "old-session",
             [{"role": "user", "content": text} for text in _TRANSCRIPT],
@@ -118,7 +127,9 @@ def _seed_and_downgrade(store_home: Path) -> tuple[Path, str, str]:
     return db_path, column, "idx_messages_session_active"
 
 
-def test_a_writable_open_brings_an_older_file_up_to_the_build_version(store_home: Path) -> None:
+def test_a_writable_open_brings_an_older_file_up_to_the_build_version(
+    store_home: Path,
+) -> None:
     db_path, column, index = _seed_and_downgrade(store_home)
     assert _version(db_path) == SCHEMA_VERSION - _VERSIONS_BEHIND
     assert column not in _columns(db_path, "sessions")
@@ -129,8 +140,12 @@ def test_a_writable_open_brings_an_older_file_up_to_the_build_version(store_home
     finally:
         handle.close()
 
-    assert _version(db_path) == SCHEMA_VERSION, "a writable open must leave the file stamped at the build version"
-    assert column in _columns(db_path, "sessions"), "the declared column must be reconciled back"
+    assert _version(db_path) == SCHEMA_VERSION, (
+        "a writable open must leave the file stamped at the build version"
+    )
+    assert column in _columns(db_path, "sessions"), (
+        "the declared column must be reconciled back"
+    )
     assert index in _indexes(db_path), "the declared index must be reconciled back"
 
 
@@ -151,7 +166,9 @@ def test_migrating_an_older_file_preserves_its_transcript(store_home: Path) -> N
     # A second open is the upgrade path a caller actually hits: the file is already current, so this must be a no-op.
     reopened = open_conversation_store(db_path)
     try:
-        assert [row["content"] for row in reopened.get_messages("old-session")] == _TRANSCRIPT
+        assert [
+            row["content"] for row in reopened.get_messages("old-session")
+        ] == _TRANSCRIPT
         assert reopened.message_count("old-session") == before_count == len(_TRANSCRIPT)
         assert reopened.conversation_revision("old-session") == before_revision
         after_session = reopened.get_session("old-session")
@@ -174,13 +191,17 @@ def test_a_read_only_open_leaves_an_older_file_unmigrated(store_home: Path) -> N
     reader = open_conversation_store(db_path, read_only=True)
     try:
         # Reads still work on the un-migrated file: the columns and indexes a query needs are all still there.
-        assert [row["content"] for row in reader.get_messages("old-session")] == _TRANSCRIPT
+        assert [
+            row["content"] for row in reader.get_messages("old-session")
+        ] == _TRANSCRIPT
         assert reader.schema_version() == old_version
     finally:
         reader.close()
 
     assert _version(db_path) == old_version, "the reader stamped the file"
-    assert column not in _columns(db_path, "sessions"), "the reader reconciled the schema"
+    assert column not in _columns(db_path, "sessions"), (
+        "the reader reconciled the schema"
+    )
     assert index not in _indexes(db_path), "the reader rebuilt an index"
 
 
@@ -191,7 +212,9 @@ def test_a_file_from_a_newer_build_is_not_stamped_down(store_home: Path) -> None
     handle = open_conversation_store(db_path)
     try:
         handle.create_session("future", "cli")
-        handle.append_message("future", {"role": "user", "content": "written by a newer release"})
+        handle.append_message(
+            "future", {"role": "user", "content": "written by a newer release"}
+        )
     finally:
         handle.close()
 
@@ -200,11 +223,15 @@ def test_a_file_from_a_newer_build_is_not_stamped_down(store_home: Path) -> None
 
     reopened = open_conversation_store(db_path)
     try:
-        assert reopened.schema_version() == future_version, "the older build stamped a newer file down"
+        assert reopened.schema_version() == future_version, (
+            "the older build stamped a newer file down"
+        )
         health = reopened.health()
         assert health.schema_version == future_version
         assert health.ok is True, "an unknown-but-sound file is still readable"
-        assert [row["content"] for row in reopened.get_messages("future")] == ["written by a newer release"]
+        assert [row["content"] for row in reopened.get_messages("future")] == [
+            "written by a newer release"
+        ]
     finally:
         reopened.close()
 
@@ -217,7 +244,9 @@ def test_health_reports_the_version_the_file_records(store_home: Path) -> None:
     db_path = store_home / "state.db"
     handle = open_conversation_store(db_path)
     try:
-        assert handle.health().schema_version == SCHEMA_VERSION == handle.schema_version()
+        assert (
+            handle.health().schema_version == SCHEMA_VERSION == handle.schema_version()
+        )
     finally:
         handle.close()
 
@@ -231,7 +260,9 @@ def test_health_reports_the_version_the_file_records(store_home: Path) -> None:
         stale.close()
 
 
-def test_a_missing_version_row_is_repaired_without_losing_rows(store_home: Path) -> None:
+def test_a_missing_version_row_is_repaired_without_losing_rows(
+    store_home: Path,
+) -> None:
     """A store whose ``schema_version`` row was lost (an interrupted build, a hand-repaired file) still opens."""
 
     db_path = store_home / "state.db"
@@ -248,7 +279,9 @@ def test_a_missing_version_row_is_repaired_without_losing_rows(store_home: Path)
     recovered = open_conversation_store(db_path)
     try:
         assert recovered.schema_version() == SCHEMA_VERSION
-        assert [row["content"] for row in recovered.get_messages("salvage")] == ["still mine"]
+        assert [row["content"] for row in recovered.get_messages("salvage")] == [
+            "still mine"
+        ]
     finally:
         recovered.close()
 
@@ -285,7 +318,13 @@ def test_reopening_a_current_file_changes_nothing(store_home: Path) -> None:
     handle = open_conversation_store(db_path)
     try:
         handle.create_session("stable", "cli")
-        handle.append_messages("stable", [{"role": "user", "content": "one"}, {"role": "assistant", "content": "two"}])
+        handle.append_messages(
+            "stable",
+            [
+                {"role": "user", "content": "one"},
+                {"role": "assistant", "content": "two"},
+            ],
+        )
         handle.set_title("stable", "Stable", source="user")
         before = (
             handle.get_session("stable"),

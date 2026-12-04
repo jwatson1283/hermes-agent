@@ -164,9 +164,9 @@ def test_every_verb_has_exactly_one_async_twin(surface: set[str]) -> None:
     for verb in sorted(surface - async_names):
         twin = f"a{verb}"
         assert twin in surface, f"{verb} has no async twin"
-        assert inspect.iscoroutinefunction(
-            getattr(SqliteConversationStore, twin)
-        ), f"{twin} is not a coroutine function"
+        assert inspect.iscoroutinefunction(getattr(SqliteConversationStore, twin)), (
+            f"{twin} is not a coroutine function"
+        )
     # ...and no async twin exists without its verb.
     for twin in sorted(async_names):
         assert twin[1:] in surface
@@ -198,7 +198,9 @@ def test_signatures_match_the_protocol(verb: str) -> None:
     assert implementation == declared
 
 
-def test_async_twins_declare_the_same_parameters_as_their_verb(surface: set[str]) -> None:
+def test_async_twins_declare_the_same_parameters_as_their_verb(
+    surface: set[str],
+) -> None:
     async_names = _async_names(surface)
     mismatched = {}
     for verb in sorted(surface - async_names):
@@ -219,14 +221,19 @@ def test_no_method_takes_caller_code(surface: set[str]) -> None:
 
     offenders = {}
     for name in sorted(surface):
-        parameters = inspect.signature(getattr(SqliteConversationStore, name)).parameters
+        parameters = inspect.signature(
+            getattr(SqliteConversationStore, name)
+        ).parameters
         for parameter in parameters.values():
             annotation = str(parameter.annotation)
-            if "Callable" in annotation or "sqlite3" in annotation or "Connection" in annotation:
-                offenders.setdefault(name, []).append(parameter.name)
             if (
-                parameter.default is not inspect.Parameter.empty
-                and callable(parameter.default)
+                "Callable" in annotation
+                or "sqlite3" in annotation
+                or "Connection" in annotation
+            ):
+                offenders.setdefault(name, []).append(parameter.name)
+            if parameter.default is not inspect.Parameter.empty and callable(
+                parameter.default
             ):
                 offenders.setdefault(name, []).append(parameter.name)
 

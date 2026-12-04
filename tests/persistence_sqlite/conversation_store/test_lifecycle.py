@@ -52,10 +52,14 @@ def _session_columns(db_path: Path) -> set[str]:
 
 def test_a_fresh_store_is_at_the_current_schema(store: Any, store_path: Path) -> None:
     assert store.schema_version() == SCHEMA_VERSION
-    assert SCHEMA_VERSION >= 32, "the contract keeps the v32 baseline; the version may only grow"
+    assert SCHEMA_VERSION >= 32, (
+        "the contract keeps the v32 baseline; the version may only grow"
+    )
 
 
-def test_a_fresh_store_carries_the_contract_columns(store_path: Path, store: Any) -> None:
+def test_a_fresh_store_carries_the_contract_columns(
+    store_path: Path, store: Any
+) -> None:
     columns = _session_columns(store_path)
 
     assert {"id", "source", "profile_name", "title", "title_source"} <= columns
@@ -74,12 +78,21 @@ def test_health_reports_a_healthy_store(store: Any) -> None:
 
     assert health.ok is True
     assert health.schema_version == SCHEMA_VERSION
-    assert health.journal_mode in {"wal", "delete", "truncate", "persist", "memory", "off"}
+    assert health.journal_mode in {
+        "wal",
+        "delete",
+        "truncate",
+        "persist",
+        "memory",
+        "off",
+    }
     assert health.page_count > 0
     assert health.detail is None
 
 
-def test_a_corrupt_file_is_moved_aside_rather_than_overwritten(store_home: Path) -> None:
+def test_a_corrupt_file_is_moved_aside_rather_than_overwritten(
+    store_home: Path,
+) -> None:
     """A damaged ``state.db`` is preserved next to a fresh one: the old bytes are never silently destroyed."""
 
     damaged = store_home / "state.db"
@@ -97,7 +110,9 @@ def test_a_corrupt_file_is_moved_aside_rather_than_overwritten(store_home: Path)
     assert backups[0].read_bytes().startswith(b"not a database")
 
 
-def test_reopening_an_existing_store_keeps_its_data(store_home: Path, seed: Any, store: Any) -> None:
+def test_reopening_an_existing_store_keeps_its_data(
+    store_home: Path, seed: Any, store: Any
+) -> None:
     seed("s1", "kept")
     store.close()
 
@@ -109,7 +124,9 @@ def test_reopening_an_existing_store_keeps_its_data(store_home: Path, seed: Any,
         reopened.close()
 
 
-def test_a_missing_store_is_not_created_when_creation_is_refused(store_home: Path) -> None:
+def test_a_missing_store_is_not_created_when_creation_is_refused(
+    store_home: Path,
+) -> None:
     path = store_home / "state.db"
 
     with pytest.raises(NotFoundError):
@@ -208,7 +225,9 @@ def test_a_read_only_handle_refuses_every_write(
         getattr(reader, verb)(*args)
 
 
-def test_a_read_only_open_does_not_heal_the_file(open_store: Any, store_path: Path) -> None:
+def test_a_read_only_open_does_not_heal_the_file(
+    open_store: Any, store_path: Path
+) -> None:
     """§1.5: a reader must not run schema reconciliation against the file it reads."""
 
     writable = open_store()
@@ -219,9 +238,13 @@ def test_a_read_only_open_does_not_heal_the_file(open_store: Any, store_path: Pa
     connection.close()
 
     reader = open_store(read_only=True)
-    assert reader.get_session("missing") is None, "reads must still work on the unreconciled file"
+    assert reader.get_session("missing") is None, (
+        "reads must still work on the unreconciled file"
+    )
 
-    assert INDEX_UNDER_TEST not in _index_names(store_path), "the reader rewrote the schema"
+    assert INDEX_UNDER_TEST not in _index_names(store_path), (
+        "the reader rewrote the schema"
+    )
 
 
 def test_a_writable_open_does_heal_the_file(open_store: Any, store_path: Path) -> None:

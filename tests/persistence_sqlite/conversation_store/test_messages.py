@@ -115,7 +115,7 @@ def test_reading_around_a_row(store: Any, seed: Any) -> None:
 
 
 def test_a_deactivated_row_leaves_the_active_view_only(store: Any, seed: Any) -> None:
-    """"Rewound" is not the same as "deleted": the row survives in the full view."""
+    """ "Rewound" is not the same as "deleted": the row survives in the full view."""
 
     seed("s1", "one", "two", "three")
     target = store.get_messages("s1")[1]["id"]
@@ -123,7 +123,10 @@ def test_a_deactivated_row_leaves_the_active_view_only(store: Any, seed: Any) ->
     assert store.deactivate_message("s1", target) == 1
 
     assert _contents(store.get_messages("s1")) == ["one", "three"]
-    assert _contents(store.get_messages("s1", include_compacted=True)) == ["one", "three"]
+    assert _contents(store.get_messages("s1", include_compacted=True)) == [
+        "one",
+        "three",
+    ]
     assert _contents(store.get_messages("s1", include_inactive=True)) == [
         "one",
         "two",
@@ -178,7 +181,9 @@ def test_the_display_view_keeps_compacted_rows_and_drops_rewound_ones(
     assert set(everything) >= set(display)
 
 
-def test_compacted_rows_are_still_counted_and_addressable(store: Any, seed: Any) -> None:
+def test_compacted_rows_are_still_counted_and_addressable(
+    store: Any, seed: Any
+) -> None:
     seed("s1", "one", "two")
     store.archive_and_compact("s1", [{"role": "user", "content": "[summary]"}])
 
@@ -190,9 +195,16 @@ def test_compacted_rows_are_still_counted_and_addressable(store: Any, seed: Any)
 def test_replace_rewrites_the_transcript(store: Any, seed: Any) -> None:
     seed("s1", "one", "two", "three")
 
-    assert store.replace_messages(
-        "s1", [{"role": "user", "content": "fresh"}, {"role": "assistant", "content": "ok"}]
-    ) == 2
+    assert (
+        store.replace_messages(
+            "s1",
+            [
+                {"role": "user", "content": "fresh"},
+                {"role": "assistant", "content": "ok"},
+            ],
+        )
+        == 2
+    )
 
     assert _contents(store.get_messages("s1")) == ["fresh", "ok"]
     assert store.message_count("s1") == 2
@@ -253,7 +265,9 @@ def test_latest_message_row_id_can_walk_backwards(store: Any, seed: Any) -> None
 
     assert store.latest_message_row_id("s1") == second_user
     assert store.latest_message_row_id("s1", role="assistant") == second_user - 1
-    assert store.latest_message_row_id("s1", offset=1) == store.get_messages("s1")[0]["id"]
+    assert (
+        store.latest_message_row_id("s1", offset=1) == store.get_messages("s1")[0]["id"]
+    )
     assert store.latest_message_row_id("never-existed") is None
 
 
@@ -265,7 +279,9 @@ def test_message_count_covers_one_session_or_all(store: Any, seed: Any) -> None:
     assert store.message_count() == 3
 
 
-def test_conversation_revision_reports_a_moving_high_water_mark(store: Any, seed: Any) -> None:
+def test_conversation_revision_reports_a_moving_high_water_mark(
+    store: Any, seed: Any
+) -> None:
     seed("s1", "one")
 
     revision, high_water = store.conversation_revision("s1")
@@ -277,7 +293,9 @@ def test_conversation_revision_reports_a_moving_high_water_mark(store: Any, seed
     assert later_revision >= revision
 
 
-def test_reading_as_conversation_returns_the_model_facing_shape(store: Any, seed: Any) -> None:
+def test_reading_as_conversation_returns_the_model_facing_shape(
+    store: Any, seed: Any
+) -> None:
     seed("s1", "q")
     store.append_message("s1", {"role": "assistant", "content": "a"})
     store.deactivate_message("s1", store.get_messages("s1")[0]["id"])
@@ -303,10 +321,13 @@ def test_search_can_be_restricted_to_sessions(store: Any, seed: Any) -> None:
     seed("s1", "needle")
     seed("s2", "needle")
 
-    assert {hit["session_id"] for hit in store.search_messages("needle")} == {"s1", "s2"}
-    assert [hit["session_id"] for hit in store.search_messages("needle", session_ids=["s2"])] == [
-        "s2"
-    ]
+    assert {hit["session_id"] for hit in store.search_messages("needle")} == {
+        "s1",
+        "s2",
+    }
+    assert [
+        hit["session_id"] for hit in store.search_messages("needle", session_ids=["s2"])
+    ] == ["s2"]
     assert store.search_messages("needle", session_ids=["s3"]) == []
 
 
@@ -424,7 +445,7 @@ def test_an_exported_session_carries_its_messages(store: Any, seed: Any) -> None
 
 
 def test_absent_rows_are_none_not_errors(store: Any) -> None:
-    """Reads of a session that never existed answer ``None``; only a *write* about it raises """
+    """Reads of a session that never existed answer ``None``; only a *write* about it raises"""
 
     assert store.get_session("nope") is None
     assert store.get_session_usage("nope") is None

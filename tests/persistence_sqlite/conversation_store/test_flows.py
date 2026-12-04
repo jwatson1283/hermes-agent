@@ -23,10 +23,19 @@ from hermes_state_store import (
 def test_a_compressed_session_reports_its_lineage(store: Any, seed: Any) -> None:
     seed("parent", "u1", "a1")
 
-    assert store.publish_compression_child("parent", "child", handoff=[{"role": "user", "content": "go on"}]) >= 0
+    assert (
+        store.publish_compression_child(
+            "parent", "child", handoff=[{"role": "user", "content": "go on"}]
+        )
+        >= 0
+    )
 
-    assert store.get_session("child")["id"] == "child", "publishing creates the child session"
-    assert [row["content"] for row in store.get_messages("child")] == ["go on"], "the handoff lands in the child"
+    assert store.get_session("child")["id"] == "child", (
+        "publishing creates the child session"
+    )
+    assert [row["content"] for row in store.get_messages("child")] == ["go on"], (
+        "the handoff lands in the child"
+    )
     # A chain is walked downstream: from a session to whatever continues it.
     assert store.compression_chain("parent") == ["parent", "child"]
     assert store.compression_chain("child") == ["child"]
@@ -50,7 +59,9 @@ def test_publishing_requires_a_live_parent(store: Any, seed: Any) -> None:
     store.end_session("parent", "completed")
 
     with pytest.raises(PersistenceError, match="already ended"):
-        store.publish_compression_child("parent", "child", handoff=[{"role": "user", "content": "x"}])
+        store.publish_compression_child(
+            "parent", "child", handoff=[{"role": "user", "content": "x"}]
+        )
 
 
 def test_publishing_requires_a_handoff(store: Any, seed: Any) -> None:
@@ -99,7 +110,10 @@ def test_an_exported_session_imports_into_a_second_profile(
 
         assert report["imported"] == 1
         assert report["errors"] == []
-        assert [row["content"] for row in other.get_messages("portable")] == ["hello", "there"]
+        assert [row["content"] for row in other.get_messages("portable")] == [
+            "hello",
+            "there",
+        ]
         assert other.get_session("portable")["title"] == "Portable"
     finally:
         other.close()
@@ -120,7 +134,9 @@ def test_importing_a_bad_payload_reports_it_without_writing(store: Any) -> None:
     report = store.import_sessions([{"id": "broken", "messages": "not a list"}])
 
     assert report["imported"] == 0
-    assert report["errors"], "a refused payload must be reported, not raised into the batch"
+    assert report["errors"], (
+        "a refused payload must be reported, not raised into the batch"
+    )
     assert report["errors"][0]["session_id"] == "broken"
     assert store.get_session("broken") is None
 
@@ -169,7 +185,9 @@ def test_the_async_twin_does_the_same_work(store: Any, seed: Any) -> None:
 def test_a_lock_contention_error_is_the_hook_callers_wait_on() -> None:
     """A caller retries on ``LockError``; the type must be importable from the store module and carry the wait."""
 
-    error = LockError("state.db is busy", patience_seconds=2.0, operation="create_session")
+    error = LockError(
+        "state.db is busy", patience_seconds=2.0, operation="create_session"
+    )
 
     assert error.patience_seconds == 2.0
     assert error.operation == "create_session"

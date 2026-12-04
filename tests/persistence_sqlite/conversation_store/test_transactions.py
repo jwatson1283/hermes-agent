@@ -26,7 +26,11 @@ from typing import Any
 
 import pytest
 
-from hermes_state_store import PersistenceError, ValidationError, open_conversation_store
+from hermes_state_store import (
+    PersistenceError,
+    ValidationError,
+    open_conversation_store,
+)
 
 #: A read that blocks on another writer's lock is a regression; the measured snapshot read is ~5 ms.
 _READ_MUST_NOT_BLOCK_S = 5.0
@@ -50,7 +54,9 @@ def _snapshot(store: Any, session_id: str) -> tuple[Any, ...]:
     )
 
 
-def test_a_write_is_visible_to_a_second_handle_the_moment_it_returns(open_store: Any) -> None:
+def test_a_write_is_visible_to_a_second_handle_the_moment_it_returns(
+    open_store: Any,
+) -> None:
     """Commit per call: nothing is buffered on the caller's behalf, so a second handle never sees a stale store."""
 
     writer = open_store()
@@ -83,10 +89,14 @@ def test_a_committed_batch_is_visible_in_full_or_not_at_all(open_store: Any) -> 
         observed = [row["content"] for row in reader.get_messages("busy")]
 
         assert len(observed) % 2 == 0, f"a half-written batch was visible: {observed}"
-        assert observed == [f"{turn}{index}" for index in range(index + 1) for turn in ("q", "a")]
+        assert observed == [
+            f"{turn}{index}" for index in range(index + 1) for turn in ("q", "a")
+        ]
 
 
-def test_an_uncommitted_writer_is_invisible_and_does_not_block_a_read(open_store: Any, store_path: Path) -> None:
+def test_an_uncommitted_writer_is_invisible_and_does_not_block_a_read(
+    open_store: Any, store_path: Path
+) -> None:
     """Snapshot isolation: a reader sees the last committed state while another process is mid-transaction."""
 
     store = open_store()
@@ -106,16 +116,23 @@ def test_an_uncommitted_writer_is_invisible_and_does_not_block_a_read(open_store
         elapsed = time.monotonic() - started
 
         assert observed == ["committed"], "an uncommitted row leaked into a read"
-        assert elapsed < _READ_MUST_NOT_BLOCK_S, f"the read waited {elapsed:.2f}s on another writer's lock"
+        assert elapsed < _READ_MUST_NOT_BLOCK_S, (
+            f"the read waited {elapsed:.2f}s on another writer's lock"
+        )
 
         raw.commit()
 
-        assert [row["content"] for row in store.get_messages("s1")] == ["committed", "uncommitted"]
+        assert [row["content"] for row in store.get_messages("s1")] == [
+            "committed",
+            "uncommitted",
+        ]
     finally:
         raw.close()
 
 
-def test_a_rolled_back_writer_leaves_no_trace(open_store: Any, store_path: Path) -> None:
+def test_a_rolled_back_writer_leaves_no_trace(
+    open_store: Any, store_path: Path
+) -> None:
     """The mirror of the previous test: whatever a competing process rolls back never becomes a row."""
 
     store = open_store()
@@ -163,11 +180,16 @@ def test_no_call_leaves_the_write_lock_held(open_store: Any, store_path: Path) -
     [
         ("create_session", ("s1", "cli")),  # already exists
         ("append_message", ("s1", {"role": "user"})),  # missing content
-        ("append_messages", ("s1", [{"role": "user", "content": "ok"}, {"role": "user"}])),
+        (
+            "append_messages",
+            ("s1", [{"role": "user", "content": "ok"}, {"role": "user"}]),
+        ),
         ("replace_messages", ("s1", [{"nonsense": 1}])),
     ],
 )
-def test_a_refused_write_moves_nothing(store: Any, seed: Any, verb: str, args: tuple[Any, ...]) -> None:
+def test_a_refused_write_moves_nothing(
+    store: Any, seed: Any, verb: str, args: tuple[Any, ...]
+) -> None:
     """All-or-nothing, measured on all four observable states at once.
 
     ``set_title`` is deliberately absent: naming an unknown session is answered with ``False``, not an error (see
@@ -206,7 +228,10 @@ def test_the_counter_matches_the_rows_after_every_batch(store: Any, seed: Any) -
     for index in range(4):
         store.append_messages(
             "s1",
-            [{"role": "user", "content": f"q{index}"}, {"role": "assistant", "content": f"a{index}"}],
+            [
+                {"role": "user", "content": f"q{index}"},
+                {"role": "assistant", "content": f"a{index}"},
+            ],
         )
         rows = store.get_messages("s1", include_inactive=True)
 
@@ -223,7 +248,9 @@ def test_two_handles_writing_the_same_session_lose_nothing(open_store: Any) -> N
 
     for index in range(5):
         first.append_message("shared", {"role": "user", "content": f"first-{index}"})
-        second.append_message("shared", {"role": "assistant", "content": f"second-{index}"})
+        second.append_message(
+            "shared", {"role": "assistant", "content": f"second-{index}"}
+        )
 
     rows = first.get_messages("shared")
     assert len(rows) == 10
@@ -256,14 +283,18 @@ def test_a_refused_import_writes_none_of_its_sessions(store: Any) -> None:
     assert report["errors"][0]["index"] == 1
 
     assert store.get_session("bad") is None
-    assert store.get_session("good") is None, "the good half must not land when the batch was refused"
+    assert store.get_session("good") is None, (
+        "the good half must not land when the batch was refused"
+    )
     assert store.list_sessions() == []
 
 
 def test_a_clean_import_still_writes(store: Any) -> None:
     """The counterweight: the refusal above is validation, not a store that cannot import at all."""
 
-    report = store.import_sessions([{"id": "good", "messages": [{"role": "user", "content": "fine"}]}])
+    report = store.import_sessions(
+        [{"id": "good", "messages": [{"role": "user", "content": "fine"}]}]
+    )
 
     assert report["imported"] == 1
     assert report["errors"] == []
