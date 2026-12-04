@@ -3706,21 +3706,14 @@ def specify_triage_task(
         ).fetchone()
         if existing is None:
             return False
-        sets: list[str] = ["status = 'todo'"]
-        params: list[Any] = []
-        changed_fields: list[str] = []
-        if title is not None and title.strip() != (existing["title"] or ""):
-            sets.append("title = ?")
-            params.append(title.strip())
-            changed_fields.append("title")
-        if body is not None and (body or "") != (existing["body"] or ""):
-            sets.append("body = ?")
-            params.append(body)
-            changed_fields.append("body")
-        if assignee is not None and assignee != (existing["assignee"] or None):
-            sets.append("assignee = ?")
-            params.append(assignee)
-            changed_fields.append("assignee")
+        fields = (
+            ("title", title.strip() if title else None, existing["title"] or ""),
+            ("body", body, existing["body"] or ""),
+            ("assignee", assignee, existing["assignee"] or None),
+        )
+        changed_fields = [col for col, new, old in fields if new is not None and new != old]
+        sets: list[str] = ["status = 'todo'", *(f"{col} = ?" for col in changed_fields)]
+        params: list[Any] = [new for col, new, _ in fields if col in changed_fields]
         params.append(task_id)
         cur = conn.execute(
             f"UPDATE tasks SET {', '.join(sets)} "
@@ -3735,10 +3728,12 @@ def specify_triage_task(
                 "Specified — updated " + ", ".join(changed_fields) + " and promoted to todo.",
                 int(time.time()),
             )
-        _append_event(
-            conn, task_id, "specified",
-            {"changed_fields": changed_fields} if changed_fields else None,
-        )
+        payload: dict = {"changed_fields": changed_fields} if changed_fields else {}
+        if "body" in changed_fields and body is not None:
+            # Sizes only: whether a shrink is suspicious is the caller's call (see
+            # kanban_specify), but the audit trail should show what the UPDATE did.
+            payload.update(body_chars_before=len(existing["body"] or ""), body_chars_after=len(body or ""))
+        _append_event(conn, task_id, "specified", payload or None)
     # Own IMMEDIATE txn (outside the one above): a parent-free specified task
     # flips to 'ready' now instead of idling until the next tick.
     recompute_ready(conn)
