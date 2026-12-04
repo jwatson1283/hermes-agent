@@ -160,7 +160,8 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
         # Both locks are taken against the ledgers' lock wait, as every write takes the writer lock: a long write
         # elsewhere refuses the setup with ``StoreContention`` instead of holding every ledger verb behind it.
         if not _setup_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
-            raise StoreContention("database is locked (ledger setup waited past the ledgers' lock wait)")
+            raise StoreContention("database is locked (ledger setup waited past the ledgers' lock wait)",
+                                  patience_seconds=LEDGER_PATIENCE_S, operation="ledger_setup")
         try:
             while True:
                 try:

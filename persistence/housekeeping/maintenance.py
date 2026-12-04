@@ -352,6 +352,10 @@ class SessionMaintenance(Protocol):
         """Delete the heartbeat row of ``backend_id``; True when a row was deleted. An empty id returns False without a write."""
         ...
 
+    def prune_stale_heartbeats(self, max_age_seconds: float) -> tuple[str, ...]:
+        """Delete every heartbeat row whose last beat is older than ``max_age_seconds`` and return the ids deleted, ordered by id. A non-positive age is refused with ``ValueError``: a heartbeat sweep must never be asked to take the whole table."""
+        ...
+
     def import_sessions(self, sessions: Sequence[Mapping[str, JsonValue]]) -> ImportResult:
         """Import session dicts as ``export_session`` / ``export_all`` produce them. More than ``IMPORT_MAX_SESSIONS`` entries raises ``ValueError``. Every entry is validated first (an object with an id, no duplicate id, a message list within the per-session and total limits, typed text, JSON and number fields); any rejection returns ``ok=False`` with every error and writes nothing. In one write: an id deleted here refuses the whole payload by name; an existing id is skipped; each new row is inserted with ``source`` defaulting to ``import``, the flags kept (``auto_archived`` only on an archived row), the routing, handoff, rewind and activity columns reset, and its messages inserted (a message with a false ``active`` restored archived, compacted per its flag); the counters count live rows. A parent edge is kept when the parent exists in the store or the payload and closes no cycle, else the child is detached and counted."""
         ...

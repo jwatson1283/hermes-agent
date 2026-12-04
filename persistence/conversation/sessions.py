@@ -925,6 +925,10 @@ class SessionRepository(Protocol):
         """Write a user title (empty clears it and its source); True when the row changed. A compression ancestor, a retired canonical Bot Chat (hidden or visible, by the rule ``get_by_title`` skips it under) or an empty ended ghost yields its title; any other holder raises :class:`TitleConflict`. Renaming the hidden canonical Bot Chat raises :class:`CanonicalTitleLocked`."""
         ...
 
+    def set_expiry_finalized(self, session_id: SessionId, finalized: bool = True) -> bool:
+        """Mark (or unmark) the session as done with expiry handling; True when the row changed. The flag is a caller-visible latch only — no sweep reads it, so clearing it is always safe."""
+        ...
+
     def set_auto_title(self, session_id: SessionId, title: str, *, source: TitleSource) -> bool:
         """Write a derived or llm title over an untitled row or a strictly lower provenance; False otherwise and on the hidden canonical Bot Chat. ``TitleSource.USER`` raises ``ValueError``; a held title raises :class:`TitleConflict`."""
         ...

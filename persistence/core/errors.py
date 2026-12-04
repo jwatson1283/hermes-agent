@@ -71,6 +71,21 @@ class PersistenceError(Exception):
 
     cause = "unknown"
 
+    def __reduce__(self) -> tuple:
+        # Exceptions travel between processes (worker handoffs, retried jobs), so every member of the taxonomy has
+        # to pickle. The default ``BaseException.__reduce__`` rebuilds through ``type(self)(*self.args)``, which
+        # fails for every subclass whose ``__init__`` takes typed parameters (``NotFound(entity, entity_id)``)
+        # because ``args`` holds the rendered message. Rebuild by hand instead and restore ``__dict__``.
+        return (_rebuild_persistence_error, (type(self), self.args, dict(self.__dict__)))
+
+
+def _rebuild_persistence_error(cls: type[PersistenceError], args: tuple, state: dict) -> PersistenceError:
+    """Unpickle helper for :meth:`PersistenceError.__reduce__`: skip ``__init__``, keep message and attributes."""
+    error = Exception.__new__(cls)
+    error.args = args
+    error.__dict__.update(state)
+    return error
+
 
 class NotFound(PersistenceError):
     """An operation that requires an existing row addressed one that does not exist in the caller's scope.
@@ -233,8 +248,15 @@ class StoreContention(TransientStoreError):
 
     cause = "locked"
 
-    def __init__(self, *args: object, reason: Optional[str] = "busy") -> None:
+    def __init__(self, *args: object, reason: Optional[str] = "busy",
+                 patience_seconds: Optional[float] = None, operation: Optional[str] = None) -> None:
         super().__init__(*args, reason=reason)
+        # The v1 contract (``LockError``) promises the caller the budget it waited out and what it was doing, so a
+        # retry layer can decide whether a longer patience is worth it. Sites that know the budget pass it; the
+        # SQLite translator does not, and leaves both None rather than inventing a number. ``__reduce__`` restores
+        # ``__dict__``, so these survive the cross-process hops these errors are raised for.
+        self.patience_seconds = patience_seconds
+        self.operation = operation
 
 
 class DiskFull(TransientStoreError):

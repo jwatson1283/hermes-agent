@@ -487,6 +487,22 @@ class SQLiteSessionMaintenance(SessionPortability):
             return self._store.holder()._write_rowcount(
                 "DELETE FROM gateway_heartbeats WHERE backend_id = ?", (str(backend_id),)) > 0
 
+    def prune_stale_heartbeats(self, max_age_seconds: float) -> tuple[str, ...]:
+        if max_age_seconds <= 0:
+            raise ValueError("max_age_seconds must be positive")
+        cutoff = time.time() - float(max_age_seconds)
+
+        def write(conn):
+            ids = tuple(str(row[0]) for row in conn.execute(
+                "SELECT backend_id FROM gateway_heartbeats WHERE last_heartbeat < ? ORDER BY backend_id",
+                (cutoff,)))
+            if ids:
+                conn.execute("DELETE FROM gateway_heartbeats WHERE last_heartbeat < ?", (cutoff,))
+            return ids
+
+        with translated():
+            return tuple(self._store.holder()._execute_write(write))  # health: allow CC -- one bounded sweep, retry-safe
+
     # ── read-only probes ──────────────────────────────────────────────────
 
     def assert_export_safe(self, session_id: SessionId, max_messages: int) -> int:

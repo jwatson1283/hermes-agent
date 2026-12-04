@@ -56,5 +56,24 @@ class SQLiteStorageHealth:
     def probe(self) -> StorageProbe:
         return probe_state_db(self._path)
 
+    def schema_version(self) -> int:
+        """The stored ``schema_version``, read once on a read-only connection; 0 when the file, table or row is absent."""
+        from hermes_cli.sqlite_safe_read import connect_tracked  # tracked: same byte-probe path as ``probe``
+        from persistence.sqlite._state.holders import read_only_db_uri
+
+        if not self._path.exists():
+            return 0
+        try:
+            with closing(connect_tracked(read_only_db_uri(self._path), uri=True, timeout=1.0,
+                                         tracking_path=self._path)) as conn:
+                conn.execute("PRAGMA query_only = ON")
+                row = conn.execute("SELECT version FROM schema_version LIMIT 1").fetchone()
+        except Exception:  # health: allow BLE001 -- the readiness probe reports, the version read defaults, neither raises
+            return 0  # unreadable header, a store written before the table existed, or one another process holds
+        try:
+            return int(row[0]) if row is not None and row[0] is not None else 0
+        except (TypeError, ValueError):
+            return 0
+
 
 register_repository("health", lambda store: SQLiteStorageHealth(store.store_path))

@@ -149,7 +149,8 @@ class HostedFiles:
         path = self.path(placement)
         lock = _file_lock(path)
         if not lock.acquire(timeout=HOSTED_PATIENCE_S):
-            raise StoreContention(f"another write in this process held {path} for {HOSTED_PATIENCE_S:g} s")
+            raise StoreContention(f"another write in this process held {path} for {HOSTED_PATIENCE_S:g} s",
+                                  patience_seconds=HOSTED_PATIENCE_S, operation="hosted_write")
         try:
             with closing(_connect_shared(path, self._steps)) as conn:
                 if immediate:

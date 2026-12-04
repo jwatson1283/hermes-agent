@@ -43,7 +43,7 @@ from ._store.messages import (
     message_count, purge_stale_tool_call_markers, replace_messages, resolve_active_row_id,
     set_latest_matching_message_display_kind, set_message_reaction, set_user_message_content, take_unseen_reactions,
 )
-from ._store.messages_sql import _parse_tool_calls
+from ._store.messages_sql import _BUMP_GENERATION_SQL, _parse_tool_calls
 from ._store.prune_rewrite import rewrite_pruned_rows, rewritten_held_row_ids
 from ._store.rewind import plan_user_turn_rewind, retain_refused_turn_for_display, rewind_user_turn
 from ._store.rules import DB_ROW_SNAPSHOT, RESTORED_FROM_STORE, SPILLOVER_SQL_FILTER
@@ -522,6 +522,21 @@ class SQLiteMessageRepository:
         holder = self._store.holder()
         with _refusals(holder, session_id):
             return display_message_count(holder, session_id)
+
+    def next_conversation_generation(self, source: str, session_key: str) -> int:
+        if not source or not session_key:
+            return 0
+        holder = self._store.holder()
+
+        def write(conn: Any) -> int:
+            conn.execute(_BUMP_GENERATION_SQL, (str(source), str(session_key)))
+            row = conn.execute(
+                "SELECT generation FROM conversation_generations WHERE source = ? AND session_key = ?",
+                (str(source), str(session_key))).fetchone()
+            return int(row[0]) if row is not None and row[0] is not None else 0
+
+        with _refusals(holder):
+            return int(holder._execute_write(write))  # health: allow CC -- one bounded write, retry-safe upsert
 
     def conversation_revision(self, session_id: SessionId, *, include_lineage: bool = False) -> ConversationRevision:
         holder = self._store.holder()

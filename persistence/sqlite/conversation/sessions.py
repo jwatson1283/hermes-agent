@@ -369,6 +369,13 @@ class SQLiteSessionRepository:
         with refusals(holder, session_id), _title_refusals(session_id):
             return bool(set_session_title(holder, session_id, title))
 
+    def set_expiry_finalized(self, session_id: SessionId, finalized: bool = True) -> bool:
+        holder = self._store.holder()
+        with refusals(holder, session_id):
+            return holder._write_rowcount(
+                "UPDATE sessions SET expiry_finalized = ? WHERE id = ? AND expiry_finalized != ?",
+                (int(bool(finalized)), str(session_id), int(bool(finalized)))) > 0
+
     def set_auto_title(self, session_id: SessionId, title: str, *, source: TitleSource) -> bool:
         holder = self._store.holder()
         with refusals(holder, session_id), _title_refusals(session_id):

@@ -1078,6 +1078,10 @@ class MessageRepository(Protocol):
         """The fingerprint of the session's live rows (with ``include_lineage``, of its resume lineage); any append, rewind, compaction or in-place rewrite changes it."""
         ...
 
+    def next_conversation_generation(self, source: str, session_key: str) -> int:
+        """Advance and return the monotonic generation for the ``(source, session_key)`` peer: the counter a fresh conversation on a reused peer key starts above, so a restarted peer cannot be mistaken for the conversation it replaced. Rows are never reclaimed, so the value only grows. An empty ``source`` or ``session_key`` returns ``0`` and writes nothing."""
+        ...
+
     def read_conversation(self, session_id: SessionId, request: ConversationRequest = ConversationRequest()) -> tuple[ConversationMessage, ...]:
         """The replay projection of the session shaped by ``request``, after the shared projection policy; the stored rows are never changed by the read."""
         ...

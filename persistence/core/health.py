@@ -34,3 +34,7 @@ class StorageHealth(Protocol):
     def probe(self) -> StorageProbe:
         """Probe readiness: a store that does not exist yet is ``ok`` with ``"not initialized"``; a latched store is ``degraded`` with ``"corrupt"``; otherwise one read that never creates or migrates, whose structural failure latches and reports ``"corrupt"`` and whose other failures report their class name."""
         ...
+
+    def schema_version(self) -> int:
+        """The ``schema_version`` the store file records, read on one connection that never creates or migrates it; ``0`` when the file, its table or its row is absent (a store that was never opened, or one written before the table existed)."""
+        ...
