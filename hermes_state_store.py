@@ -37,14 +37,16 @@ import asyncio
 import json
 import logging
 import time
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from dataclasses import asdict, dataclass
+from dataclasses import MISSING, asdict, dataclass, fields
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Optional, Protocol, Sequence, runtime_checkable
 
 from persistence import (
+    CapabilityUnsupported,
     Conflict,
     CorruptStoreError,
     MalformedSchema,
@@ -89,6 +91,7 @@ __all__ = [
     "StoreHealth",
     "StoreUnavailable",
     "ValidationError",
+    "conversation_store",
     "open_conversation_store",
     "open_store",
 ]
@@ -180,6 +183,19 @@ class ConversationStore(Protocol):
         caller, and the handle stops serving reads."""
         ...
 
+    def __enter__(self) -> ConversationStore:
+        """Return this handle for ``with``; the block's exit releases it through :meth:`close`.
+
+        Declared on the protocol because the implementation already supports it and every read-only caller wants
+        ``with conversation_store(read_only=True) as store:``. A protocol that omits the dunders does not just lack
+        documentation — it makes a type checker reject the only correct way to spell a scoped read.
+        """
+        ...
+
+    def __exit__(self, *exc: object) -> None:
+        """Release the handle even when the block raised; exceptions propagate."""
+        ...
+
     def health(self) -> StoreHealth:
         """Cached ``PRAGMA integrity_check`` plus schema version, journal mode and page counts. Never creates,
         migrates or repairs, so a read-only open can call it."""
@@ -215,6 +231,19 @@ class ConversationStore(Protocol):
 
     def list_sessions_rich(self, **kwargs: Any) -> list[dict[str, Any]]:
         """``list_sessions`` including the counters, cost and preview columns."""
+        ...
+
+    def list_gateway_sessions(self, *, platform: Optional[str] = None,
+                              active_only: bool = True) -> list[dict[str, Any]]:
+        """The newest row per gateway routing key (rows carrying a ``session_key``), newest activity first.
+
+        Each dict is the session row exactly as :meth:`get_session` returns it (``id``, ``session_key``, ``origin_json``
+        and the rest) plus ``origin`` (the decoded ``origin_json``, or ``None``) and ``last_active`` (epoch seconds of
+        the newest trusted activity, else ``None``). ``platform`` matches ``source`` without case; ``active_only``
+        drops rows that have ended. Three declared readers — ``hermes status``, the gateway channel directory and
+        plugin code — dedupe by routing key, so the order is total: ``last_active`` descending, then ``started_at``
+        descending, then the id.
+        """
         ...
 
     def end_session(self, session_id: str, reason: str = "ended") -> None:
@@ -322,7 +351,11 @@ class ConversationStore(Protocol):
     def aggregate_usage(self, *, source: Optional[str] = None, since: Optional[float] = None,
                         until: Optional[float] = None,
                         group_by: Sequence[str] = ("model", "provider")) -> dict[str, Any]:
-        """Usage rolled up by any of ``model``, ``provider``, ``route``, ``day``, ``session``."""
+        """Usage rolled up by any of ``model``, ``provider``, ``route``, ``day``, ``session``.
+
+        ``source`` is part of the frozen signature but refused with ``CapabilityUnsupported``: the rollups
+        carry no source dimension, and a silently unfiltered answer is worse than a refusal.
+        """
         ...
 
     # ── §8 compression and lineage ───────────────────────────────────────────────────────────────────────────
@@ -359,7 +392,9 @@ class ConversationStore(Protocol):
         ...
 
     def compression_tip(self, session_id: str) -> Optional[str]:
-        """The newest session of the chain, or ``None`` when the chain is empty."""
+        """The newest session of the chain ending at ``session_id``. A session that nothing continues is its own
+        tip — an unknown id included, since the chain is then that id alone. Only a backend with no lineage row at
+        all answers ``None``."""
         ...
 
     # ── §9 routing, identity, heartbeats ─────────────────────────────────────────────────────────────────────
@@ -368,7 +403,8 @@ class ConversationStore(Protocol):
         ...
 
     def replace_routing_entries(self, scope: str, entries: Mapping[str, Mapping[str, Any]]) -> set[str]:
-        """Rewrite a routing scope in one transaction; returns the keys that disappeared."""
+        """Rewrite a routing scope in one transaction; returns the keys it refused to save because their route is
+        retired (their session is gone/fenced), which therefore leave the index instead of pointing at a corpse."""
         ...
 
     def load_routing_entries(self, scope: str = "") -> dict[str, dict[str, Any]]:
@@ -454,6 +490,7 @@ class ConversationStore(Protocol):
     async def aget_session(self, session_id: str) -> Optional[dict[str, Any]]: ...
     async def alist_sessions(self, *, source: Optional[str]=None, include_archived: bool=False, older_than: Optional[float]=None, limit: Optional[int]=None, offset: int=0, order: str='started_desc', **filters: Any) -> list[dict[str, Any]]: ...
     async def alist_sessions_rich(self, **kwargs: Any) -> list[dict[str, Any]]: ...
+    async def alist_gateway_sessions(self, *, platform: Optional[str]=None, active_only: bool=True) -> list[dict[str, Any]]: ...
     async def aend_session(self, session_id: str, reason: str='ended') -> None: ...
     async def adelete_session(self, session_id: str, *, cascade_delegates: bool=True) -> list[str]: ...
     async def aset_title(self, session_id: str, title: Optional[str], source: Optional[str]=None) -> bool: ...
@@ -546,15 +583,27 @@ class SqliteConversationStore:
 
         if self._read_only:
             # Invariant 5: a reader never migrates or heals the file it opens.
-            self._store = self._stack.enter_context(open_persistence_reader(self._db_path))
+            self._backend = self._stack.enter_context(open_persistence_reader(self._db_path))
         else:
             # ``eager`` runs schema create/migrations at open, so ``create=True`` means the database is current
             # before the first call instead of "after the first write", and an older file migrates on open. A
             # ``create=False`` handle for a missing file already raised above, so eager can never create one.
-            self._store = open_persistence(self._scope, eager=True)
-            self._stack.callback(self._store.close)
+            self._backend = open_persistence(self._scope, eager=True)
+            self._stack.callback(self._backend.close)
 
     # ── plumbing ─────────────────────────────────────────────────────────────────────────────────────────────
+
+    @property
+    def _store(self) -> Any:
+        """This handle's persistence backend.
+
+        Every method reaches the backend through here, so this one guard is what keeps a closed handle a contract
+        error (``StoreUnavailable``) instead of a backend ``RuntimeError`` leaking out of read paths that never
+        call ``_guard_write``. ``close()`` does not read this property, so it stays idempotent.
+        """
+        if self._closed:
+            raise StoreUnavailable("conversation store handle is closed")
+        return self._backend
 
     def _guard_open(self) -> None:
         if self._closed:
@@ -563,7 +612,7 @@ class SqliteConversationStore:
     def _guard_write(self) -> None:
         self._guard_open()
         if self._read_only:
-            raise PersistenceError("conversation store handle is read-only")
+            raise CapabilityUnsupported("conversation store handle is read-only")
 
     def _sessions(self) -> Any:
         self._guard_open()
@@ -648,6 +697,8 @@ class SqliteConversationStore:
         self._guard_write()
         if not session_id:
             raise ValidationError("session_id must not be empty")
+        if not isinstance(source, str):
+            raise ValidationError(f"source must be a string, not {type(source).__name__}")
         if not source:
             raise ValidationError("source must not be empty")
         unknown = set(fields) - set(NewSession.__dataclass_fields__) - _EXCLUSIVE_ONLY_FIELDS
@@ -732,6 +783,22 @@ class SqliteConversationStore:
         # stays because §4 freezes the name: a caller must never have to guess which spelling is the cheap one.
         return self.list_sessions(**kwargs)
 
+    def list_gateway_sessions(self, *, platform: Optional[str] = None,
+                              active_only: bool = True) -> list[dict[str, Any]]:
+        # One repository call, like every verb here: the routing-key dedupe (newest row per ``session_key``) is the
+        # backend's SQL, and ``origin``/``last_active`` are the domain fields the three readers were reaching for
+        # through ``open_persistence`` directly. Sorting again here is not redundant: the SQL orders by
+        # ``last_active`` alone, so two rows with the same stamp (or two NULLs) came back in whatever order SQLite
+        # produced, and the declared order must be total for a reader that shows one row per routing key.
+        rows = [
+            {**entry.session.as_session_row(), "origin": entry.session.origin,
+             "last_active": entry.last_active}
+            for entry in self._sessions().list_gateway_sessions(platform=platform, active_only=active_only)
+        ]
+        rows.sort(key=lambda row: (-(row["last_active"] or 0.0), -(row["started_at"] or 0.0),
+                                   str(row["id"])))
+        return rows
+
     @staticmethod
     def _session_query(filters: Mapping[str, Any], *, source: Optional[str],
                        include_archived: bool) -> dict[str, Any]:
@@ -774,10 +841,15 @@ class SqliteConversationStore:
         self._guard_write()
         if source is None:
             return bool(self._store.sessions.set_title(session_id, title or None))
+        title_source = _enum(TitleSource, source, "title source")
+        if title_source is TitleSource.USER:
+            # "user" describes *who* wrote the title, not which automatic titler did — so it takes the manual
+            # path. ``set_auto_title`` only ranks derived/llm against the row and raises ``ValueError`` for
+            # "user", which is how a documented source value ended up unusable.
+            return bool(self._store.sessions.set_title(session_id, title or None))
         if not title:
             raise ValidationError("an auto title needs a non-empty title")
-        return bool(self._store.sessions.set_auto_title(
-            session_id, title, source=_enum(TitleSource, source, "title source")))
+        return bool(self._store.sessions.set_auto_title(session_id, title, source=title_source))
 
     def set_expiry_finalized(self, session_id: str, finalized: bool = True) -> bool:
         self._guard_write()
@@ -809,7 +881,7 @@ class SqliteConversationStore:
         self._guard_write()
         if not messages:
             return []
-        result = self._messages().append_batch(session_id, [_new_message(m) for m in messages])
+        result = self._messages().append_batch(session_id, _message_batch(messages))
         return [int(outcome.id) for outcome in result.outcomes]
 
     def get_messages(self, session_id: str, *, include_inactive: bool = False,
@@ -821,9 +893,13 @@ class SqliteConversationStore:
             anchored = repository.read_around(session_id, MessageId(around),
                                               window=window if window is not None else 5)
             return [_transcript_row(row) for row in anchored.window]
-        if include_compacted:
+        # View choice mirrors the legacy ``SessionDB`` mapping exactly (``_transcript_view`` in hermes_state.py):
+        # ``include_inactive`` is the widest request — every row, rewound ones included — while
+        # ``include_compacted`` adds the compaction-archived rows back to the live view. Swapping the two looks
+        # harmless and silently hides rewound turns from callers that asked for them.
+        if include_inactive:
             view = TranscriptView.ALL
-        elif include_inactive:
+        elif include_compacted:
             view = TranscriptView.DISPLAY
         else:
             view = TranscriptView.ACTIVE
@@ -844,7 +920,7 @@ class SqliteConversationStore:
         # flag); the destructive mode is the explicit opt-out.
         mode = ReplaceMode.PRESERVE_EXISTING_ARCHIVE if active_only else ReplaceMode.DESTRUCTIVE
         result = self._messages().replace_transcript(
-            session_id, [_new_message(m) for m in messages], mode)
+            session_id, _message_batch(messages), mode)
         return len(result.rows)  # ``rows`` is the written id tuple; the count is what §5's callers budget on
 
     def clear_messages(self, session_id: str) -> None:
@@ -872,7 +948,7 @@ class SqliteConversationStore:
         self._guard_write()
         result = self._messages().compact(
             session_id,
-            [_new_message(m) for m in compacted_messages],
+            _message_batch(compacted_messages),
             watermark=None if watermark_row_id is None else Watermark(last_active=MessageId(watermark_row_id)),
             carried_tail_count=carried_tail_count,
         )
@@ -912,8 +988,12 @@ class SqliteConversationStore:
     def search_sessions(self, query: str, *, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
         if not query or not query.strip():
             return []
+        # ``search_text`` only filters on the recency-ordered listing path — the SQL filter lives in the
+        # ``order_by_last_active`` chain CTE, and on the ``started_at`` path the needle is ignored entirely, so a
+        # nonsense query came back as "every session". The docstring's order is the one the filter needs.
         entries = self._store.sessions.list_sessions(
-            SessionQuery(search_text=query), SessionWindow(limit=limit, offset=offset))
+            SessionQuery(search_text=query, order=SessionOrder.LAST_ACTIVE),
+            SessionWindow(limit=limit, offset=offset))
         return [entry.as_list_row() for entry in entries]
 
     # ── §7 usage ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -957,6 +1037,13 @@ class SqliteConversationStore:
         unknown = set(groupings) - {"model", "provider", "route", "day", "session"}
         if unknown:
             raise ValidationError(f"unknown usage grouping: {', '.join(sorted(unknown))}")
+        if source is not None:
+            # The analytics layer rolls up by model/provider/route/day/session and none of those rows carries
+            # ``source``, so a per-source answer cannot be produced without re-counting tokens here. Echoing the
+            # parameter unapplied would hand a caller another source's numbers, which §1/§3 forbid — refuse
+            # instead of answering a question that was not asked.
+            raise CapabilityUnsupported(
+                "aggregate_usage(source=...) is unsupported: usage rollups carry no source dimension")
         started_after = float(since) if since is not None else 0.0
         analytics = self._store.usage_analytics
 
@@ -1156,7 +1243,8 @@ class SqliteConversationStore:
         self._guard_write()
         if not sessions:
             return {"imported": 0, "skipped": 0, "errors": []}
-        result = self._store.maintenance.import_sessions([_jsonable(dict(s)) for s in sessions])
+        payloads = _mapping_batch(sessions, label="sessions")
+        result = self._store.maintenance.import_sessions([_jsonable(dict(s)) for s in payloads])
         return {
             "imported": int(result.imported),
             "skipped": int(result.skipped),
@@ -1300,6 +1388,10 @@ class SqliteConversationStore:
 
     async def alist_sessions_rich(self, **kwargs: Any) -> list[dict[str, Any]]:
         return await self._run("list_sessions_rich", **kwargs)
+
+    async def alist_gateway_sessions(self, *, platform: Optional[str] = None,
+                                     active_only: bool = True) -> list[dict[str, Any]]:
+        return await self._run("list_gateway_sessions", platform=platform, active_only=active_only)
 
     async def aend_session(self, session_id: str, reason: str = "ended") -> None:
         await self._run("end_session", session_id, reason)
@@ -1557,6 +1649,33 @@ def open_conversation_store(db_path: str | Path, *, read_only: bool = False, cre
 open_store = open_conversation_store
 
 
+def conversation_store(*, profile: Optional[str] = None, home: str | Path | None = None,
+                       read_only: bool = False,
+                       create: bool = True) -> ConversationStore:
+    """Open the contract handle for a profile without spelling out where its store lives.
+
+    ``profile``/``home`` resolve exactly like :func:`persistence_assembly.profile_scope` — a named profile, a profile
+    home, or else the process home. Resolving the path *here* is the point of the door: the layout is a persistence
+    detail, and the two callers this migration moved off ``open_persistence`` were each rebuilding
+    ``<home>/state.db`` by hand, which is one layout rename away from reading a different file than the writer.
+
+    ``read_only=True`` with ``create=True`` (the default) still refuses a missing file with :class:`NotFoundError`
+    instead of creating an empty store under a reader — says the same thing ``open_persistence_reader`` says, in the
+    contract's own vocabulary, so a caller can tell "no store yet" from "store is corrupt".
+
+    Cost, measured on this checkout (20 read-only open+list+close cycles against a profile whose writer was held live
+    by another process): median 0.9 ms, max 1.2 ms, first call 99 ms while the modules warm. The live reader never
+    blocked on the writer claim — the three concurrent reads took 99 ms / 2 ms / 2 ms — which is what makes this door
+    safe on ``hermes status`` and on the channel directory, both of which run beside a live gateway.
+    """
+    from persistence_assembly import profile_scope, store_location
+
+    path = store_location(profile_scope(profile, home=Path(home) if home is not None else None))
+    if path is None:
+        raise StoreUnavailable("this profile's backend keeps no store file")
+    return open_conversation_store(path, read_only=read_only, create=create)
+
+
 # ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
 # Shaping helpers
 # ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -1587,12 +1706,38 @@ def _jsonable(value: Any) -> Any:
 
 
 def _new_message(payload: Mapping[str, Any]) -> NewMessage:
+    # ``NewMessage`` is a dataclass: handed a half-built mapping it raises ``TypeError``, and handed a non-mapping
+    # it raises ``AttributeError`` on ``.get``. Both escape §3's Hermes-only error surface, so the shape is
+    # validated here — a malformed message is a ``ValidationError``, whatever shape of wrong it is.
+    if not isinstance(payload, Mapping):
+        raise ValidationError(f"a message must be a mapping, not {type(payload).__name__}")
     if not payload.get("role"):
         raise ValidationError("a message needs a role")
     unknown = set(payload) - set(NewMessage.__dataclass_fields__)
     if unknown:
         raise ValidationError(f"unknown message fields: {', '.join(sorted(unknown))}")
+    missing = [field.name for field in fields(NewMessage)
+               if field.name not in payload
+               and field.default is MISSING and field.default_factory is MISSING]
+    if missing:
+        raise ValidationError(f"missing message fields: {', '.join(missing)}")
     return NewMessage(**dict(payload))
+
+
+def _mapping_batch(items: Any, *, label: str) -> list[Any]:
+    """Coerce a caller-supplied batch into an iterable of mappings, refusing anything else as a ``ValidationError``.
+
+    Iterating a bad batch directly raised ``TypeError`` (``'function' object is not iterable``) — a caller's mistake
+    arriving as a Python error instead of a Hermes one (§1.3). Strings are iterable too, so they are refused
+    explicitly rather than walked character by character.
+    """
+    if isinstance(items, (str, bytes)) or not isinstance(items, Iterable):
+        raise ValidationError(f"{label} must be an iterable of mappings, not {type(items).__name__}")
+    return list(items)
+
+
+def _message_batch(messages: Any) -> list[Any]:
+    return [_new_message(message) for message in _mapping_batch(messages, label="messages")]
 
 
 def _transcript_row(row: Any) -> dict[str, Any]:

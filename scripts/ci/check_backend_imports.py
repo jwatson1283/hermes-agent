@@ -95,7 +95,11 @@ def find_backend_imports(root: Path) -> list[tuple[str, int]]:
         raise ValueError(f"repository root is not a directory: {root}")
     offenders = []
     for directory, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = sorted(name for name in dirnames if name not in _SKIP_DIRS)
+        # Dot-directories are not first-party source here: `.worktrees/` is a full checkout of another branch, so
+        # scanning it reported this repo's own imports a second time from a path nobody edits. (A tree snapshot has
+        # no worktrees; a direct run does, and it must still pass.)
+        dirnames[:] = sorted(name for name in dirnames
+                             if name not in _SKIP_DIRS and not name.startswith("."))
         for name in sorted(filenames):
             if not name.endswith(".py"):
                 continue

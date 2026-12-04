@@ -274,18 +274,18 @@ def _render_cron(ctx):
 
 def _render_sessions(ctx):
     _section("Sessions")
-    # Gateway session count: state.db is the source of truth; fall back to sessions.json for
-    # pre-migration installs.
+    # Gateway session count: state.db is the source of truth, read through the ConversationStore contract so the
+    # shape here is the contract-tested one; sessions.json is only the pre-migration fallback.
     try:
-        from persistence_assembly import open_persistence_reader
-        with open_persistence_reader(get_hermes_home()) as store:
-            gateway_rows = store.sessions.list_gateway_sessions(active_only=True)
+        from hermes_state_store import conversation_store
+        with conversation_store(read_only=True) as store:
+            gateway_rows = store.list_gateway_sessions(active_only=True)
     except Exception:
         gateway_rows = []
 
     if gateway_rows:
         _kv("Active:", f"{len(gateway_rows)} session(s)")
-        freshest = max((float(r.last_active or 0) for r in gateway_rows), default=0.0)
+        freshest = max((float(r["last_active"] or 0) for r in gateway_rows), default=0.0)
         if freshest > 0:
             from hermes_cli.timefmt import relative_time
             print(f"  Last activity:{relative_time(freshest):>13}")
