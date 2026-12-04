@@ -78,13 +78,6 @@ class SpecifyOutcome:
     new_title: Optional[str] = None
 
 
-def _truncate(text: str, limit: int) -> str:
-    # Plain length clamp for LLM prompt fields; these never reach a terminal, so no escape stripping here.
-    if len(text) <= limit:
-        return text
-    return text[: limit - 1] + "…"
-
-
 _FENCE_RE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.IGNORECASE)
 
 
@@ -135,11 +128,20 @@ def _load_triage_task(task_id: str) -> tuple[Optional[kb.Task], str]:
 
 
 def _task_prompt_fields(task: kb.Task) -> dict[str, str]:
-    """Bounded ``task_id``/``title``/``body`` for the user prompt templates."""
+    """Complete ``task_id``/``title``/``body`` for the user prompt templates.
+
+    Nothing here is clamped. The model's reply *replaces* the stored title and
+    body, so a clamped prompt field is content the model never saw and the
+    rewrite therefore deletes — silently, on promotion (#149552). A 4,000-char
+    clamp dropped the back half of every long task body; the report that
+    followed lost it for good. Bodies and titles go in whole; a body that is
+    genuinely too large for the aux model's context has to fail the call
+    (``ok=False``, task left in triage) rather than be rewritten from a prefix.
+    """
     return {
         "task_id": task.id,
-        "title": _truncate(task.title or "", 400),
-        "body": _truncate(task.body or "(no body)", 4000),
+        "title": task.title or "",
+        "body": task.body or "(no body)",
     }
 
 
@@ -219,6 +221,15 @@ def specify_task(
         new_title, new_body = _title_body(parsed)
         if new_body is None and new_title is None:
             return SpecifyOutcome(task_id, False, "LLM response missing title and body")
+    if new_body is not None and len(new_body) < len(task.body or ""):
+        # A shorter body is often a tighter spec — legitimate. But it is also the
+        # signature of a lossy rewrite (#149552: a clamped prompt used to delete
+        # everything past the clamp on promotion), so record the drop loudly
+        # instead of letting the body change hands silently.
+        logger.warning(
+            "specify: %s body %d -> %d chars; the reply replaces the original",
+            task_id, len(task.body or ""), len(new_body),
+        )
 
     with kbc.connect_closing() as conn:
         ok = kb.specify_triage_task(
