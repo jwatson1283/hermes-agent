@@ -65,22 +65,95 @@ function makeFakeUnixTerminal(srcRoot) {
 }
 
 // ─── optional native helper tests ───────────────────────────────────
+//
+// buildHudModifierMonitor has two different failure modes, and which one a host
+// takes depends on the host: a foreign target is refused before any compiler
+// runs (cross-packaging must never ship a host binary under another target's
+// name), and only the Linux toolchain degrades with a warning instead of
+// throwing when its compiler is missing. So the refusal is asserted everywhere
+// and the Linux fallback only where it is reachable.
 
-test('a missing Linux HUD toolchain leaves no empty package directories', () => {
+test('a foreign HUD target warns and creates no package directory', () => {
   const tmp = fs.mkdtempSync(join(os.tmpdir(), 'hermes-hud-'))
   const warnings = []
   const originalWarn = console.warn
   console.warn = message => warnings.push(String(message))
   try {
     const distDir = join(tmp, 'dist')
-    assert.equal(buildHudModifierMonitor({ source: join(tmp, 'missing-source'), distDir, platform: 'linux', arch: 'x64' }), null)
+    // This is the branch a macOS host takes for linux-x64 (see the Linux-only
+    // test below); on Linux the same call would reach the real compiler.
+    const foreignPlatform = process.platform === 'linux' ? 'darwin' : 'linux'
+    assert.equal(
+      buildHudModifierMonitor({ source: join(tmp, 'missing-source'), distDir, platform: foreignPlatform, arch: 'x64' }),
+      null
+    )
     assert.equal(existsSync(join(distDir, 'native')), false)
-    assert.match(warnings.join('\n'), /desktop packaging continues/)
+    assert.equal(warnings.length, 1)
+    assert.match(
+      warnings[0],
+      new RegExp(`\\[hud-modifier\\] ${foreignPlatform}-x64 needs a native build; modifier tap unavailable for this target`)
+    )
   } finally {
     console.warn = originalWarn
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+// Any non-Linux host rethrows a failed HUD build, but the empty-ancestor sweep
+// runs before that fallback: staging creates dist/native/<target>/ first, and
+// leaving it behind makes a packaged renderer look stale against its receipt.
+test.skipIf(process.platform === 'linux')(
+  'a failed host HUD build sweeps its empty native directory and rethrows',
+  () => {
+    const tmp = fs.mkdtempSync(join(os.tmpdir(), 'hermes-hud-'))
+    try {
+      const distDir = join(tmp, 'dist')
+      assert.throws(
+        () =>
+          buildHudModifierMonitor({
+            source: join(tmp, 'missing-source'),
+            distDir,
+            platform: process.platform,
+            arch: process.arch
+          }),
+        // The failure names the HUD source the compiler could not open, or the
+        // toolchain itself when the host has no compiler at all.
+        /hud-modifier-monitor|\.NET Framework|ENOENT/
+      )
+      assert.equal(existsSync(join(distDir, 'native')), false, 'a failed build must not leave native/<target> behind')
+      assert.deepEqual(fs.readdirSync(distDir), [], 'a failed build must not leave anything under dist')
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  }
+)
+
+// Only a Linux host reaches the Linux compiler branch; every other host is
+// refused above. There the X11 headers are optional, so a missing compiler
+// degrades packaging with a warning instead of failing the whole build.
+test.skipIf(process.platform !== 'linux')(
+  'a missing Linux HUD toolchain degrades packaging and leaves no empty package directories',
+  () => {
+    const tmp = fs.mkdtempSync(join(os.tmpdir(), 'hermes-hud-'))
+    const warnings = []
+    const originalWarn = console.warn
+    console.warn = message => warnings.push(String(message))
+    try {
+      const distDir = join(tmp, 'dist')
+      // arch must match the host: a linux-x64 request off an arm64 host is
+      // itself cross-packaging and never reaches the compiler.
+      assert.equal(
+        buildHudModifierMonitor({ source: join(tmp, 'missing-source'), distDir, platform: 'linux', arch: process.arch }),
+        null
+      )
+      assert.equal(existsSync(join(distDir, 'native')), false)
+      assert.match(warnings.join('\n'), /desktop packaging continues/)
+    } finally {
+      console.warn = originalWarn
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  }
+)
 
 // ─── classifyNativeBinary tests ─────────────────────────────────────
 
