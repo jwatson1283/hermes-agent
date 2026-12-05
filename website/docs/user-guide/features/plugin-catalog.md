@@ -169,6 +169,43 @@ hermes plugins install snyk
 hermes plugins enable snyk
 ```
 
+### A GPU job runner: hermes-colab
+
+The `hermes-colab` entry is a catalog plugin that needs its own OAuth client,
+declared under `oauth:` in its `plugin.yaml`: Hermes holds the token and the
+plugin never sees it. Setup is three steps — install, configure, sign in:
+
+```bash
+hermes plugins install hermes-colab
+hermes config set HERMES_COLAB_CLIENT_ID     <client id>      # your own Google Cloud
+hermes config set HERMES_COLAB_CLIENT_SECRET <client secret>  # OAuth client, Desktop app
+hermes auth add hermes-colab:google                           # sign in with your Colab account
+```
+
+Then a job is one sentence in chat, and the run outlives the turn:
+
+> Fine-tune `examples/lora_t4/train.py` on a Colab T4 and tell me when it's done.
+
+`colab_run` returns a run id at once; a supervisor thread drives the run after the
+chat turn ends and picks it up again after a Hermes restart. `colab_status` reports
+state, GPU name/utilisation/memory, elapsed time, a compute-unit estimate and
+progress; `colab_logs` is the log tail; `colab_cancel` syncs what the job wrote and
+then frees the runtime; `colab_resume` restarts a failed or cancelled run on a fresh
+runtime with its outputs restored. Files the job writes to `$HERMES_COLAB_OUTPUT_DIR`
+come home under `colab_runs/<run id>/outputs/` once each stops changing — that
+checkpoint stream is what resume replays — and `colab_runtimes` / `colab_release_runtime`
+show and free the runtimes on your account.
+
+The entry's `config_schema` covers what a metered remote runner needs:
+`default_accelerator` (T4), `auto_resume`, `max_resumes`, `wait_for_gpu_minutes`,
+`max_upload_mb`, `max_sync_mb`, `compute_unit_rates` (the estimate only) and
+`notify_on_finish`. Two disclosures worth reading before installing: runtimes
+consume the account's Colab compute units like the web UI does, and the run's files
+are uploaded to your own runtime while `HERMES_HOME`, the home directory and
+credential folders are refused as code or output folders. The entry's
+[Marketplace page](https://hermes-agent.nousresearch.com/marketplace/hermes-colab)
+renders the plugin's own README at the pinned commit, setup section included.
+
 ### Platform plugins whose credentials are already set
 
 When the gateway starts (or rescans a served profile after its `.env` changes), it looks for
