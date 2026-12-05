@@ -247,6 +247,24 @@ load-lock tool results and expire after 30 s, after which the request *pauses*
 until `load_lock_rejoin`. Out of light work, `load_lock_wait_for_turn` is a
 bounded sleep that auto-claims for you.
 
+That sleep has a ceiling you have to respect yourself. Both wait tools default
+to `timeout_ms: 600000`, but Hermes abandons a sequential tool call after
+**420 s** (`timeouts.tools.sequential_call` in `config.yaml`) and a plugin
+cannot add itself to that deadline's exemption list — so a wait left at its
+default is cut off at 420 s with a generic tool timeout instead of the
+`still_queued` result below, and the `load-lock wait` child keeps running
+unattended, able to claim an offer nobody is listening for. Keep the bound under
+240 s and re-issue it for as long as the queue is still where you are:
+
+```text
+load_lock_wait_for_turn(request_id="req_95697e8a…", timeout_ms=240000)
+```
+
+`still_queued` is a checkpoint, not a failure: it means the wait spent its bound
+without capacity arriving, and calling it again is the correct next move. Under
+`npx` each round trip also costs ~6 s of CLI startup, so a 240 s bound is a
+little under four minutes of actual queueing.
+
 Start the heavy command under the permit with `load_lock_run_with_permit`. It
 runs on this host in its own process group, returns a job immediately, and
 releases the permit when the job exits — so do not release it by hand:
@@ -311,6 +329,7 @@ queued requests and `post_compaction` re-arms the brief.
 | `load_lock_run_with_permit` refuses: "terminal backend is 'docker'" | Run it on a `local` backend, or keep the permit and use `mark_started` + `terminal` + `release`. |
 | A permit is held by a session that is gone | `load-lock recover` lists holders with diagnostics; `load-lock recover force-release --id <request_id>` frees a stuck one; `load-lock doctor` reports state dir, socket and daemon versions. A granted permit that never starts is reclaimed after the 120 s deadline anyway. |
 | A queued request never moves | `load-lock status` shows the holder and the FIFO order; an unclaimed offer pauses the request after 30 s — call `load_lock_rejoin`, or let `load_lock_wait_for_turn` do it. |
+| A wait call ends in a tool timeout after ~7 minutes of queueing, with no `still_queued` result | The wait tools' default `timeout_ms` is 600000, longer than Hermes's 420 s sequential-tool deadline (`timeouts.tools.sequential_call`), which plugins cannot opt out of — the host abandons the call and the CLI wait keeps running unattended. Pass `timeout_ms` yourself (240000 or less) and re-issue while the queue is still where you are. |
 | The Desktop pane or status chip is missing | The Desktop half ships disabled; enable it under **Capabilities ▸ Plugins** and reopen the app. |
 
 The full playbook lives upstream: `load-lock agent-guide` on the CLI, or

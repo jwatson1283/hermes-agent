@@ -21,6 +21,7 @@ known_issues:
   - "Needs the load-lock CLI >= 1.7.1: `npm install -g @aron98/load-lock@1.7.1` (Node >= 20). Without it every tool returns a clear error; the auto_install setting (off by default) can fetch the pinned version with npx instead."
   - "The Desktop pane and status chip ship disabled, like every Desktop half: turn them on once under Capabilities ▸ Plugins."
   - "Windows has a named-pipe transport that is unit-tested but not yet verified on a Windows machine."
+  - "The wait tools default to `timeout_ms: 600000`, longer than Hermes's own 420 s deadline on a sequential tool call (`timeouts.tools.sequential_call`), which a plugin cannot opt out of: a wait left at the default is abandoned at 420 s as a tool timeout instead of returning its `still_queued` checkpoint, and the CLI wait keeps running unattended. Keep it under 240 s (`timeout_ms: 240000`) and re-issue while the queue is still where you are."
 capabilities:
   provides_tools:
   - load_lock_acquire
