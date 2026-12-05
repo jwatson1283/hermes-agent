@@ -1,11 +1,18 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
   type EnumeratedWindow,
+  enumerateWindowsFrontToBack,
+  enumerationFailed,
   enumerationFailureNote,
   getWindowsFailureReason,
+  type GetWindowsLoader,
+  type GetWindowsModule,
+  loadGetWindows,
   pickWindowBelow,
-  resolveOutsideAsar
+  readWindowBelow,
+  resolveOutsideAsar,
+  type WindowBelowUnavailable
 } from './window-below'
 
 const win = (pid: number, x = 0, y = 0, width = 800, height = 600, app = `app-${pid}`): EnumeratedWindow => ({
@@ -213,5 +220,113 @@ describe('resolveOutsideAsar', () => {
     ]) {
       expect(resolveOutsideAsar(untouched)).toBe(untouched)
     }
+  })
+})
+
+// The optional helper is allowed to be absent, and the tool that depends on it
+// is allowed to be unavailable — what is NOT allowed is the app failing. An
+// interrupted install (#90829) can leave no package at all, a package without
+// its macOS helper, or one whose staged copy will not import, and none of those
+// may surface as a rejected promise in main.
+describe('read_window_below without a usable get-windows', () => {
+  const WINDOW = {
+    bounds: { height: 600, width: 800, x: 120, y: 120 },
+    id: 7,
+    owner: { name: 'Safari', processId: 1 },
+    title: 'Safari window'
+  }
+
+  /** Nothing staged and nothing resolvable: the interrupted-install shape. */
+  const missingInstall = (): GetWindowsLoader => ({
+    appPath: () => '/Applications/Hermes.app/Contents/Resources/app.asar',
+    exists: () => false,
+    importModule: async specifier => {
+      throw new Error(`Cannot find package 'get-windows' imported from ${specifier}`)
+    },
+    resolve: () => {
+      throw new Error("Cannot find package 'get-windows'")
+    }
+  })
+
+  const answering = (openWindows: GetWindowsModule['openWindows']): GetWindowsLoader => ({
+    ...missingInstall(),
+    importModule: async () => ({ openWindows }),
+    resolve: () => 'file:///Users/me/hermes-agent/node_modules/get-windows/index.js'
+  })
+
+  // readWindowBelow asks Hyprland first when it is the compositor; these cases
+  // are about the get-windows path, so keep the session from looking like it.
+  beforeEach(() => vi.stubEnv('HYPRLAND_INSTANCE_SIGNATURE', ''))
+
+  afterEach(() => vi.unstubAllEnvs())
+
+  it('resolves the load to a reason instead of rejecting', async () => {
+    const loaded = await loadGetWindows(missingInstall())
+
+    expect(enumerationFailed(loaded)).toBe(true)
+    const { reason } = loaded as { reason: string }
+    expect(reason).toMatch(/the get-windows module could not be loaded/)
+    // Both copies it tried, because they fail for different reasons and the
+    // user fixes them differently.
+    expect(reason).toMatch(/staged copy: not staged in this build/)
+    expect(reason).toMatch(/node_modules copy: Cannot find package 'get-windows'/)
+  })
+
+  it('answers read_window_below with that reason, never an exception', async () => {
+    const result = await readWindowBelow(SELF_PID, SELF_BOUNDS, true, missingInstall())
+    const unavailable = result as WindowBelowUnavailable
+
+    expect('error' in result).toBe(true)
+    expect('window' in result).toBe(false)
+    expect(unavailable.platform).toBe(process.platform)
+    expect(unavailable.error.length).toBeGreaterThan(0)
+
+    // Linux swaps the raw reason for the session-level fix; the other platforms
+    // have no such fork and carry the module's own words through.
+    if (process.platform !== 'linux') {
+      expect(unavailable.error).toMatch(/get-windows module could not be loaded/)
+    }
+  })
+
+  it('keeps the tool when only the staged copy will not import', async () => {
+    // A half-extracted staged tree with a healthy installed package: losing the
+    // preferred copy must cost the staged fallback, not the feature.
+    const loader: GetWindowsLoader = {
+      appPath: () => '/Applications/Hermes.app/Contents/Resources/app.asar',
+      exists: () => true,
+      importModule: async specifier => {
+        if (specifier.includes('app.asar')) {
+          throw new Error('ENOENT: app.asar/dist/node_modules/get-windows/index.js')
+        }
+
+        return { openWindows: async () => [WINDOW] }
+      },
+      resolve: () => 'file:///Users/me/hermes-agent/node_modules/get-windows/index.js'
+    }
+
+    const result = await readWindowBelow(SELF_PID, SELF_BOUNDS, true, loader)
+
+    expect(result).not.toHaveProperty('error')
+    expect((result as { window: unknown }).window).toMatchObject({ app: 'Safari', title: 'Safari window' })
+  })
+
+  it('reports a helper that cannot spawn as the failure, not a crash', async () => {
+    // macOS with the package present but its `main` binary missing or
+    // non-executable: the import succeeds and openWindows throws.
+    const loader = answering(async () => {
+      throw new Error('spawn /Applications/Hermes.app/main EACCES')
+    })
+
+    const windows = await enumerateWindowsFrontToBack(SELF_PID, true, loader)
+
+    expect(enumerationFailed(windows)).toBe(true)
+    expect((windows as { reason: string }).reason).toMatch(/enumerator failed: .*EACCES/)
+  })
+
+  it('treats an empty screen as a real answer rather than unavailable', async () => {
+    const result = await readWindowBelow(SELF_PID, SELF_BOUNDS, true, answering(async () => []))
+
+    expect(result).not.toHaveProperty('error')
+    expect((result as { window: unknown }).window).toBeNull()
   })
 })

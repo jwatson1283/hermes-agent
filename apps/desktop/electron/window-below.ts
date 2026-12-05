@@ -125,7 +125,7 @@ export function pickWindowBelow(
   return { below, frontmost }
 }
 
-type GetWindowsModule = {
+export type GetWindowsModule = {
   openWindows: (options?: { accessibilityPermission?: boolean; screenRecordingPermission?: boolean }) => Promise<
     Array<{
       bounds?: { height?: number; width?: number; x?: number; y?: number }
@@ -172,9 +172,50 @@ const describeError = (error: unknown): string =>
 export const resolveOutsideAsar = (specifier: string): string =>
   specifier.replace(/app\.asar(?=$|[\\/])/, 'app.asar.unpacked')
 
-let getWindowsModule: Promise<GetWindowsModule | EnumerationFailure> | null = null
+/**
+ * Where the lazy `get-windows` import looks, and how it loads.
+ *
+ * Injectable because the failure this module exists to survive — no package at
+ * all, or one an interrupted install left half-extracted (#90829) — is a shape
+ * of the load, not something to reproduce by deleting node_modules. Tests drive
+ * the real degrade path with a loader whose imports reject.
+ */
+export interface GetWindowsLoader {
+  /** App root whose staged `dist/node_modules` may hold the copy we prefer. */
+  appPath: () => string
+  exists: (file: string) => boolean
+  /** Import a module specifier or `file:` URL into its module surface. */
+  importModule: (specifier: string) => Promise<GetWindowsModule>
+  /** Node's ESM resolver, for the `node_modules` fallback. */
+  resolve: (specifier: string) => string
+}
 
-const loadGetWindows = (): Promise<GetWindowsModule | EnumerationFailure> => {
+const getWindowsFromInstall: GetWindowsLoader = {
+  appPath: () => app.getAppPath(),
+  exists: file => fs.existsSync(file),
+  importModule: specifier => import(specifier) as Promise<GetWindowsModule>,
+  resolve: specifier => import.meta.resolve(specifier)
+}
+
+// One attempt per loader. The real loader is a singleton, so the answer cannot
+// change mid-run; a test's loader gets its own uncached attempt instead of the
+// result of whatever ran before it.
+const getWindowsLoads = new WeakMap<GetWindowsLoader, Promise<GetWindowsModule | EnumerationFailure>>()
+
+export const loadGetWindows = (
+  loader: GetWindowsLoader = getWindowsFromInstall
+): Promise<GetWindowsModule | EnumerationFailure> => {
+  let load = getWindowsLoads.get(loader)
+
+  if (!load) {
+    load = readGetWindows(loader)
+    getWindowsLoads.set(loader, load)
+  }
+
+  return load
+}
+
+const readGetWindows = async (loader: GetWindowsLoader): Promise<GetWindowsModule | EnumerationFailure> => {
   // get-windows can still be missing or half-extracted (an interrupted install,
   // #90829), and Windows ARM64 has no prebuilt binding, so the lazy import
   // resolves to a failure note instead of rejecting; enumeration then degrades
@@ -191,40 +232,37 @@ const loadGetWindows = (): Promise<GetWindowsModule | EnumerationFailure> => {
   // what silently disabled both read_window_below and the HUD's game overlay.
   // scripts/stage-native-deps.mjs writes a staged lib/windows.js that requires
   // the binding directly, so it is the more reliable of the two everywhere.
-  getWindowsModule ??= (async () => {
-    // Both specifiers are redirected out of app.asar in a packaged build.
-    // get-windows does its real work by exec'ing a helper binary whose path it
-    // derives from its own module URL, so a module imported through an
-    // `/app.asar/` path derives an in-archive helper path and the spawn fails
-    // ENOTDIR: the kernel sees app.asar as a file. Electron rewrites asar
-    // paths for child_process only once that module has been pulled through
-    // the CJS loader, which this ESM main process never does (every import
-    // here is `from 'node:child_process'`). Pointing the import at the
-    // unpacked copy gives get-windows a real path to derive from.
-    const staged = resolveOutsideAsar(path.join(app.getAppPath(), 'dist', 'node_modules', 'get-windows', 'index.js'))
+  //
+  // Both specifiers are redirected out of app.asar in a packaged build.
+  // get-windows does its real work by exec'ing a helper binary whose path it
+  // derives from its own module URL, so a module imported through an
+  // `/app.asar/` path derives an in-archive helper path and the spawn fails
+  // ENOTDIR: the kernel sees app.asar as a file. Electron rewrites asar
+  // paths for child_process only once that module has been pulled through the
+  // CJS loader, which this ESM main process never does (every import
+  // here is `from 'node:child_process'`). Pointing the import at the
+  // unpacked copy gives get-windows a real path to derive from.
+  const staged = resolveOutsideAsar(path.join(loader.appPath(), 'dist', 'node_modules', 'get-windows', 'index.js'))
 
-    let stagedError = 'not staged in this build'
+  let stagedError = 'not staged in this build'
 
-    if (fs.existsSync(staged)) {
-      try {
-        return (await import(pathToFileURL(staged).href)) as GetWindowsModule
-      } catch (error) {
-        stagedError = describeError(error)
-      }
-    }
-
+  if (loader.exists(staged)) {
     try {
-      return (await import(resolveOutsideAsar(import.meta.resolve('get-windows')))) as GetWindowsModule
+      return await loader.importModule(pathToFileURL(staged).href)
     } catch (error) {
-      return {
-        reason:
-          'the get-windows module could not be loaded ' +
-          `(staged copy: ${stagedError}; node_modules copy: ${describeError(error)})`
-      }
+      stagedError = describeError(error)
     }
-  })()
+  }
 
-  return getWindowsModule
+  try {
+    return await loader.importModule(resolveOutsideAsar(loader.resolve('get-windows')))
+  } catch (error) {
+    return {
+      reason:
+        'the get-windows module could not be loaded ' +
+        `(staged copy: ${stagedError}; node_modules copy: ${describeError(error)})`
+    }
+  }
 }
 
 /**
@@ -236,8 +274,11 @@ const loadGetWindows = (): Promise<GetWindowsModule | EnumerationFailure> => {
  * something that isn't a list — each say so, because they have three different
  * fixes and the caller has no other way to tell them apart.
  */
-async function enumerateViaGetWindows(titlesAvailable: boolean): Promise<EnumeratedWindow[] | EnumerationFailure> {
-  const getWindows = await loadGetWindows()
+async function enumerateViaGetWindows(
+  titlesAvailable: boolean,
+  loader: GetWindowsLoader
+): Promise<EnumeratedWindow[] | EnumerationFailure> {
+  const getWindows = await loadGetWindows(loader)
 
   if (enumerationFailed(getWindows)) {
     return getWindows
@@ -294,9 +335,10 @@ async function enumerateViaGetWindows(titlesAvailable: boolean): Promise<Enumera
  */
 export async function enumerateWindowsFrontToBack(
   selfPid: number,
-  titlesAvailable: boolean
+  titlesAvailable: boolean,
+  loader: GetWindowsLoader = getWindowsFromInstall
 ): Promise<EnumeratedWindow[] | EnumerationFailure> {
-  const result = (await readHyprlandWindows(selfPid)) ?? (await enumerateViaGetWindows(titlesAvailable))
+  const result = (await readHyprlandWindows(selfPid)) ?? (await enumerateViaGetWindows(titlesAvailable, loader))
 
   return enumerationFailed(result)
     ? { reason: getWindowsFailureReason(result.reason, process.platform, process.arch) }
@@ -306,9 +348,10 @@ export async function enumerateWindowsFrontToBack(
 export async function readWindowBelow(
   selfPid: number,
   selfBounds: EnumeratedWindow['bounds'],
-  titlesAvailable: boolean
+  titlesAvailable: boolean,
+  loader: GetWindowsLoader = getWindowsFromInstall
 ): Promise<WindowBelowResult | WindowBelowUnavailable> {
-  const windows = await enumerateWindowsFrontToBack(selfPid, titlesAvailable)
+  const windows = await enumerateWindowsFrontToBack(selfPid, titlesAvailable, loader)
 
   if (enumerationFailed(windows)) {
     return {
