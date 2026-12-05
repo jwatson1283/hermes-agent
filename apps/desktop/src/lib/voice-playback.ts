@@ -240,8 +240,18 @@ function openClientDirectSpeechSession(tts: DirectTtsConfig, options: VoicePlayb
   let settled = false
   let started = false
   const queue: string[] = []
-  let synthesizing = false
+  // A single pump loop owns the queue. `pending` is the one chunk that may be
+  // synthesized ahead of playback: promoting that slot to session scope is what
+  // lets chunk n+1 go on the wire while n is still audible. One slot ⇒ at most
+  // one provider request in flight, so playback order is still queue order.
+  let pumping = false
+  let pending: null | { bytes: Promise<ArrayBuffer> } = null
   let playing: HTMLAudioElement | null = null
+  // settle() resolves the in-flight playback await through this, so the loop can
+  // run its `finally` (blob revoke) instead of parking on a media event that a
+  // barge makes never arrive.
+  let resolvePlaying: (() => void) | null = null
+  const abort = new AbortController()
 
   let settle: (value: 'done' | 'fallback') => void = () => undefined
 
@@ -260,11 +270,20 @@ function openClientDirectSpeechSession(tts: DirectTtsConfig, options: VoicePlayb
       settled = true
       liveStops.delete(stop)
 
+      // Order matters: `settled` first, so the pump's catch cannot overwrite
+      // this outcome with 'fallback' when the aborted request rejects.
+      abort.abort()
+
       if (playing) {
         playing.pause()
         playing.src = ''
         playing = null
       }
+
+      const release = resolvePlaying
+
+      resolvePlaying = null
+      release?.()
 
       resolve(value)
     }
@@ -272,26 +291,53 @@ function openClientDirectSpeechSession(tts: DirectTtsConfig, options: VoicePlayb
 
   liveStops.add(stop)
 
-  const pump = async () => {
-    if (synthesizing || settled) {
+  // Put the next chunk on the wire. One slot, so this is called only when no
+  // request is in flight: max concurrency stays 1 and issue order stays FIFO.
+  const startNext = () => {
+    if (pending || settled || queue.length === 0) {
       return
     }
 
-    synthesizing = true
+    const sentence = queue.shift()!
+    const job = synthesizeSpeechClientDirect(tts, sentence, abort.signal)
+
+    // A prefetched chunk can be dropped (barge, or an earlier chunk failing).
+    // Attaching the catch here keeps that from surfacing as an unhandled
+    // rejection; the consumer's await still observes it when it gets there.
+    job.catch(() => undefined)
+    pending = { bytes: job }
+  }
+
+  const pump = async () => {
+    if (pumping || settled) {
+      return
+    }
+
+    pumping = true
 
     try {
-      while (queue.length > 0 && !settled) {
-        const sentence = queue.shift()!
+      for (;;) {
+        startNext()
+
+        if (!pending) {
+          break
+        }
+
+        const job = pending
+
+        pending = null
 
         let bytes: ArrayBuffer
 
         try {
-          bytes = await synthesizeSpeechClientDirect(tts, sentence)
+          bytes = await job.bytes
         } catch {
           // Provider rejected mid-reply. Nothing played yet → let the caller
           // fall back to the relay with the full text. Mid-playback → treat
           // what played as the playback (replaying would stutter).
-          settle(started ? 'done' : 'fallback')
+          if (!settled) {
+            settle(started ? 'done' : 'fallback')
+          }
 
           return
         }
@@ -299,6 +345,12 @@ function openClientDirectSpeechSession(tts: DirectTtsConfig, options: VoicePlayb
         if (settled) {
           return
         }
+
+        // The behavioural change: chunk n+1 goes on the wire before n is
+        // awaited, so provider time hides behind audio instead of becoming
+        // silence at every sentence boundary. A prefetched rejection is still
+        // observed only after n finishes, so it can never cut audible audio.
+        startNext()
 
         if (!started) {
           started = true
@@ -311,12 +363,35 @@ function openClientDirectSpeechSession(tts: DirectTtsConfig, options: VoicePlayb
           await new Promise<void>((resolve, reject) => {
             const audio = new Audio(url)
             playing = audio
-            audio.addEventListener('ended', () => resolve(), { once: true })
-            audio.addEventListener('error', () => reject(new Error('Playback failed')), { once: true })
+            resolvePlaying = resolve
+            audio.addEventListener(
+              'ended',
+              () => {
+                if (resolvePlaying === resolve) {
+                  resolvePlaying = null
+                }
+
+                resolve()
+              },
+              { once: true }
+            )
+            audio.addEventListener(
+              'error',
+              () => {
+                if (resolvePlaying === resolve) {
+                  resolvePlaying = null
+                }
+
+                reject(new Error('Playback failed'))
+              },
+              { once: true }
+            )
             void audio.play().catch(reject)
           })
         } catch {
-          settle(started ? 'done' : 'fallback')
+          if (!settled) {
+            settle(started ? 'done' : 'fallback')
+          }
 
           return
         } finally {
@@ -329,10 +404,11 @@ function openClientDirectSpeechSession(tts: DirectTtsConfig, options: VoicePlayb
         settle(started ? 'done' : 'fallback')
       }
     } finally {
-      synthesizing = false
+      pumping = false
 
-      // Deltas that arrived while the last sentence was playing.
-      if (!settled && queue.length > 0) {
+      // Deltas that arrived while the last sentence was playing, or a slot
+      // filled after the loop's last check.
+      if (!settled && (queue.length > 0 || pending)) {
         void pump()
       } else if (!settled && finished && queue.length === 0) {
         settle(started ? 'done' : 'fallback')
@@ -356,7 +432,7 @@ function openClientDirectSpeechSession(tts: DirectTtsConfig, options: VoicePlayb
       }
 
       void pump()
-    } else if (flush && finished && queue.length === 0 && !synthesizing) {
+    } else if (flush && finished && queue.length === 0 && !pumping) {
       settle(started ? 'done' : 'fallback')
     }
   }
