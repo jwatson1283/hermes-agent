@@ -4782,6 +4782,7 @@ export const esOverrides = {
       noModel: 'sin modelo',
       switchModel: 'Cambiar modelo',
       openModelPicker: 'Abrir selector de modelo',
+      modelSwitching: 'Cambiando de modelo…',
       modelPinned: 'fijado por ti; los chats nuevos lo usan en lugar del predeterminado de Configuración',
       modelTitle: (provider, model) => `Modelo · ${provider}: ${model}`,
       providerModelTitle: (provider, model) => `${provider} · ${model}`

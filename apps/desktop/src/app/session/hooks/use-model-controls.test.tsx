@@ -21,6 +21,7 @@ import {
 import * as SessionStates from '@/store/session-states'
 
 import { deferred } from '../../../test/deferred'
+import { isModelSwitchPending } from '../model-switch-pending'
 
 import { useModelControls } from './use-model-controls'
 
@@ -55,7 +56,12 @@ vi.mock('@/i18n', async importOriginal => ({
       desktop: {
         modelSwitchFailed: 'Model switch failed'
       },
-      shell: { modelMenu: { pickDeferred: (model: string) => `${model} applies from your next message` } }
+      shell: {
+        modelMenu: {
+          pickApplied: (model: string) => `Switched to ${model}`,
+          pickDeferred: (model: string) => `${model} applies from your next message`
+        }
+      }
     }
   })
 }))
@@ -114,6 +120,7 @@ function sliceBackedTileDelegate() {
 describe('useModelControls', () => {
   beforeEach(() => {
     confirmMock.mockReset()
+    notify.mockReset()
     notifyError.mockReset()
     $activeGatewayProfile.set('default')
     $activeSessionId.set(null)
@@ -361,6 +368,65 @@ describe('useModelControls', () => {
     await controls.selectModel({ model: 'grok-4.5', provider: 'xai' })
 
     expect(invalidate).toHaveBeenCalled()
+  })
+
+  it('marks the session switching until the gateway answers, then confirms (#150011)', async () => {
+    // The gap the reporter hit: the pill repaints optimistically, so a pick made
+    // against a slow gateway looked identical to one that had already landed.
+    $activeSessionId.set('session-1')
+    const answer = deferred<{ key: string; scope: string; value: string }>()
+    const requestGateway = vi.fn(() => answer.promise as never)
+    let controls!: Controls
+
+    render(<Harness onReady={value => (controls = value)} requestGateway={requestGateway} />)
+
+    const switching = controls.selectModel({ model: 'grok-4.5', provider: 'xai' })
+
+    expect(isModelSwitchPending('session-1')).toBe(true)
+    expect(isModelSwitchPending('session-2')).toBe(false)
+
+    await act(async () => {
+      answer.resolve({ key: 'model', scope: 'session', value: 'grok-4.5' })
+      await switching
+    })
+
+    expect(isModelSwitchPending('session-1')).toBe(false)
+    expect(notify).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'success', message: 'Switched to grok-4.5' })
+    )
+  })
+
+  it('clears the switching flag when the switch fails', async () => {
+    // A thrown request must not strand the pill on a spinner nobody will end.
+    $activeSessionId.set('session-1')
+    setCurrentModel('old')
+    setCurrentProvider('xai')
+
+    const requestGateway = vi.fn(async () => {
+      throw new Error('boom')
+    })
+
+    let controls!: Controls
+
+    render(<Harness onReady={value => (controls = value)} requestGateway={requestGateway} />)
+
+    await expect(controls.selectModel({ model: 'nope', provider: 'xai' })).resolves.toBe(false)
+
+    expect(isModelSwitchPending('session-1')).toBe(false)
+    expect(notifyError).toHaveBeenCalled()
+  })
+
+  it('does not confirm a deferred pick twice', async () => {
+    $activeSessionId.set('session-1')
+    const requestGateway = vi.fn(async () => ({ deferred: true, key: 'model', value: 'grok-4.5' }) as never)
+    let controls!: Controls
+
+    render(<Harness onReady={value => (controls = value)} requestGateway={requestGateway} />)
+
+    await controls.selectModel({ model: 'grok-4.5', provider: 'xai' })
+
+    expect(notify).not.toHaveBeenCalledWith(expect.objectContaining({ kind: 'success' }))
+    expect(isModelSwitchPending('session-1')).toBe(false)
   })
 
   it('asks in a dialog before retrying a guarded model switch, then applies the confirmed one', async () => {

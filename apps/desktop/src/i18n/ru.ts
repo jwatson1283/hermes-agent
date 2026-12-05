@@ -3460,6 +3460,7 @@ export const ruOverrides = {
       noModel: 'модель не выбрана',
       switchModel: 'Сменить модель',
       openModelPicker: 'Открыть выбор модели',
+      modelSwitching: 'Переключение модели…',
       modelPinned: 'закреплено вами; новые чаты используют её вместо модели по умолчанию из настроек',
       modelTitle: (provider, model) => `Модель · ${provider}: ${model}`,
       providerModelTitle: (provider, model) => `${provider} · ${model}`

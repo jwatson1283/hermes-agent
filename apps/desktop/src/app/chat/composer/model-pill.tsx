@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react'
 
 import { useSessionView } from '@/app/chat/session-view'
 import { useTourMarker } from '@/app/chat/tour-marker'
+import { useModelSwitchPending } from '@/app/session/model-switch-pending'
 import { ModelMenuCloseContext } from '@/app/shell/model-menu-panel'
 import { isElementInHiddenPane } from '@/components/pane-shell/pane-visibility'
 import { Button } from '@/components/ui/button'
@@ -68,6 +69,10 @@ export function ModelPill({
   const reasoningEffort = useStore(view.$reasoningEffort)
   const modelSource = useStore($currentModelSource)
   const runtimeId = useStore(view.$runtimeId)
+  // A switch is in flight for THIS session: spinner in the pill and no reopening
+  // the picker until the gateway answers (#150011). The flag lives in a module
+  // store because the pick is fired from a different tree than this pill.
+  const switching = useModelSwitchPending(runtimeId)
   const [open, setOpen] = useState(false)
   const restoreSelection = useRef<(() => void) | null>(null)
   const scope = useComposerScope()
@@ -80,7 +85,7 @@ export function ModelPill({
   useEffect(
     () =>
       onComposerModelMenuRequest(target => {
-        if (target !== scope.target || disabled) {
+        if (target !== scope.target || disabled || switching) {
           return
         }
 
@@ -118,7 +123,7 @@ export function ModelPill({
           setModelPickerOpen(true)
         }
       }),
-    [scope.target, disabled, hasLiveMenu]
+    [scope.target, disabled, hasLiveMenu, switching]
   )
 
   // The composer pick is sticky: a manual selection is pinned and every NEW
@@ -139,8 +144,21 @@ export function ModelPill({
   // the text changes, and a provider that declines leaves the core label.
   const pillLabel = useComposerModelPillLabel({ compact, model: currentModel, reasoningEffort: reasoningEffort || '' })
 
+  // A switch in flight swaps the chevron for a spinner in place: the label the
+  // user just picked stays visible (the optimistic paint is instant), and the
+  // spinning glyph is what says "the gateway has not answered yet" (#150011).
+  const busyGlyph = (
+    <span className="flex shrink-0 items-center" data-testid="model-pill-switching">
+      <GlyphSpinner className="opacity-60" spinner="braille" />
+    </span>
+  )
+
   const label = compact ? (
-    <ChevronDown className="size-3.5 shrink-0 opacity-70" />
+    switching ? (
+      busyGlyph
+    ) : (
+      <ChevronDown className="size-3.5 shrink-0 opacity-70" />
+    )
   ) : (
     <>
       {currentModel.trim() ? (
@@ -165,7 +183,7 @@ export function ModelPill({
           role="img"
         />
       )}
-      <ChevronDown className="size-2.5 shrink-0 opacity-50" />
+      {switching ? busyGlyph : <ChevronDown className="size-2.5 shrink-0 opacity-50" />}
     </>
   )
 
@@ -182,17 +200,21 @@ export function ModelPill({
     ? copy.modelTitle(providerDisplayName(currentProvider), currentModel || copy.modelNone)
     : copy.switchModel
 
-  const title = pinnedOverride ? `${baseTitle} — ${copy.modelPinned}` : baseTitle
+  // While a switch is in flight the pill reports "Switching model…" instead of
+  // the target name: the name is already painted optimistically, so repeating
+  // it would read as if the switch had landed.
+  const title = switching ? copy.modelSwitching : pinnedOverride ? `${baseTitle} — ${copy.modelPinned}` : baseTitle
 
   if (!model.modelMenuContent) {
     return (
       <Tip label={pinnedOverride ? `${copy.openModelPicker} — ${copy.modelPinned}` : copy.openModelPicker} side="top">
         <Button
+          aria-busy={switching || undefined}
           aria-label={copy.openModelPicker}
           className={pillClass}
           data-testid="model-pill"
           data-tour={tourMarker}
-          disabled={disabled}
+          disabled={disabled || switching}
           onClick={() => setModelPickerOpen(true)}
           type="button"
           variant="ghost"
@@ -219,11 +241,12 @@ export function ModelPill({
       <Tip label={title} side="top">
         <DropdownMenuTrigger asChild>
           <Button
+            aria-busy={switching || undefined}
             aria-label={title}
             className={pillClass}
             data-testid="model-pill"
             data-tour={tourMarker}
-            disabled={disabled}
+            disabled={disabled || switching}
             type="button"
             variant="ghost"
           >

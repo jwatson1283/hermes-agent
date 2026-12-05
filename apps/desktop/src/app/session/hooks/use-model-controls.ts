@@ -2,6 +2,7 @@ import type { ModelOptionsResult } from '@hermes/shared'
 import { type QueryClient } from '@tanstack/react-query'
 import { useCallback, useRef } from 'react'
 
+import { beginModelSwitchPending } from '@/app/session/model-switch-pending'
 import type { ModelSelection } from '@/app/shell/model-menu-panel'
 import { getGlobalModelInfo } from '@/hermes'
 import { useI18n } from '@/i18n'
@@ -514,7 +515,10 @@ export function useModelControls({
       const pickKey = modelPickKey(liveSessionId, cacheOwnerConnectionId, liveGatewayProfile)
       const pickToken = beginModelPick(pickKey, before, readSnapshot(), baseRevision)
 
-      const handleApplied = (token: number, result?: ModelSwitchResponse) => {
+      // Answers "did this pick land?" for the caller's confirmation toast: a
+      // superseded/overtaken pick settles without changing the route, and
+      // claiming it applied would confirm a switch the user did not get.
+      const handleApplied = (token: number, result?: ModelSwitchResponse): boolean => {
         const receipt = receiptFromSwitchResult(selection, result)
 
         const settlement = settleModelPick(pickKey, token, true, {
@@ -532,13 +536,13 @@ export function useModelControls({
               receipt?.revision
             )
 
-            return
+            return false
           }
 
           retireModelPickEpoch(pickKey, token)
           clearReconciledPickRoute(pickKey, token)
 
-          return
+          return false
         }
 
         noteReconciledPickRoute(
@@ -566,6 +570,8 @@ export function useModelControls({
         }
 
         cacheSelection(settlement.provider, settlement.model)
+
+        return true
       }
 
       // Settle an unapplied pick: leave newer server state intact on `overtaken`,
@@ -644,7 +650,7 @@ export function useModelControls({
           ...(confirmExpensiveModel ? { confirm_expensive_model: true } : {})
         })
 
-      const finishSwitch = (result: ModelSwitchResponse | undefined, token: number) => {
+      const finishSwitch = (result: ModelSwitchResponse | undefined, token: number, applied: boolean) => {
         noteQueuedLaunchPick(liveSessionId, touchesPrimary && result?.deferred ? selection : null, composerScope, token)
 
         // A pick made DURING a turn is queued by the gateway and applied at the
@@ -656,6 +662,19 @@ export function useModelControls({
           void queryClient.invalidateQueries({
             queryKey: modelOptionsQueryKey(liveGatewayProfile, liveSessionId, cacheOwnerConnectionId)
           })
+
+          // An applied switch used to be completely silent once the optimistic
+          // paint landed: the pill moved, nothing else said the gateway had
+          // accepted it (#150011). One ambient toast closes that gap — success
+          // only, because a superseded pick must not confirm a route the user
+          // never got, and `handleApplied` already answered that.
+          if (applied) {
+            notify({
+              id: `model-pick-applied-${liveSessionId}`,
+              kind: 'success',
+              message: t.shell.modelMenu.pickApplied(selection.model)
+            })
+          }
         } else {
           notify({
             id: `model-pick-deferred-${liveSessionId}`,
@@ -664,6 +683,13 @@ export function useModelControls({
           })
         }
       }
+
+      // Busy from the moment the request leaves until it settles: the picker
+      // closes on pick, so the pill is the only surface left to say "working"
+      // (#150011). Released in `finally` — every exit path (applied, deferred,
+      // confirm dialog, superseded, thrown) must clear it or the pill spins
+      // forever on a request nobody is waiting for.
+      const releasePending = beginModelSwitchPending(liveSessionId)
 
       try {
         const result = await requestSwitch()
@@ -719,13 +745,18 @@ export function useModelControls({
               cacheSelection(selection.provider, selection.model)
               retryToken = beginModelPick(pickKey, retryBefore, readSnapshot(), retryBaseRevision)
             },
-            requestConfirmed: () => requestSwitch(true),
-            finish: confirmedResult => {
-              if (retryToken !== null) {
-                handleApplied(retryToken, confirmedResult)
-              }
+            requestConfirmed: () => {
+              // The dialog's retry is a second request — the pill goes busy
+              // again for it, because the first release fired when the
+              // gateway answered `confirm_required`.
+              const releasePending = beginModelSwitchPending(liveSessionId)
 
-              finishSwitch(confirmedResult, retryToken ?? pickToken)
+              return requestSwitch(true).finally(releasePending)
+            },
+            finish: confirmedResult => {
+              const confirmedApplied = retryToken === null ? false : handleApplied(retryToken, confirmedResult)
+
+              finishSwitch(confirmedResult, retryToken ?? pickToken, confirmedApplied)
             },
             rollback: err => {
               if (retryToken === null) {
@@ -752,8 +783,9 @@ export function useModelControls({
           return false
         }
 
-        handleApplied(pickToken, result)
-        finishSwitch(result, pickToken)
+        const applied = handleApplied(pickToken, result)
+
+        finishSwitch(result, pickToken, applied)
 
         return true
       } catch (err) {
@@ -784,6 +816,8 @@ export function useModelControls({
         }
 
         return false
+      } finally {
+        releasePending()
       }
     },
     [cacheOwnerConnectionId, cacheProfile, copy, queryClient, requestGateway, t, updateModelOptionsCache]

@@ -374,6 +374,7 @@ export const arChrome = {
     appControls: 'تحكم التطبيق',
     modelMenu: {
       pickDeferred: (model: string) => `سيُطبَّق ${model} بدءًا من رسالتك التالية`,
+      pickApplied: (model: string) => `تم التبديل إلى ${model}`,
       search: 'البحث عن نموذج...',
       noModels: 'لا توجد نماذج',
       editModels: 'تحرير النماذج',
@@ -524,6 +525,7 @@ export const arChrome = {
       noModel: 'لا يوجد نموذج',
       switchModel: 'تبديل النموذج',
       openModelPicker: 'فتح اختيار النموذج',
+      modelSwitching: 'جارٍ تبديل النموذج…',
       modelPinned: 'النموذج مثبت',
       modelTitle: (provider, model) => `${provider}: ${model}`,
       providerModelTitle: (provider, model) => `${provider}: ${model}`

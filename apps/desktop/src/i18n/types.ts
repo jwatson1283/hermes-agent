@@ -3815,6 +3815,8 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       switchModel: string
       openModelPicker: string
       modelPinned: string
+      /** Pill tooltip while a switch is in flight; the name is already painted. */
+      modelSwitching: string
       modelTitle: (provider: string, model: string) => string
       providerModelTitle: (provider: string, model: string) => string
     }

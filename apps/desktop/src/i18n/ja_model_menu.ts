@@ -1,5 +1,6 @@
 export const jaModelMenu = {
   pickDeferred: (model: string) => `${model} は次のメッセージから適用されます`,
+  pickApplied: (model: string) => `${model} に切り替えました`,
   search: 'モデルを検索',
   noModels: 'モデルが見つかりません',
   editModels: 'モデルを編集…',

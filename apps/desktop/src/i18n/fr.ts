@@ -4806,6 +4806,7 @@ export const frOverrides = {
       noModel: 'aucun modèle',
       switchModel: 'Changer de modèle',
       openModelPicker: 'Ouvrir le sélecteur de modèles',
+      modelSwitching: 'Changement de modèle…',
       modelPinned:
         "épinglé par vous ; les nouvelles conversations l'utilisent au lieu de la valeur par défaut des paramètres",
       modelTitle: (provider, model) => `Modèle · ${provider} : ${model}`,

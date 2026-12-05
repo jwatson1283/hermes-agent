@@ -271,6 +271,7 @@ export const zhHantChrome = {
     appControls: '應用程式控制項',
     modelMenu: {
       pickDeferred: (model: string) => `${model} 將從你的下一則訊息開始生效`,
+      pickApplied: (model: string) => `已切換到 ${model}`,
       search: '搜尋模型',
       noModels: '找不到模型',
       editModels: '編輯模型…',
@@ -462,6 +463,7 @@ export const zhHantChrome = {
       noModel: '無模型',
       switchModel: '切換模型',
       openModelPicker: '開啟模型選擇器',
+      modelSwitching: '正在切換模型…',
       modelPinned: '已由你固定；新對話將使用此模型而非「設定」中的預設模型',
       modelTitle: (provider, model) => `模型 · ${provider}：${model}`,
       providerModelTitle: (provider, model) => `${provider} · ${model}`

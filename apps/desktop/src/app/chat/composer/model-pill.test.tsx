@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { ChatBarState } from '@/app/chat/composer/types'
 import { type SessionView, SessionViewProvider } from '@/app/chat/session-view'
+import { beginModelSwitchPending } from '@/app/session/model-switch-pending'
 import { ModelMenuCloseContext } from '@/app/shell/model-menu-panel'
 import { registry } from '@/contrib/registry'
 import { formatModelPillLabel } from '@/lib/model-status-label'
@@ -340,5 +341,54 @@ describe('ModelPill speed-tier gating', () => {
     )
 
     expect(screen.getByText('GPT-6.1-sol · Ultrafast')).toBeTruthy()
+  })
+})
+
+// #150011: the pill repaints the picked model optimistically, so without a busy
+// signal a slow (or agentless) switch is indistinguishable from a settled one.
+describe('ModelPill model-switch feedback', () => {
+  it('spins and latches the trigger while a switch is in flight', () => {
+    $activeSessionId.set('live-1')
+    setCurrentModel('gpt-6')
+
+    let release: () => void = () => {}
+
+    act(() => {
+      release = beginModelSwitchPending('live-1')
+    })
+
+    render(<ModelPill disabled={false} model={modelState({ modelMenuContent: <div /> })} />)
+
+    const trigger = screen.getByTestId('model-pill') as HTMLButtonElement
+
+    expect(screen.getByTestId('model-pill-switching')).toBeTruthy()
+    expect(trigger.disabled).toBe(true)
+    expect(trigger.getAttribute('aria-busy')).toBe('true')
+
+    act(() => {
+      release()
+    })
+
+    expect(screen.queryByTestId('model-pill-switching')).toBeNull()
+    expect((screen.getByTestId('model-pill') as HTMLButtonElement).disabled).toBe(false)
+  })
+
+  it('keeps the picked name visible while busy', () => {
+    $activeSessionId.set('live-2')
+    setCurrentModel('gpt-6')
+
+    let release: () => void = () => {}
+
+    act(() => {
+      release = beginModelSwitchPending('live-2')
+    })
+
+    render(<ModelPill disabled={false} model={modelState({ model: 'grok-4.5', provider: 'xai' })} />)
+
+    expect(screen.getByText(formatModelPillLabel('grok-4.5'))).toBeTruthy()
+
+    act(() => {
+      release()
+    })
   })
 })

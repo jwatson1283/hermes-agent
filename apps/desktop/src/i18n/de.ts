@@ -4797,6 +4797,7 @@ export const deOverrides = {
       noModel: 'kein Modell',
       switchModel: 'Modell wechseln',
       openModelPicker: 'Modell-Auswahl öffnen',
+      modelSwitching: 'Modell wird gewechselt…',
       modelPinned:
         'Von Ihnen angeheftet; neue Chats verwenden dieses Modell statt der Voreinstellung aus den Einstellungen',
       modelTitle: (provider, model) => `Modell · ${provider}: ${model}`,
