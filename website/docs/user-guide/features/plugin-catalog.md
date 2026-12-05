@@ -169,6 +169,153 @@ hermes plugins install snyk
 hermes plugins enable snyk
 ```
 
+### Example: an entry with its own runtime
+
+Some catalog plugins are *clients* for a program you install separately.
+`load-lock` is that shape: the entry contributes 19 `load_lock_*` tools, four
+hooks and a Load Lock dashboard tab, and every tool shells out to the
+`load-lock` CLI (Node >= 20), which keeps state in a per-user daemon on a Unix
+socket. The budget that daemon hands out is machine-wide and cooperative —
+Hermes, Claude Code, Codex, Cursor and plain MCP clients share one heavy-work
+queue — so builds and test suites take turns instead of thrashing the box. It
+does **not** lock plugin loading; Hermes's own catalog and config reads are
+unaffected.
+
+The program first, then the entry:
+
+```bash
+# Node >= 20; the plugin needs CLI 1.7.1 or newer
+npm install -g @aron98/load-lock@1.7.1
+
+hermes plugins install load-lock
+hermes plugins enable load-lock
+```
+
+Installing the plugin without the CLI is safe but inert: it loads, and each
+tool fails closed with exit code 70 rather than pretending it queued work.
+
+```json
+{"ok": false, "exit_code": 70, "error": "no load-lock runtime found: no `load-lock` >= 1.7.1 on PATH, no known runtime copy in ~/.local/state/load-lock, and the npx fallback is disabled (enable the auto_install setting or run `npm i -g @aron98/load-lock`)"}
+```
+
+#### Settings
+
+`hermes plugins config load-lock` lists them; the values live under
+`plugins.entries.load-lock.settings` in `config.yaml`.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `load_lock_command` | empty | Argv prefix to launch the CLI instead of the resolution ladder (PATH, then a known runtime in the state dir, then pinned `npx`). Set it for a wrapper or a non-PATH install. |
+| `auto_install` | `false` | Let the plugin fetch the pinned package with `npx` when no local runtime exists. This is a network call to the npm registry, so it is off by default. |
+| `pool` | `heavy` | Pool that `load_lock_acquire` takes permits from. |
+| `heartbeat` | `true` | Renew untracked-permit leases for live sessions, so a dead agent cannot strand one. |
+| `env_passthrough` | empty | Extra variable names for commands started by `load_lock_run_with_permit`, on top of the allowlist (`PATH`, `HOME`, locale, temp dirs, `LOAD_LOCK_*`, toolchain roots such as `JAVA_HOME`). Provider API keys are not passed unless you name them here. |
+| `inject_policy` | `true` | Inject the short policy brief into the first turn of every session and again after compaction. |
+
+A changed `load_lock_command` takes effect at the next gateway or session
+start — the resolved launcher is cached per process.
+
+#### The permit lifecycle
+
+`load_lock_acquire` is the only door to the budget. Pass a reason and a stable
+`op_key`; asking twice with the same key returns the pending request instead of
+queueing a second one:
+
+```text
+load_lock_acquire(reason="full test suite", op_key="test/all")
+```
+
+With capacity free it grants at once, and the permit starts a 120 s start
+deadline:
+
+```json
+{"ok": true, "exit_code": 0, "state": "granted", "request_id": "req_7cd5b48e…", "pool": "heavy", "permit_token": "prm_1c3c…", "start_deadline": 1796446795056}
+```
+
+The token is the credential for `release`, `run_with_permit`, `attach_pid` and
+`mark_started`; it is shown abbreviated here.
+
+On a busy machine the same call queues — exit code 68, and still `ok: true`,
+because queuing is a normal outcome, not a failed tool call:
+
+```json
+{"ok": true, "exit_code": 68, "state": "queued", "queue_position": 1, "request_id": "req_95697e8a…", "next_action": "Keep doing light work. Capacity will be offered to you in FIFO order; check load_lock_pending at tool boundaries or pass wait_ms next time."}
+```
+
+While queued, keep doing light work; offers arrive in the `pending` section of
+load-lock tool results and expire after 30 s, after which the request *pauses*
+until `load_lock_rejoin`. Out of light work, `load_lock_wait_for_turn` is a
+bounded sleep that auto-claims for you.
+
+Start the heavy command under the permit with `load_lock_run_with_permit`. It
+runs on this host in its own process group, returns a job immediately, and
+releases the permit when the job exits — so do not release it by hand:
+
+```json
+{"ok": true, "job_id": "job_70449_sldsi4", "state": "running", "running": true, "note": "Background job started under permit. Do NOT release the permit manually — it auto-releases when the job exits. …"}
+```
+
+Then sleep through the run instead of polling `job_status`:
+
+```json
+{"ok": true, "state": "finished", "job_id": "job_70449_sldsi4", "exit_code": 0, "output_tail": "example-job-ok\n", "duration_ms": 6235, "permit_released": true, "next_action": "The work is done and the permit has been released."}
+```
+
+`load_lock_status` is the machine-wide view (capacity, holders, offers, FIFO
+queue, paused requests); `load_lock_pending` is yours alone. The rest of the
+surface — `claim`, `decline`, `cancel`, `attach_pid`, `mark_started`,
+`job_status`, `job_stop`, `inspect_machine`, `get_config` and `configure`,
+`agent_guide` — follows the same playbook, which the policy brief summarises at
+session start and `load_lock_agent_guide` prints in full.
+
+Two hooks matter beyond the tools. `pre_llm_call` injects that brief; when it
+is off, nothing tells the model the queue exists. `pre_tool_call` gives
+`load_lock_run_with_permit` the same dangerous-command gate as the `terminal`
+tool: a command the detector flags is escalated to the usual approval prompt
+with a rule key such as `load-lock:delete in root path`, while ordinary heavy
+work like `npm test` passes silently. `on_session_end` cancels this session's
+queued requests and `post_compaction` re-arms the brief.
+
+#### Compatibility
+
+- The entry requires Hermes >= 0.23.0 and the version is checked before the
+  clone; an older one is refused with
+  `load-lock needs Hermes >=0.23.0; this is <version>.`
+- `platforms: [linux, macos]`. Elsewhere the catalog refuses the install
+  instead of attempting it:
+  `Plugin 'load-lock' is unavailable on win32; supported platforms: linux, macos.`
+  The CLI has a named-pipe transport that is unit-tested but has not been
+  verified on a Windows host, which is why the entry does not claim the
+  platform.
+- The CLI needs Node >= 20 and is installed separately, as above.
+- `load_lock_run_with_permit` executes on the host, so it only works when the
+  terminal backend is `local`. Under `docker`, `ssh`, `modal` or any other
+  sandbox it refuses (`…refused: Hermes's terminal backend is 'docker', and
+  this tool would run the command on the host, outside that sandbox.`) and
+  tells you to use `load_lock_mark_started` → the `terminal` tool →
+  `load_lock_release` instead.
+- The daemon is per user: state in `~/.local/state/load-lock` with a Unix
+  socket beside it. `LOAD_LOCK_STATE_DIR` and `LOAD_LOCK_SOCKET` redirect both,
+  which is how a test run stays clear of real permits.
+- No credentials, no telemetry. The only network call the plugin can make is
+  `auto_install`'s npm fetch.
+- The Desktop pane and the Load Lock status chip ship disabled, like every
+  Desktop half; enable them once under **Capabilities ▸ Plugins**.
+
+#### Troubleshooting
+
+| Symptom | Cause and fix |
+| --- | --- |
+| Every tool returns exit code 70, "no load-lock runtime found" | The CLI is missing or older than 1.7.1. Install it globally, point `load_lock_command` at your copy, or turn on `auto_install`. |
+| The same exit-70 result from `load_lock_acquire` also says "Your request was paused (offer expired or declined)" | Cosmetic in 1.7.1: the rejoin hint is appended even when nothing was queued. When `ok` is `false`, trust the error, not the `next_action`. |
+| `load_lock_run_with_permit` refuses: "terminal backend is 'docker'" | Run it on a `local` backend, or keep the permit and use `mark_started` + `terminal` + `release`. |
+| A permit is held by a session that is gone | `load-lock recover` lists holders with diagnostics; `load-lock recover force-release --id <request_id>` frees a stuck one; `load-lock doctor` reports state dir, socket and daemon versions. A granted permit that never starts is reclaimed after the 120 s deadline anyway. |
+| A queued request never moves | `load-lock status` shows the holder and the FIFO order; an unclaimed offer pauses the request after 30 s — call `load_lock_rejoin`, or let `load_lock_wait_for_turn` do it. |
+| The Desktop pane or status chip is missing | The Desktop half ships disabled; enable it under **Capabilities ▸ Plugins** and reopen the app. |
+
+The full playbook lives upstream: `load-lock agent-guide` on the CLI, or
+`load_lock_agent_guide` from an agent session.
+
 ### Platform plugins whose credentials are already set
 
 When the gateway starts (or rescans a served profile after its `.env` changes), it looks for
