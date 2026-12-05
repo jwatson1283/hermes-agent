@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { atom } from 'nanostores'
 import { useContext } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -8,6 +8,7 @@ import { type SessionView, SessionViewProvider } from '@/app/chat/session-view'
 import { beginModelSwitchPending } from '@/app/session/model-switch-pending'
 import { ModelMenuCloseContext } from '@/app/shell/model-menu-panel'
 import { registry } from '@/contrib/registry'
+import { BUNDLED_LOCALES, I18nProvider, resolveTranslations, TRANSLATIONS } from '@/i18n'
 import { formatModelPillLabel } from '@/lib/model-status-label'
 import {
   $activeSessionId,
@@ -346,8 +347,10 @@ describe('ModelPill speed-tier gating', () => {
 
 // #150011: the pill repaints the picked model optimistically, so without a busy
 // signal a slow (or agentless) switch is indistinguishable from a settled one.
+const busyCopy = TRANSLATIONS.en.shell.statusbar.modelSwitching
+
 describe('ModelPill model-switch feedback', () => {
-  it('spins and latches the trigger while a switch is in flight', () => {
+  it('spins while a switch is in flight, and stays focusable while it latches', () => {
     $activeSessionId.set('live-1')
     setCurrentModel('gpt-6')
 
@@ -362,7 +365,11 @@ describe('ModelPill model-switch feedback', () => {
     const trigger = screen.getByTestId('model-pill') as HTMLButtonElement
 
     expect(screen.getByTestId('model-pill-switching')).toBeTruthy()
-    expect(trigger.disabled).toBe(true)
+    // `aria-disabled`, never `disabled`: a native-disabled trigger is out of the
+    // tab order and refuses focus, which is what stranded the keyboard after a
+    // pick, and it can never show the "Switching model…" tooltip.
+    expect(trigger.disabled).toBe(false)
+    expect(trigger.getAttribute('aria-disabled')).toBe('true')
     expect(trigger.getAttribute('aria-busy')).toBe('true')
 
     act(() => {
@@ -371,6 +378,7 @@ describe('ModelPill model-switch feedback', () => {
 
     expect(screen.queryByTestId('model-pill-switching')).toBeNull()
     expect((screen.getByTestId('model-pill') as HTMLButtonElement).disabled).toBe(false)
+    expect(screen.getByTestId('model-pill').getAttribute('aria-disabled')).toBeNull()
   })
 
   it('keeps the picked name visible while busy', () => {
@@ -386,6 +394,185 @@ describe('ModelPill model-switch feedback', () => {
     render(<ModelPill disabled={false} model={modelState({ model: 'grok-4.5', provider: 'xai' })} />)
 
     expect(screen.getByText(formatModelPillLabel('grok-4.5'))).toBeTruthy()
+
+    act(() => {
+      release()
+    })
+  })
+
+  // M2: the picked name is painted optimistically, but a screen reader cannot
+  // see that paint. The busy accessible name has to carry both what is selected
+  // and what is happening, and the only live region in the pill must speak the
+  // same localized copy as the rest of the shell.
+  it('carries the model name and the busy copy in the accessible name', () => {
+    $activeSessionId.set('live-3')
+    setCurrentModel('gpt-6')
+
+    let release: () => void = () => {}
+
+    act(() => {
+      release = beginModelSwitchPending('live-3')
+    })
+
+    render(
+      <ModelPill
+        disabled={false}
+        model={modelState({ model: 'grok-4.5', provider: 'xai', modelMenuContent: <div /> })}
+      />
+    )
+
+    const trigger = screen.getByTestId('model-pill')
+    const accessibleName = trigger.getAttribute('aria-label') ?? ''
+
+    expect(accessibleName).toContain(formatModelPillLabel('grok-4.5'))
+    expect(accessibleName).toContain(busyCopy)
+
+    // `GlyphSpinner` defaults to an English "Loading"; the pill passes the
+    // localized string through instead.
+    const liveRegion = within(screen.getByTestId('model-pill-switching')).getByRole('status')
+    expect(liveRegion.getAttribute('aria-label')).toBe(busyCopy)
+    expect(liveRegion.getAttribute('aria-label')).not.toBe('Loading')
+
+    act(() => {
+      release()
+    })
+
+    // Once the switch settles, the busy copy leaves the name again.
+    expect(screen.getByTestId('model-pill').getAttribute('aria-label')).not.toContain(busyCopy)
+  })
+
+  it('carries the same busy copy on the fallback path with no live menu', () => {
+    $activeSessionId.set('live-4')
+    setCurrentModel('gpt-6')
+
+    let release: () => void = () => {}
+
+    act(() => {
+      release = beginModelSwitchPending('live-4')
+    })
+
+    render(<ModelPill disabled={false} model={modelState({ model: 'grok-4.5', provider: 'xai' })} />)
+
+    const trigger = screen.getByTestId('model-pill')
+    const accessibleName = trigger.getAttribute('aria-label') ?? ''
+
+    expect(accessibleName).toContain(formatModelPillLabel('grok-4.5'))
+    expect(accessibleName).toContain(busyCopy)
+    expect(within(screen.getByTestId('model-pill-switching')).getByRole('status').getAttribute('aria-label')).toBe(
+      busyCopy
+    )
+
+    act(() => {
+      release()
+    })
+  })
+
+  // Acceptance 2, behaviourally: the live region is the only thing a screen
+  // reader hears while the switch is in flight, so it has to be rendered from
+  // the active locale — the catalog test alone would not catch a component that
+  // reads TRANSLATIONS.en instead of the context.
+  it.each(BUNDLED_LOCALES.filter(locale => locale !== 'en'))('announces the switch in %s, not English', locale => {
+    $activeSessionId.set(`live-${locale}`)
+    setCurrentModel('gpt-6')
+
+    let release: () => void = () => {}
+
+    act(() => {
+      release = beginModelSwitchPending(`live-${locale}`)
+    })
+
+    render(
+      <I18nProvider configClient={null} initialLocale={locale}>
+        <ModelPill
+          disabled={false}
+          model={modelState({ model: 'grok-4.5', provider: 'xai', modelMenuContent: <div /> })}
+        />
+      </I18nProvider>
+    )
+
+    const copy = resolveTranslations(locale).shell.statusbar.modelSwitching
+
+    expect(copy).not.toBe(busyCopy)
+    expect(screen.getByTestId('model-pill').getAttribute('aria-label')).toContain(copy)
+    expect(within(screen.getByTestId('model-pill-switching')).getByRole('status').getAttribute('aria-label')).toBe(copy)
+
+    act(() => {
+      release()
+    })
+  })
+
+  // M1: `selectModel` arms the pending flag in the same tick the menu closes,
+  // so Radix's onCloseAutoFocus used to run against a natively disabled trigger
+  // → `focus()` was a no-op, the menu unmounted, and the keyboard was left on
+  // <body> with the next Tab restarting at the top of the window.
+  it('hands focus back to the trigger when a keyboard pick closes the menu', async () => {
+    $activeSessionId.set('live-5')
+    setCurrentModel('gpt-6')
+
+    let release: () => void = () => {}
+
+    // Same order as the real pick: arm the flag, then close.
+    function PickingChoice() {
+      const close = useContext(ModelMenuCloseContext)
+
+      return (
+        <button
+          onClick={() => {
+            release = beginModelSwitchPending('live-5')
+            close?.()
+          }}
+        >
+          Pick grok
+        </button>
+      )
+    }
+
+    render(<ModelPill disabled={false} model={modelState({ modelMenuContent: <PickingChoice /> })} />)
+
+    const trigger = screen.getByTestId('model-pill') as HTMLButtonElement
+    trigger.focus()
+
+    await act(async () => {
+      fireEvent.keyDown(trigger, { key: 'Enter' })
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+
+    const choice = await screen.findByText('Pick grok')
+    choice.focus()
+    fireEvent.click(choice)
+
+    await waitFor(() => expect(document.activeElement).toBe(trigger))
+    expect(trigger.disabled).toBe(false)
+    expect(trigger.getAttribute('aria-disabled')).toBe('true')
+
+    act(() => {
+      release()
+    })
+  })
+
+  // The latch still has to hold: the trigger is focusable now, so the close and
+  // the next Enter must not reopen the picker before the gateway answers.
+  it('does not reopen the picker from the trigger while busy', async () => {
+    $activeSessionId.set('live-6')
+    setCurrentModel('gpt-6')
+
+    let release: () => void = () => {}
+
+    act(() => {
+      release = beginModelSwitchPending('live-6')
+    })
+
+    render(<ModelPill disabled={false} model={modelState({ modelMenuContent: <div /> })} />)
+
+    const trigger = screen.getByTestId('model-pill')
+    trigger.focus()
+
+    await act(async () => {
+      fireEvent.keyDown(trigger, { key: 'Enter' })
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+
+    expect(trigger.getAttribute('aria-expanded')).toBe('false')
 
     act(() => {
       release()

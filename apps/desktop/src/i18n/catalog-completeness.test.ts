@@ -112,3 +112,19 @@ describe.each(COMPLETE_LOCALES)('%s desktop catalog', locale => {
     }
   })
 })
+
+// The composer model pill's only live region is the busy spinner, and it used
+// to announce GlyphSpinner's English "Loading" in every locale. The pill now
+// passes `shell.statusbar.modelSwitching` through, so every bundled locale has
+// to actually carry that string (#150011 follow-up).
+it('translates the model-switch live-region copy in every bundled locale', () => {
+  for (const locale of BUNDLED_LOCALES) {
+    const copy = TRANSLATIONS[locale].shell.statusbar.modelSwitching
+
+    expect(copy.trim(), locale).not.toBe('')
+
+    if (locale !== 'en') {
+      expect(copy, locale).not.toBe(TRANSLATIONS.en.shell.statusbar.modelSwitching)
+    }
+  }
+})

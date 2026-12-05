@@ -144,12 +144,27 @@ export function ModelPill({
   // the text changes, and a provider that declines leaves the core label.
   const pillLabel = useComposerModelPillLabel({ compact, model: currentModel, reasoningEffort: reasoningEffort || '' })
 
+  // Hoisted out of the JSX so the busy accessible name can repeat exactly what
+  // a sighted user sees — including a `composer.modelPill` override.
+  const visibleModelLabel = currentModel.trim()
+    ? (pillLabel ??
+      formatModelPillLabel(currentModel, {
+        fastMode,
+        requireCapabilities: !runtimeId,
+        serviceTier,
+        supportsFast: model.supportsFast,
+        supportsUltrafast: model.supportsUltrafast
+      }))
+    : ''
+
   // A switch in flight swaps the chevron for a spinner in place: the label the
   // user just picked stays visible (the optimistic paint is instant), and the
   // spinning glyph is what says "the gateway has not answered yet" (#150011).
+  // The spinner is the pill's only live region, so it has to speak the shell's
+  // copy instead of GlyphSpinner's English "Loading" default.
   const busyGlyph = (
     <span className="flex shrink-0 items-center" data-testid="model-pill-switching">
-      <GlyphSpinner className="opacity-60" spinner="braille" />
+      <GlyphSpinner ariaLabel={copy.modelSwitching} className="opacity-60" spinner="braille" />
     </span>
   )
 
@@ -161,17 +176,8 @@ export function ModelPill({
     )
   ) : (
     <>
-      {currentModel.trim() ? (
-        <span className="truncate">
-          {pillLabel ??
-            formatModelPillLabel(currentModel, {
-              fastMode,
-              requireCapabilities: !runtimeId,
-              serviceTier,
-              supportsFast: model.supportsFast,
-              supportsUltrafast: model.supportsUltrafast
-            })}
-        </span>
+      {visibleModelLabel ? (
+        <span className="truncate">{visibleModelLabel}</span>
       ) : (
         <GlyphSpinner className="opacity-50" spinner="braille" />
       )}
@@ -201,21 +207,40 @@ export function ModelPill({
     : copy.switchModel
 
   // While a switch is in flight the pill reports "Switching model…" instead of
-  // the target name: the name is already painted optimistically, so repeating
-  // it would read as if the switch had landed.
+  // the target name. That is right for the TOOLTIP, which pops up over the
+  // painted name — repeating it there would read as if the switch had landed —
+  // but wrong for the accessible name, which a screen-reader user has no paint
+  // to fall back on (#150011 follow-up).
   const title = switching ? copy.modelSwitching : pinnedOverride ? `${baseTitle} — ${copy.modelPinned}` : baseTitle
+
+  const busyAccessibleName = visibleModelLabel ? `${visibleModelLabel} — ${copy.modelSwitching}` : copy.modelSwitching
+
+  // The trigger stays FOCUSABLE while busy (`aria-disabled`, never `disabled`):
+  // Radix restores focus to it when the menu closes, and a natively disabled
+  // button refuses that focus — which dropped the keyboard onto <body> and made
+  // the next Tab restart at the top of the window. It also keeps the busy
+  // tooltip reachable, which a disabled button can never show. The latch is
+  // enforced by ignoring open requests instead (see `setMenuOpen`).
+  const busyProps = {
+    'aria-busy': switching || undefined,
+    'aria-disabled': switching || undefined,
+    disabled
+  }
 
   if (!model.modelMenuContent) {
     return (
       <Tip label={pinnedOverride ? `${copy.openModelPicker} — ${copy.modelPinned}` : copy.openModelPicker} side="top">
         <Button
-          aria-busy={switching || undefined}
-          aria-label={copy.openModelPicker}
+          {...busyProps}
+          aria-label={switching ? busyAccessibleName : copy.openModelPicker}
           className={pillClass}
           data-testid="model-pill"
           data-tour={tourMarker}
-          disabled={disabled || switching}
-          onClick={() => setModelPickerOpen(true)}
+          onClick={() => {
+            if (!switching) {
+              setModelPickerOpen(true)
+            }
+          }}
           type="button"
           variant="ghost"
         >
@@ -229,6 +254,12 @@ export function ModelPill({
   // this pill (a toolbar button), so without the release the Enter that
   // committed a model also swallows whatever you type next.
   const setMenuOpen = (next: boolean) => {
+    // A focusable trigger can be clicked or Entered while a switch is in
+    // flight, so the picker has to be held shut here instead of by `disabled`.
+    if (next && switching) {
+      return
+    }
+
     setOpen(next)
 
     if (!next) {
@@ -241,12 +272,11 @@ export function ModelPill({
       <Tip label={title} side="top">
         <DropdownMenuTrigger asChild>
           <Button
-            aria-busy={switching || undefined}
-            aria-label={title}
+            {...busyProps}
+            aria-label={switching ? busyAccessibleName : title}
             className={pillClass}
             data-testid="model-pill"
             data-tour={tourMarker}
-            disabled={disabled || switching}
             type="button"
             variant="ghost"
           >
