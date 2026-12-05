@@ -439,6 +439,44 @@ describe('synthesizeSpeechClientDirect', () => {
     expect((init.headers as Record<string, string>)['xi-api-key']).toBe('sk_tts')
   })
 
+  // #150010: the streaming session prefetches sentence n+1 while n is audible, so
+  // a barge has to be able to cancel a request it has not consumed yet. That only
+  // works if the caller's AbortSignal reaches the provider init — on both wires,
+  // since which one runs is a backend config choice.
+  it('threads the caller AbortSignal into whichever wire is configured', async () => {
+    const controller = new AbortController()
+
+    const wires = [
+      { base_url: 'https://api.openai.com/v1', provider: 'openai', wire: 'openai-speech' },
+      { base_url: 'https://api.elevenlabs.io/v1', provider: 'elevenlabs', wire: 'elevenlabs-tts' }
+    ] as const
+
+    for (const wire of wires) {
+      const fetchMock = vi.fn(async () => new Response(new ArrayBuffer(4), { status: 200 }))
+
+      vi.stubGlobal('fetch', fetchMock)
+
+      await synthesizeSpeechClientDirect({ ...openaiTts, ...wire }, 'Hello there.', controller.signal)
+
+      const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
+
+      expect(init.signal, wire.wire).toBe(controller.signal)
+    }
+  })
+
+  it('omits the signal entirely when the caller passes none', async () => {
+    const fetchMock = vi.fn(async () => new Response(new ArrayBuffer(4), { status: 200 }))
+
+    vi.stubGlobal('fetch', fetchMock)
+
+    await synthesizeSpeechClientDirect(openaiTts, 'Hello there.')
+
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
+
+    // The sync/relay-facing callers still get the plain one-shot request shape.
+    expect(init.signal).toBeUndefined()
+  })
+
   it('throws on provider rejection', async () => {
     vi.stubGlobal(
       'fetch',
