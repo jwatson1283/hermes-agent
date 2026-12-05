@@ -41,6 +41,7 @@ on it proves nothing.
 import importlib.util
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -90,6 +91,27 @@ SOURCE_ENV = "HERMES_TEST_LOAD_LOCK_SRC"
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 STUB_CLI = FIXTURES / "load_lock_cli_stub.py"
 GENERIC_RULE_KEY = "load-lock:run_with_permit"
+
+
+# ── the wait ceiling (H1 of the load-lock review) ────────────────────────────
+
+
+def _host_sequential_deadline_ms() -> int:
+    """The deadline core puts on one sequential tool call, read from core.
+
+    ``agent.tool_executor`` owns the number — ``timeouts.tools.sequential_call``,
+    420 s by default — and exempts only ``delegate_task`` and
+    ``manage_connections``; a catalog plugin cannot add itself to that list.
+    Reading it here instead of writing 420 in the test is the point: if core
+    moves the ceiling, this gate moves with it.
+    """
+    from agent.tool_executor import _resolve_sequential_tool_timeout
+
+    seconds = _resolve_sequential_tool_timeout()
+    if seconds is None or seconds <= 0:
+        pytest.skip("timeouts.tools.sequential_call is disabled on this host")
+    assert seconds is not None  # pytest.skip is NoReturn; static checkers need the hint
+    return int(seconds * 1000)
 
 
 # ── the entry ────────────────────────────────────────────────────────────────
@@ -161,6 +183,20 @@ def test_known_issues_reach_the_install_prompt_without_blocking(entry):
     assert "Known issues:" in summary
     for issue in entry.known_issues:
         assert issue.rstrip(".") in summary
+
+
+def test_the_entry_discloses_the_host_wait_ceiling(entry):
+    # A wait left at the shipped default is cut off by the host before it can
+    # return its still_queued checkpoint, so the entry has to name the ceiling
+    # — at the number this host actually enforces, and with advice that fits
+    # inside it.
+    deadline_ms = _host_sequential_deadline_ms()
+    known = " ".join(entry.known_issues)
+    assert "timeouts.tools.sequential_call" in known
+    assert f"{deadline_ms // 1000} s" in known
+    advice = re.search(r"under (\d+) s", known)
+    assert advice, known
+    assert int(advice.group(1)) * 1000 < deadline_ms
 
 
 def test_the_name_resolves_the_way_the_installer_types_it(entry, monkeypatch):
@@ -457,6 +493,21 @@ def test_wait_for_turn_passes_the_bound_through(harness):
     assert result["state"] == "still_queued"
     argv = harness.stub.argv_for("wait")
     assert argv[argv.index("--timeout") + 1] == "250"
+
+
+def test_the_shipped_default_wait_exceeds_the_host_deadline(harness, entry):
+    # Measured through the handler, not read off the source: called with no
+    # timeout_ms, the bound the plugin hands the CLI comes back as waited_ms.
+    # While that bound is longer than the host's deadline the entry's warning
+    # is load-bearing; when upstream narrows the default, this fails and the
+    # entry line and the guide paragraph should go with it.
+    deadline_ms = _host_sequential_deadline_ms()
+    result = harness.call(
+        "load_lock_wait_for_turn", {"request_id": "req_1"}, session_id="s"
+    )
+    assert result["ok"] is True and result["state"] == "still_queued"
+    assert result["waited_ms"] > deadline_ms
+    assert f"{deadline_ms // 1000} s" in " ".join(entry.known_issues)
 
 
 def test_a_hung_cli_becomes_a_failed_call_not_a_hung_agent(harness):
