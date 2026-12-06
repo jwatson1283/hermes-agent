@@ -73,7 +73,7 @@ import { startSimplifiedAgentSession } from '../simplified-new-session-model'
 import type { SimplifiedAgent } from '../use-simplified-agents'
 
 import { formatCollapsedRollupSpoken, PortalCollapsedRollup } from './portal-collapsed-rollup'
-import { useCollapsedLiveSummary } from './portal-live-mark'
+import { PortalRowMark, useCollapsedLiveSummary } from './portal-live-mark'
 import { usePortalProjectsCopy } from './portal-projects-copy'
 
 /** Custom MIME type keeps project reorders from claiming agent, machine, or session drags. */
@@ -383,11 +383,7 @@ function ProjectChats({
             data-slot="portal-project-draft-chat"
             onClick={() => requestComposerFocus()}
           >
-            <span aria-hidden className="portal-row-mark" data-slot="session-status" data-state="idle">
-              <span>
-                <span />
-              </span>
-            </span>
+            <PortalRowMark slot="session-status" state="draft" />
             <span className="truncate">{newChatLabel}</span>
           </div>
         </div>

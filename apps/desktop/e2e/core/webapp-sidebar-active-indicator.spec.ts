@@ -95,12 +95,13 @@ test('Portal sidebar renders HADESK-284 glyphs, labels, zero border arcs, hover 
       await expect(unreadRow).not.toHaveAttribute('data-working', 'true')
       await expect(unreadRow.locator('[data-glyph="spinner"]')).toHaveCount(0)
 
-      // Idle row: quiet dot, timestamp, zero spinner/arc.
-      await expect(idleRow.locator('.portal-row-mark[data-state="idle"]')).toBeVisible()
+      // Idle row: the reserved leading slot, no dot, timestamp, zero spinner/arc.
+      await expect(idleRow.locator('.portal-row-mark[data-state="idle"]')).toBeAttached()
+      await expect(idleRow.locator('.portal-row-mark[data-state="idle"] > span')).toHaveCount(0)
       await expect(idleRow.locator('[data-glyph="spinner"]')).toHaveCount(0)
 
       // Verify visual geometry & color separation in real Chromium:
-      // - Titles remain vertically aligned across spinner and dot rows (no horizontal shift).
+      // - Titles remain vertically aligned across spinner, dot and empty-slot rows (no horizontal shift).
       // - Running title ink matches full-ink unread brightness (not dimmed like idle).
       // - Running spinner color (brand) differs from unread dot (primary text ink).
       // - Hovering the running row swaps the label to `•••` with zero row-height reflow.

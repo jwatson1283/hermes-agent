@@ -18,13 +18,11 @@ import { sessionTitle } from '@/lib/chat-runtime'
 import { MoreHorizontal } from '@/lib/icons'
 import { SESSION_ROW_AREAS } from '@/lib/session-row-slots'
 import { coarseElapsed } from '@/lib/time'
-import { useStoreSelector, useStoresSelector } from '@/lib/use-session-slice'
+import { useStoreSelector } from '@/lib/use-session-slice'
 import { recordIaAction } from '@/store/ia-metrics'
 import { $interfaceMode, type InterfaceMode } from '@/store/interface-mode'
 import { $activeGatewayProfile, defaultAgentDisplayName } from '@/store/profile'
-import { $projectOwnerBySessionId, $projects } from '@/store/projects'
 import { $activeSessionId, knownSessionOwner, ownerLookupSessionRows, sessionPinId } from '@/store/session'
-import { $sessionColorById, $sessionColorOverrides, sessionColorFor } from '@/store/session-color'
 import { $sessionDotStateById, hasLiveTurn, type SessionDotState } from '@/store/session-dot-state'
 import { $focusedSessionIsTile } from '@/store/session-focus'
 import { canOpenSessionOwner } from '@/store/session-owner-open'
@@ -202,25 +200,6 @@ const PIN_METRIC = {
   pinned: 'ia.pin.pinned_request',
   agent: 'ia.pin.agent_request'
 } as const
-
-/** Live status marks the row. Every row leads with a dot, quiet when settled (notif 16292:15533,
- *  16292:15604), so the titles of a list share one inset. */
-function SessionRowMark({ row, state }: { row: SessionInfo; state: SessionDotState }) {
-  // A settled row leads with the session's resolved color — the user's override
-  // or the inherited project color, the same resolution classic's
-  // `SessionStatusDot` makes — so picking a color is visible here too (HADESK-73).
-  // Subscribed to every store the resolver reads, and re-resolved on each
-  // notification: a color set from the row menu (or a project color landing
-  // later) repaints the mark in place. Reading it through `sessionColorFor` from
-  // a subscription that only watched the map would go stale for a row the map
-  // misses. With no color the CSS ink stands, keeping the shared row inset.
-  const color = useStoresSelector(
-    [$sessionColorById, $projects, $projectOwnerBySessionId, $sessionColorOverrides],
-    () => sessionColorFor(row)
-  )
-
-  return <PortalRowMark color={color} slot="session-status" state={state} />
-}
 
 function formatRowAge(
   row: SessionInfo,
@@ -521,7 +500,7 @@ function SessionRow({ row, selected, surface, now, sortable, onMove, ...props }:
       }}
       ref={attachRow}
     >
-      <SessionRowMark row={row} state={dotState} />
+      <PortalRowMark slot="session-status" state={dotState} />
       {/* Wrappers with no box: a row no plugin decorates (or one it declines) keeps its geometry. */}
       <span className="contents" data-slot="session-row-leading">
         <SessionRowSlot area={SESSION_ROW_AREAS.leading} sessionId={sessionPinId(row)} />

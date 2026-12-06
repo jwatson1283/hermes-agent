@@ -9,12 +9,10 @@ import { PaneVisibleContext } from '@/components/pane-shell/pane-visibility'
 import { RootTooltipProvider } from '@/components/ui/tooltip'
 import type { SessionInfo } from '@/hermes'
 import { createClientSessionState } from '@/lib/chat-runtime'
-import { PROFILE_SWATCHES } from '@/lib/profile-color'
 import { setInterfaceMode } from '@/store/interface-mode'
 import { $liveWorkRoster } from '@/store/live-work-roster'
 import { $activeGatewayProfile } from '@/store/profile'
-import { $activeSessionId, $selectedStoredSessionId, $sessions, sessionPinId } from '@/store/session'
-import { $sessionColorOverrides, setSessionColorOverride } from '@/store/session-color'
+import { $activeSessionId, $selectedStoredSessionId, $sessions } from '@/store/session'
 import { $sessionTiles, clearAllSessionStates, publishSessionState } from '@/store/session-states'
 import { $subagentsBySession } from '@/store/subagents'
 import { makeCwdSession } from '@/test/session-info'
@@ -25,14 +23,11 @@ import { SimplifiedSessionList } from './simplified-session-list'
 
 const noop = () => {}
 
-// A real picker value (the row menu's Appearance submenu writes PROFILE_SWATCHES).
-const SWATCH = PROFILE_SWATCHES[0]
-
-function mount(sessions: SessionInfo[]) {
+function mount(sessions: SessionInfo[], activeSessionId: string | null = null) {
   return render(
     <MemoryRouter><StableNavigateProvider><RootTooltipProvider>
       <SimplifiedSessionList
-        activeSessionId={null}
+        activeSessionId={activeSessionId}
         ambiguousIds={new Set()}
         onArchiveSession={noop}
         onBranchSession={noop}
@@ -44,19 +39,6 @@ function mount(sessions: SessionInfo[]) {
       />
     </RootTooltipProvider></StableNavigateProvider></MemoryRouter>
   )
-}
-
-/** The innermost span of the settled mark — the element the stylesheet paints. */
-const idleInk = (container: HTMLElement) =>
-  container.querySelector<HTMLElement>('.portal-row-mark[data-state="idle"] > span > span')!
-
-/** jsdom normalizes whatever color it is handed, so compare against that same form. */
-function painted(color: string) {
-  const probe = document.createElement('span')
-
-  probe.style.backgroundColor = color
-
-  return probe.style.backgroundColor
 }
 
 beforeEach(() => {
@@ -72,7 +54,6 @@ beforeEach(() => {
   $activeSessionId.set(null)
   $sessions.set([])
   $sessionTiles.set([])
-  $sessionColorOverrides.set({})
 })
 
 afterEach(() => {
@@ -85,78 +66,69 @@ afterEach(() => {
   $subagentsBySession.set({})
   $sessions.set([])
   $sessionTiles.set([])
-  $sessionColorOverrides.set({})
   $apiRequestScope.set({ connectionId: null, profile: null })
 })
 
-describe('the settled row mark', () => {
-  it('paints the session color where the user picked it, and restores the default ink when cleared', () => {
+describe('the settled row mark (HADESK-443)', () => {
+  it('leaves an unselected idle row without a dot while keeping its leading gutter', () => {
     const session = makeCwdSession('/www/app', {
       connection_id: 'local',
-      id: 'chosen',
+      id: 'settled',
       profile: 'default',
-      title: 'Colored row'
+      title: 'Settled row'
     })
 
     $sessions.set([session])
     const { container } = mount([session])
+    const row = container.querySelector<HTMLElement>('.portal-session-row')!
+    const mark = row.firstElementChild as HTMLElement
 
-    // No color chosen: the row keeps the stylesheet's neutral ink, no inline paint.
-    expect(idleInk(container).style.backgroundColor).toBe('')
-
-    // Picking a color repaints the mark in place (no remount, no stale subscription).
-    // The non-empty guard keeps the comparison honest if jsdom ever drops the value.
-    const expected = painted(SWATCH)
-
-    expect(expected).not.toBe('')
-
-    act(() => setSessionColorOverride(sessionPinId(session), SWATCH))
-    expect(idleInk(container).style.backgroundColor).toBe(expected)
-
-    // Clearing falls back to that same neutral ink.
-    act(() => setSessionColorOverride(sessionPinId(session), null))
-    expect(idleInk(container).style.backgroundColor).toBe('')
+    // The slot is still the row's first box (the stylesheet's `--portal-sidebar-dot` width),
+    // so this title shares the inset every live row's title has.
+    expect(mark.classList.contains('portal-row-mark')).toBe(true)
+    expect(mark.getAttribute('data-state')).toBe('idle')
+    // ... but a settled row paints nothing inside it.
+    expect(mark.childElementCount).toBe(0)
+    expect(mark.querySelector('[data-glyph]')).toBeNull()
   })
 
-  it('colors a row whose color was picked under its durable lineage id', () => {
-    // The row menu writes `sessionPinId(row)`, which is the lineage ROOT once
-    // auto-compression has rotated the live id. The paint must resolve through
-    // that key, not the row's current id.
+  it('leaves the selected idle chat without a dot too, keeping only the row highlight', () => {
     const session = makeCwdSession('/www/app', {
-      _lineage_root_id: 'root',
       connection_id: 'local',
-      id: 'compressed',
+      id: 'selected',
       profile: 'default',
-      title: 'Colored row'
+      title: 'Selected row'
     })
 
     $sessions.set([session])
-    setSessionColorOverride(sessionPinId(session), SWATCH)
-    const { container } = mount([session])
+    const { container } = mount([session], session.id)
+    const row = container.querySelector<HTMLElement>('.portal-session-row')!
+    const mark = row.firstElementChild as HTMLElement
 
-    expect(idleInk(container).style.backgroundColor).toBe(painted(SWATCH))
+    // Selection paints the row and takes the title to full ink; it never adds a mark.
+    expect(row.getAttribute('aria-current')).toBe('page')
+    expect(mark.getAttribute('data-state')).toBe('idle')
+    expect(mark.childElementCount).toBe(0)
+    expect(mark.querySelector('[data-glyph]')).toBeNull()
   })
 
-  it('yields to a live semantic mark: an unread row keeps its own dot, not the session color', () => {
+  it('keeps the solid unread dot distinct from an idle row', () => {
     const session: SessionInfo = {
       ...makeCwdSession('/www/app', {
         connection_id: 'local',
-        id: 'chosen',
+        id: 'unread',
         profile: 'default',
-        title: 'Colored row'
+        title: 'Unread row'
       }),
       unread: true
     }
 
     $sessions.set([session])
-    setSessionColorOverride(sessionPinId(session), SWATCH)
     const { container } = mount([session])
-
-    const mark = container.querySelector('.portal-row-mark')!
+    const mark = container.querySelector<HTMLElement>('.portal-row-mark')!
 
     expect(mark.getAttribute('data-state')).toBe('unread')
-    // SessionStatusDot owns this dot; the session color never overpaints it.
-    expect(mark.querySelector<HTMLElement>('[style*="background"]')).toBeNull()
+    expect(mark.querySelector('.portal-indicator-dot--unread[data-glyph="dot"]')).not.toBeNull()
   })
 
   it('HADESK-284: replaces the pulsing violet delegating mark with a dotted ring and Simple/Advanced label', () => {

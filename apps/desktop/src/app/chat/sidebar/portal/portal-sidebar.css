@@ -395,8 +395,8 @@
 
 /* ── Sections (Centre 16292:15509) ────────────────────────────────────────────────────────────
    Each section is a block under a sentence-case mono caption, separated from the next by whitespace
-   only. Rows bleed 12px past the caption's 32px inset so their fills hold the leading dot, which
-   stands on the inset; their titles start 12px after it. */
+   only. Rows bleed 12px past the caption's 32px inset so their fills hold the leading slot — a live
+   dot or a settled row's empty gutter — which stands on the inset; their titles start 12px after it. */
 
 .portal-sidebar .portal-section {
   display: flex;
@@ -823,17 +823,10 @@ button.portal-section-title:hover {
   border-radius: 50%;
 }
 
-.portal-row-mark[data-state='idle'] > span > span {
-  background: var(--portal-sidebar-dot-ink);
-}
-
+/* A settled row keeps the slot but paints nothing (HADESK-443); only a draft shows the hollow ring. */
 .portal-row-mark[data-state='draft'] > span > span {
   border: 1px solid var(--portal-sidebar-dot-ink);
   background: transparent;
-}
-
-[aria-current='page'] > .portal-row-mark[data-state='idle'] > span > span {
-  background: var(--portal-sidebar-row-selected-ink);
 }
 
 /* Agent Screen uses data-state="working" for an agent-held live screen (DESIGN.md: green) and

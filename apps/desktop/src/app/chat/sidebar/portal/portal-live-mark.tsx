@@ -144,24 +144,17 @@ export function PortalStatusGlyph({ state, className }: { state: PortalGlyphStat
 interface PortalRowMarkProps {
   state: SessionDotState
   slot: 'collapsed-live-status' | 'session-status'
-  /** The settled dot's resolved color (override → project); the live states paint their own. */
-  color?: null | string
   className?: string
 }
 
 /** The portal sidebar's leading mark for a resolved state. All glyphs are decorative
- *  (`aria-hidden="true"`); the semantic state lives in the row's accessible name. */
-export function PortalRowMark({ state, slot, color, className }: PortalRowMarkProps) {
+ *  (`aria-hidden="true"`); the semantic state lives in the row's accessible name. A settled
+ *  (`idle`) row renders the empty 5px slot only, so its title keeps the shared row inset. */
+export function PortalRowMark({ state, slot, className }: PortalRowMarkProps) {
   const markClassName = cn('portal-row-mark', className)
 
   if (state === 'idle') {
-    return (
-      <span aria-hidden="true" className={markClassName} data-slot={slot} data-state="idle">
-        <span>
-          <span style={color ? { backgroundColor: color } : undefined} />
-        </span>
-      </span>
-    )
+    return <span aria-hidden="true" className={markClassName} data-slot={slot} data-state="idle" />
   }
 
   if (state === 'draft') {

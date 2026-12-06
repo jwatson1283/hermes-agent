@@ -40,7 +40,8 @@
   --portal-sidebar-section-gap: 0.5rem;
   --portal-sidebar-label-top: 0.625rem;
   --portal-sidebar-label-bottom: 0.5rem;
-  /* The 5px leading dot, 12px before the title (16px past its box in Figma's item). */
+  /* The 5px leading slot — a live dot, or the empty reserved gutter on a settled row — 12px before
+     the title (16px past its box in Figma's item). */
   --portal-sidebar-dot: 0.3125rem;
   --portal-sidebar-dot-gap: 0.75rem;
   /* Tags, ages and statuses: Figma's Nous/Uppercase, the mono signal font at 10px, 0.6px tracking. */
@@ -130,7 +131,7 @@
   --portal-sidebar-chat-title: calc(
     var(--portal-sidebar-chat-start) + var(--portal-sidebar-dot) + var(--portal-sidebar-chat-dot-gap)
   );
-  /* A settled row's dot: the row's ink, quieter than its title; the open chat's in full ink. */
+  /* A draft row's hollow mark: the row's ink, quieter than its title. */
   --portal-sidebar-dot-ink: var(--ui-text-quaternary);
   /* Captions, tags, subtitles and ages take the ladder's floor where Figma's .3-.4 fail AA. */
   --portal-sidebar-label: var(--ui-text-quaternary);
