@@ -225,6 +225,36 @@ class TestEnsureTccAnchor:
         assert alias.is_file() and not alias.is_symlink()
         assert alias.read_bytes() == venv_py.read_bytes()
 
+    def test_repairs_alias_overwritten_by_self_exec_shim(self, tmp_path):
+        # 2026-12-04 incident (t_51a5d70e): a worker created a scratch
+        # ``python3`` symlink pointing at ``.venv/bin/python3`` and then ran
+        # ``printf '#!/bin/sh\nexec <venv>/bin/python3 "$@"\n' > $SHIM/python3``.
+        # The redirect followed the symlink and truncated the real alias in
+        # place to a 79-byte wrapper that exec'd itself, so every process
+        # resolving that interpreter hung with no output. ``bin/python`` and
+        # the anchor marker stayed valid, so doctor reported "active" and
+        # ensure skipped the (non-symlink) alias: the drift was invisible.
+        # The shim is never executed here — repair must not need to run it.
+        store_bin = _build_store(tmp_path)
+        root = _build_checkout(tmp_path, store_bin=store_bin, anchored=True)
+        venv_bin = root / ".venv" / "bin"
+        venv_py = venv_bin / "python"
+        alias = venv_bin / "python3"
+        alias.unlink()
+        alias.write_bytes(
+            f'#!/bin/sh\nexec {venv_bin / "python3"} "$@"\n'.encode()
+        )
+        alias.chmod(0o755)
+
+        assert tcc.tcc_anchor_state(root)[0] == "stale"
+
+        anchored = tcc.ensure_tcc_anchor(root)
+
+        assert anchored == venv_py
+        assert alias.is_file() and not alias.is_symlink()
+        assert alias.read_bytes() == venv_py.read_bytes()
+        assert tcc.tcc_anchor_state(root)[0] == "active"
+
     def test_reanchors_after_patch_bump(self, tmp_path):
         old_bin = _build_store(tmp_path, version="3.11.15")
         root = _build_checkout(tmp_path, store_bin=old_bin, anchored=True)

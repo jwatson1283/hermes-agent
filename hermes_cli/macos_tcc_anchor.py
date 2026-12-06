@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import hashlib
 import logging
 import os
 import platform
@@ -220,8 +221,36 @@ def _copy_alias(venv_bin: Path, name: str, anchor: Path) -> bool:
         return False
 
 
-def _materialize_aliases(venv_bin: Path, anchor: Path, *, refresh: bool = False) -> bool:
-    """Materialize uv alias names as real-file copies; True only if every needed one succeeded."""
+def _is_anchor_copy(alias: Path, anchor: Path) -> bool:
+    """True only for a real-file alias byte-identical to *anchor*.
+
+    Size first (the 2026-12-04 self-exec shim at ``bin/python3`` was 79 B
+    against an 18 MB interpreter, so drift fails there), then a full digest
+    so a same-size truncation/rewrite cannot pass. A symlink is never a
+    copy: it is the #95541 crash shape regardless of its target's bytes.
+    Content comparison, never execution — probing a suspect alias by
+    running it is exactly the hang (t_51a5d70e) this check exists to catch.
+    """
+
+    def _digest(p: Path) -> str:
+        h = hashlib.sha256()
+        with p.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    try:
+        if alias.is_symlink() or not alias.is_file():
+            return False
+        if alias.stat().st_size != anchor.stat().st_size:
+            return False
+        return _digest(alias) == _digest(anchor)
+    except OSError:
+        return False
+
+
+def _alias_names(venv_bin: Path) -> list[str]:
+    """Required alias names plus any ``python3``/``python3.N`` already present."""
     names = set(_ALIAS_NAMES)
     try:
         names.update(
@@ -229,11 +258,21 @@ def _materialize_aliases(venv_bin: Path, anchor: Path, *, refresh: bool = False)
         )
     except OSError:
         pass
+    return sorted(names)
+
+
+def _materialize_aliases(venv_bin: Path, anchor: Path, *, refresh: bool = False) -> bool:
+    """Materialize uv alias names as real-file copies; True only if every needed one succeeded."""
     ok = True
-    for name in sorted(names):
+    for name in _alias_names(venv_bin):
         alias = venv_bin / name
         try:
-            if refresh or alias.is_symlink() or not alias.exists():
+            if (
+                refresh
+                or alias.is_symlink()
+                or not alias.exists()
+                or not _is_anchor_copy(alias, anchor)
+            ):
                 ok = _copy_alias(venv_bin, name, anchor) and ok
         except OSError:
             ok = False
@@ -365,4 +404,16 @@ def tcc_anchor_state(project_root: Path | None = None) -> tuple[str, str]:
     source_file = _interpreter_file(source)
     expected = _marker_value(source_file) if source_file is not None else source
     status = "active" if _marker_matches(venv_py.parent, expected) else "stale"
+    if status == "active":
+        # The marker only asserts ``bin/python``. An alias overwritten in
+        # place (79 B self-exec shim, t_51a5d70e) leaves the marker valid,
+        # so a present alias that is not a byte-identical copy of the
+        # anchor is drift doctor must report — by content, never by
+        # executing the suspect file.
+        venv_bin = venv_py.parent
+        for name in _alias_names(venv_bin):
+            alias = venv_bin / name
+            if (alias.is_symlink() or alias.exists()) and not _is_anchor_copy(alias, venv_py):
+                status = "stale"
+                break
     return status, str(venv_py)
