@@ -3297,6 +3297,7 @@ cli:
     bundle_load_failed: "{command} のバンドルの読み込みに失敗しました"
     loading_bundle: "バンドルを読み込み中: {name}（{count} 件のスキル）"
     skipped_missing: "見つからないスキルをスキップしました: {names}"
+    skipped_disabled: "無効なスキルをスキップしました: {names}"
     stacked_load_failed: "{command} のスタックされたスキルの読み込みに失敗しました"
     loading_stacked: "スタックされたスキル {count} 件を読み込み中: {names}"
     loading_skill: "スキルを読み込み中: {name}"

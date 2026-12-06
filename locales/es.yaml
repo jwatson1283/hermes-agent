@@ -3297,6 +3297,7 @@ cli:
     bundle_load_failed: "No se pudo cargar el paquete de {command}"
     loading_bundle: "Cargando paquete: {name} ({count} skills)"
     skipped_missing: "Skills ausentes omitidas: {names}"
+    skipped_disabled: "Skills deshabilitadas omitidas: {names}"
     stacked_load_failed: "No se pudieron cargar las skills apiladas de {command}"
     loading_stacked: "Cargando {count} skills apiladas: {names}"
     loading_skill: "Cargando skill: {name}"

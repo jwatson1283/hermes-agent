@@ -3314,6 +3314,7 @@ cli:
     bundle_load_failed: "Nem sikerült betölteni a(z) {command} csomagját"
     loading_bundle: "Csomag betöltése: {name} ({count} skill)"
     skipped_missing: "Hiányzó skillek kihagyva: {names}"
+    skipped_disabled: "Letiltott skillek kihagyva: {names}"
     stacked_load_failed: "Nem sikerült betölteni a(z) {command} egymásra épülő skilljeit"
     loading_stacked: "{count} egymásra épülő skill betöltése: {names}"
     loading_skill: "Skill betöltése: {name}"

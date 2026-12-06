@@ -3602,6 +3602,7 @@ cli:
     bundle_load_failed: "Échec du chargement du bundle pour {command}"
     loading_bundle: "Chargement du bundle : {name} ({count} skills)"
     skipped_missing: "Skills manquantes ignorées : {names}"
+    skipped_disabled: "Skills désactivées ignorées : {names}"
     stacked_load_failed: "Échec du chargement des skills empilées pour {command}"
     loading_stacked: "Chargement de {count} skills empilées : {names}"
     loading_skill: "Chargement de la skill : {name}"

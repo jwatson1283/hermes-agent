@@ -3297,6 +3297,7 @@ cli:
     bundle_load_failed: "{command} için paket yüklenemedi"
     loading_bundle: "Paket yükleniyor: {name} ({count} skill)"
     skipped_missing: "Eksik skill'ler atlandı: {names}"
+    skipped_disabled: "Devre dışı skill'ler atlandı: {names}"
     stacked_load_failed: "{command} için yığınlanmış skill'ler yüklenemedi"
     loading_stacked: "{count} yığınlanmış skill yükleniyor: {names}"
     loading_skill: "Skill yükleniyor: {name}"

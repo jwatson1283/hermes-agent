@@ -3297,6 +3297,7 @@ cli:
     bundle_load_failed: "加载 {command} 的技能包失败"
     loading_bundle: "正在加载技能包：{name}（{count} 个技能）"
     skipped_missing: "已跳过缺失的技能：{names}"
+    skipped_disabled: "已跳过停用的技能：{names}"
     stacked_load_failed: "加载 {command} 的叠加技能失败"
     loading_stacked: "正在加载 {count} 个叠加技能：{names}"
     loading_skill: "正在加载技能：{name}"

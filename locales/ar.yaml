@@ -3297,6 +3297,7 @@ cli:
     bundle_load_failed: "فشل تحميل الحزمة لـ {command}"
     loading_bundle: "جارٍ تحميل الحزمة: {name} ({count} مهارة)"
     skipped_missing: "تم تخطّي مهارات مفقودة: {names}"
+    skipped_disabled: "تم تخطّي مهارات معطّلة: {names}"
     stacked_load_failed: "فشل تحميل المهارات المتراكبة لـ {command}"
     loading_stacked: "جارٍ تحميل {count} مهارة متراكبة: {names}"
     loading_skill: "جارٍ تحميل المهارة: {name}"

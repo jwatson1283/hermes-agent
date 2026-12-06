@@ -3297,6 +3297,7 @@ cli:
     bundle_load_failed: "Theip ar an gcuach a lódáil do {command}"
     loading_bundle: "Ag lódáil cuaiche: {name} ({count} scil)"
     skipped_missing: "Scipeáladh scileanna ar iarraidh: {names}"
+    skipped_disabled: "Scipeáladh scileanna díchumasaithe: {names}"
     stacked_load_failed: "Theip ar scileanna cruachta a lódáil do {command}"
     loading_stacked: "Ag lódáil {count} scil chruachta: {names}"
     loading_skill: "Ag lódáil scile: {name}"
