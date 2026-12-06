@@ -198,6 +198,20 @@ describe('settled tool rows in an overlapping transcript refresh', () => {
 describe('graftRefreshedTailOntoBackfill settled-card continuity across exits', () => {
   const ids = (messages: ChatMessage[]): string[] => messages.map(message => message.id)
 
+  /** Messages that would paint this call as an interactive card. */
+  const carriersOf = (messages: ChatMessage[], toolCallId: string): ChatMessage[] =>
+    messages.filter(message => message.parts.some(part => part.type === 'tool-call' && part.toolCallId === toolCallId))
+
+  // Row order alone cannot see a duplicate card: the same toolCallId carried by
+  // both the standalone card and the final reply row paints two cards, because
+  // the renderer keys on messageId as well as toolCallId. Assert the part.
+  const expectPaintedOnceOnCard = (messages: ChatMessage[], card: ChatMessage, toolCallId: string): void => {
+    const carriers = carriersOf(messages, toolCallId)
+
+    expect(carriers).toHaveLength(1)
+    expect(carriers[0]).toBe(card)
+  }
+
   /** The exact composition the periodic background refresh applies. */
   const refreshed = (page: ChatMessage[], previous: ChatMessage[]): ChatMessage[] =>
     preserveLocalSystemNotices(
@@ -228,6 +242,8 @@ describe('graftRefreshedTailOntoBackfill settled-card continuity across exits', 
     // The window's own card objects survive; no second copy is minted.
     expect(merged.filter(message => message.id === clarify.id)).toEqual([clarify])
     expect(merged.filter(message => message.id === setup.id)).toEqual([setup])
+    expectPaintedOnceOnCard(merged, clarify, 'request-clarify')
+    expectPaintedOnceOnCard(merged, setup, 'request-setup_mcp')
   })
 
   it('keeps settled cards when the page replaces the whole window (anchor at 0)', () => {
@@ -235,12 +251,10 @@ describe('graftRefreshedTailOntoBackfill settled-card continuity across exits', 
     const previous = [row(10, 'user'), row(20, 'assistant'), clarify]
     const page = [row(10, 'user'), row(20, 'assistant'), row(30, 'user')]
 
-    expect(ids(graftRefreshedTailOntoBackfill(page, previous))).toEqual([
-      page[0].id,
-      page[1].id,
-      clarify.id,
-      page[2].id
-    ])
+    const merged = graftRefreshedTailOntoBackfill(page, previous)
+
+    expect(ids(merged)).toEqual([page[0].id, page[1].id, clarify.id, page[2].id])
+    expectPaintedOnceOnCard(merged, clarify, 'request-clarify')
   })
 
   it('keeps settled cards after their predecessor deep in a multi-page window', () => {
@@ -266,7 +280,11 @@ describe('graftRefreshedTailOntoBackfill settled-card continuity across exits', 
     const first = graftRefreshedTailOntoBackfill(overlapPage, previous)
     const nextPage = [row(20, 'assistant'), row(30, 'user'), row(40, 'assistant'), row(50, 'user'), row(60, 'assistant')]
 
-    expect(ids(graftRefreshedTailOntoBackfill(nextPage, first))).toEqual(ids(first).concat(nextPage[4].id))
+    const second = graftRefreshedTailOntoBackfill(nextPage, first)
+
+    expect(ids(second)).toEqual(ids(first).concat(nextPage[4].id))
+    expectPaintedOnceOnCard(second, clarify, 'request-clarify')
+    expectPaintedOnceOnCard(first, clarify, 'request-clarify')
     // Re-running the same refresh is a no-op in identity terms.
     expect(ids(graftRefreshedTailOntoBackfill(overlapPage, first))).toEqual(ids(first))
   })
@@ -318,5 +336,53 @@ describe('graftRefreshedTailOntoBackfill settled-card continuity across exits', 
     const page = [row(10, 'user'), row(30, 'user'), row(40, 'assistant')]
 
     expect(ids(graftRefreshedTailOntoBackfill(page, previous))).toEqual(ids(page))
+  })
+
+  // The shapes below put the card between its user row and the turn's final
+  // reply, with the page re-emitting that reply without the tool part — the
+  // fold `retainCompletedTurnTools` was written for. Anchoring must not also
+  // re-attach the part to the reply: one call, one painted card.
+  it('paints an anchored call once, on the standalone card, at the anchor-0 exit', () => {
+    const clarify = question('clarify', { response: 'File A' })
+    const previous = [row(30, 'user'), clarify, row(40, 'assistant')]
+    const page = [row(30, 'user'), row(40, 'assistant'), row(50, 'user')]
+
+    const merged = graftRefreshedTailOntoBackfill(page, previous)
+
+    expect(ids(merged)).toEqual([page[0].id, clarify.id, page[1].id, page[2].id])
+    expectPaintedOnceOnCard(merged, clarify, 'request-clarify')
+    const reply = merged.find(message => message.rowId === 40)
+
+    expect(reply?.parts.some(part => part.type === 'tool-call' && part.toolCallId === 'request-clarify')).toBe(false)
+  })
+
+  it('paints an anchored call once, on the standalone card, at the prefix-replace exit', () => {
+    const clarify = question('clarify', { response: 'File A' })
+    const previous = [row(10, 'assistant'), row(20, 'user'), clarify, row(30, 'assistant')]
+    const page = [row(20, 'user'), row(30, 'assistant'), row(40, 'user')]
+
+    const merged = graftRefreshedTailOntoBackfill(page, previous)
+
+    expect(ids(merged)).toEqual([previous[0].id, page[0].id, clarify.id, page[1].id, page[2].id])
+    expectPaintedOnceOnCard(merged, clarify, 'request-clarify')
+    const reply = merged.find(message => message.rowId === 30)
+
+    expect(reply?.parts.some(part => part.type === 'tool-call' && part.toolCallId === 'request-clarify')).toBe(false)
+  })
+
+  it('paints an anchored call once across a repeated ordinary refresh', () => {
+    const clarify = question('clarify', { response: 'File A' })
+    const previous = [row(30, 'user'), clarify, row(40, 'assistant')]
+    const firstPage = [row(20, 'assistant'), row(30, 'user'), row(40, 'assistant'), row(50, 'user')]
+    const first = graftRefreshedTailOntoBackfill(firstPage, previous)
+
+    expect(ids(first)).toEqual([firstPage[0].id, firstPage[1].id, clarify.id, firstPage[2].id, firstPage[3].id])
+    expectPaintedOnceOnCard(first, clarify, 'request-clarify')
+
+    const nextPage = [...firstPage, row(60, 'assistant')]
+    const second = graftRefreshedTailOntoBackfill(nextPage, first)
+
+    expect(ids(second)).toEqual([...ids(first), nextPage[4].id])
+    expectPaintedOnceOnCard(second, clarify, 'request-clarify')
   })
 })

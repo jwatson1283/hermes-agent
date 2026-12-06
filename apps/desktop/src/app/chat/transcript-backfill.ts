@@ -630,8 +630,11 @@ export function graftRefreshedTailOntoBackfill(refreshedTail: ChatMessage[], pre
     anchorRowId !== undefined &&
     previous.slice(0, anchor).every(message => message.rowId === undefined || message.rowId < anchorRowId)
 
+  // Preserve before retain: once the standalone card is inside the window,
+  // retain's existingIds sees its call and does not re-attach a second copy
+  // to the final reply row, which would paint the same card twice.
   if (anchor === 0) {
-    return preserveSettledToolCards(retainCompletedTurnTools(refreshedTail, previous), previous)
+    return retainCompletedTurnTools(preserveSettledToolCards(refreshedTail, previous), previous)
   }
 
   if (prefixIsEarlier) {
@@ -650,8 +653,8 @@ export function graftRefreshedTailOntoBackfill(refreshedTail: ChatMessage[], pre
       .slice(0, anchor)
       .filter(message => message.rowId !== undefined || !refreshedIds.has(message.id))
 
-    return preserveSettledToolCards(
-      retainCompletedTurnTools(prefix.length ? [...prefix, ...refreshedTail] : refreshedTail, previous),
+    return retainCompletedTurnTools(
+      preserveSettledToolCards(prefix.length ? [...prefix, ...refreshedTail] : refreshedTail, previous),
       previous
     )
   }
@@ -662,11 +665,11 @@ export function graftRefreshedTailOntoBackfill(refreshedTail: ChatMessage[], pre
   // tail really did cover. Take the page. This is what keeps a finished reply
   // through a long tool turn.
   if (pageCoversWindow(previous, refreshedIds, refreshedRowIds)) {
-    return preserveSettledToolCards(retainCompletedTurnTools(refreshedTail, previous), previous)
+    return retainCompletedTurnTools(preserveSettledToolCards(refreshedTail, previous), previous)
   }
 
-  return preserveSettledToolCards(
-    retainCompletedTurnTools(mergeOverlappingTail(previous, refreshedTail), previous),
+  return retainCompletedTurnTools(
+    preserveSettledToolCards(mergeOverlappingTail(previous, refreshedTail), previous),
     previous
   )
 }
