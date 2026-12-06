@@ -100,7 +100,17 @@ the same file. The README at the pinned commit renders there by default, and
 6. **Declared capabilities must match reality.** The `capabilities:` block
    (tools, hooks, middleware, env vars) must match what the plugin actually
    registers at the pinned commit. Validation fails the entry otherwise —
-   undeclared capability creep is treated as a security issue.
+   undeclared capability creep is treated as a security issue. The
+   pinned-source gate enforces the file-level half before it imports anything:
+   the entry's `provides_tools` / `provides_hooks` / `provides_middleware` must
+   equal the pinned native manifest's own declarations at that sha (`hooks:` is
+   the manifest's alias for hooks), and this check gates even when the entry's
+   `requires_hermes` excludes the core CI validates against — only the
+   capability probe may fail there. Where the probe runs, it closes the loop
+   from manifest to actual registrations. A portable package (`plugin.json`)
+   declares no `provides_*` lists, so a non-empty entry block on one warns as
+   unverifiable instead of failing. The standalone structural validator stays
+   schema-only and does not fetch the pin; it does not enforce this rule.
 7. **The install scanner runs at admission.** `hermes plugins validate` includes
    the `security scan` check: `dangerous` fails the entry; `caution` findings
    appear as warnings in the CI log and the reviewer reads them before merging.
@@ -209,7 +219,9 @@ the same file. The README at the pinned commit renders there by default, and
    Hermes (a server declaration key an older release ignores). `version` matches the
    pinned code — the pinned-source gate compares it with the version the pinned
    manifest itself declares at that sha (`plugin.json` for a portable package,
-   `plugin.yaml`/`plugin.yml` for a legacy one) and rejects the entry on a
+   `plugin.yaml`/`plugin.yml` for a legacy one — or, when the manifest declares
+   none, the package's `pyproject.toml` `[project].version` beside it) and
+   rejects the entry on a
    disagreement: identical labels match, and otherwise PEP 440 equality decides
    (`1.4` matches a package declaring `1.4.0`). When the entry omits `version`, or
    the pinned package declares no version, there is nothing to disagree with and

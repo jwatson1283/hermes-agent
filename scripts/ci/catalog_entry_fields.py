@@ -2,6 +2,7 @@
 """Read the PR-controlled clone source of one catalog entry and print it as one JSON object.
 
 Prints ``{"REPO": ..., "SHA": ..., "SUBDIR": ..., "ATTESTED": ..., "VERSION": ...,
+"CAP_TOOLS": ..., "CAP_HOOKS": ..., "CAP_MIDDLEWARE": ...,
 "REQUIRES_HERMES": ..., "BAD": ...}``,
 every value a string (``ATTESTED`` is newline-separated). These fields are
 PR-controlled, so the entry is rejected here (non-empty ``BAD``) before anything uses them: the
@@ -113,6 +114,36 @@ def _version(data: object) -> tuple[str, str]:
 _KNOWN_PLATFORMS = frozenset({"linux", "macos", "windows"})
 
 
+def _capabilities(data: object) -> tuple[dict[str, list[str]], str]:
+    """The entry's declared ``capabilities`` lists and the rejection for a malformed one.
+
+    The pinned gate compares these with the pinned manifest's own declaration
+    (README rule 6) and echoes disagreements into the log, so each list must
+    already be the structural validator's shape — a list of strings — and each
+    name a plain whitespace-free token: the lists travel here newline-joined,
+    so a name carrying whitespace (an empty string, a newline smuggling a
+    workflow command) would re-frame the transport or forge a log line.
+    ``requires_env`` is not carried: nothing compares it with the pin.
+    """
+    caps = data.get("capabilities") if isinstance(data, dict) else None
+    if caps is None:
+        caps = {}
+    if not isinstance(caps, dict):
+        return {}, "capabilities must be a mapping"
+    declared: dict[str, list[str]] = {}
+    for key in ("provides_tools", "provides_hooks", "provides_middleware"):
+        if key not in caps:
+            declared[key] = []
+            continue
+        value = caps[key]
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            return {}, f"capabilities.{key} must be a list of strings"
+        if any(not item or any(ch.isspace() for ch in item) for item in value):
+            return {}, f"capabilities.{key} entries must be plain names without whitespace"
+        declared[key] = value
+    return declared, ""
+
+
 def _platforms(data: object) -> list[str]:
     platforms = data.get("platforms") if isinstance(data, dict) else None
     if not isinstance(platforms, list):
@@ -121,7 +152,8 @@ def _platforms(data: object) -> list[str]:
 
 
 def source_fields(data: object) -> dict[str, str]:
-    """REPO, SHA, SUBDIR, ATTESTED, VERSION, DEFAULT, PLATFORMS, REQUIRES_HERMES and the BAD verdict for a parsed entry."""
+    """REPO, SHA, SUBDIR, ATTESTED, VERSION, CAP_TOOLS, CAP_HOOKS, CAP_MIDDLEWARE, DEFAULT,
+    PLATFORMS, REQUIRES_HERMES and the BAD verdict for a parsed entry."""
     mapping = data if isinstance(data, dict) else {}
     repo = str(mapping.get("repo", ""))
     sha = mapping.get("sha", "")
@@ -131,15 +163,19 @@ def source_fields(data: object) -> dict[str, str]:
     subdir = subdir_raw if isinstance(subdir_raw, str) else ""
     attested, attested_bad = _attested(data)
     version_label, version_bad = _version(data)
+    capabilities, capabilities_bad = _capabilities(data)
     requires_hermes, requires_bad = _requires_hermes(data)
     bad = _rejection(data, repo, sha, subdir_raw, subdir) or attested_bad or version_bad \
-        or requires_bad
+        or capabilities_bad or requires_bad
     return {
         "REPO": repo,
         "SHA": str(sha),
         "SUBDIR": subdir,
         "ATTESTED": "\n".join(attested),
         "VERSION": version_label,
+        "CAP_TOOLS": "\n".join(capabilities.get("provides_tools", [])),
+        "CAP_HOOKS": "\n".join(capabilities.get("provides_hooks", [])),
+        "CAP_MIDDLEWARE": "\n".join(capabilities.get("provides_middleware", [])),
         # A ``default: ">=X"`` spec is a default too (on Hermes X+), so it gets the same venv-rebuild lint.
         "DEFAULT": "true" if mapping.get("default") is True or (
             isinstance(mapping.get("default"), str) and mapping["default"].strip()) else "",

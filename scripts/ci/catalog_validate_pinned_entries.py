@@ -12,8 +12,17 @@ The supply-chain half of the plugin-catalog admission gate. For every entry path
 * a ``version`` label that disagrees with the version that same manifest declares at the pin
   (README rule 14): the label is what catalog cards show and what the live-catalog merge
   tiebreaks on, so a pin bump that forgets it — or fat-fingers it — must fail admission, not
-  ship. When either side declares no version there is nothing to disagree with: the gate warns
-  (an unverifiable label) and passes, because both schemas treat ``version`` as optional;
+  ship. When the manifest declares no version, ``pyproject.toml``'s ``[project].version`` at
+  the pin is the fallback source; when neither side declares one there is nothing to disagree
+  with: the gate warns (an unverifiable label) and passes, because both schemas treat
+  ``version`` as optional;
+* a ``capabilities`` block that disagrees with the pinned native manifest's own
+  ``provides_tools`` / ``provides_hooks`` / ``provides_middleware`` (README rule 6): an
+  understated block hides capability creep, so the sets must match exactly. This reads files
+  only, so it gates even when the entry's ``requires_hermes`` excludes this core and the
+  capability probe below is the only check allowed to fail. A portable ``plugin.json``
+  declares no ``provides_*`` lists to compare with, so a non-empty entry block warns there
+  instead of failing;
 * a failing ``hermes plugins validate --install-deps --catalog-entry <entry>``: the entry's
   maintainer-reviewed ``reviewed_scan_findings`` leave the scan verdict at this pin exactly as they
   do for a catalog install, each one printed with its reason; one that no longer occurs warns.
@@ -45,6 +54,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 
 _FIELDS_SCRIPT = Path(__file__).resolve().with_name("catalog_entry_fields.py")
@@ -114,8 +124,8 @@ def _substituted(output: bytes) -> str:
     return os.fsdecode(output.replace(b"\0", b"")).rstrip("\n")
 
 
-_FIELDS = ("REPO", "SHA", "SUBDIR", "ATTESTED", "VERSION", "DEFAULT", "PLATFORMS",
-           "REQUIRES_HERMES", "BAD")
+_FIELDS = ("REPO", "SHA", "SUBDIR", "ATTESTED", "VERSION", "CAP_TOOLS", "CAP_HOOKS",
+           "CAP_MIDDLEWARE", "DEFAULT", "PLATFORMS", "REQUIRES_HERMES", "BAD")
 # Flip to True (or pass --fail-on-default-rebuild) to make default: true venv rebuilds a hard CI error.
 _FAIL_ON_DEFAULT_PLUGIN_REBUILD = False
 
@@ -189,15 +199,11 @@ def _check_confinement(clone_dir: str, plugin_dir: str, subdir: str) -> None:
         raise EntryRejected("a symlink in the repo resolves outside the pinned clone")
 
 
-def pinned_package_version(plugin_dir: str) -> str:
-    """The version the pinned package declares for itself, or ``""`` when it declares none.
-
-    The manifest is the one ``validate_entry`` already selected, in ``_MANIFESTS``
-    order — a native ``plugin.yaml``/``plugin.yml`` wins over a portable
-    ``plugin.json`` beside it, as it does at load time, so only that file's
-    ``version`` counts. A numeric YAML/JSON version is stringified the way the
-    runtime manifest parsers stringify it (``version: 1.30`` reads back ``"1.3"``);
-    anything else (a mapping, a list, a bool) is not a version at all.
+def _selected_manifest(plugin_dir: str) -> tuple[str, object]:
+    """``(name, parsed data)`` of the manifest ``validate_entry`` selected, in
+    ``_MANIFESTS`` order — a native ``plugin.yaml``/``plugin.yml`` wins over a portable
+    ``plugin.json`` beside it, as it does at load time. ``("", {})`` when none exists
+    (unreachable once ``validate_entry`` has found one); an unparseable manifest rejects.
     """
     for name in _MANIFESTS:
         manifest = f"{plugin_dir}/{name}"
@@ -216,13 +222,49 @@ def pinned_package_version(plugin_dir: str) -> str:
             # line in main() could be made to forge a second workflow command.
             detail = str(exc).replace("\r", " ").replace("\n", " ")
             raise EntryRejected(f"pinned manifest {name} is unparseable: {detail}") from exc
-        raw = data.get("version") if isinstance(data, dict) else None
-        if raw is None:
-            return ""
-        if isinstance(raw, bool) or not isinstance(raw, (str, int, float)):
-            raise EntryRejected(f"pinned manifest {name} declares a non-scalar version: {raw!r}")
-        return str(raw)
-    return ""  # unreachable once validate_entry has found a manifest; stay total
+        return name, data
+    return "", {}
+
+
+def _pyproject_version(plugin_dir: str) -> str:
+    """``pyproject.toml`` ``[project].version`` beside the manifest, or ``""``.
+
+    Only consulted when the selected manifest declares no version of its own, so a
+    package whose manifest is the source of truth is never second-guessed by a stale
+    ``pyproject.toml``. An absent, unparseable or non-scalar value declares nothing
+    (a ``dynamic = ["version"]`` package has no static version to compare with).
+    """
+    path = f"{plugin_dir}/pyproject.toml"
+    if not os.path.isfile(path):
+        return ""
+    try:
+        data = tomllib.loads(Path(path).read_text(encoding="utf-8-sig"))
+    except Exception:
+        return ""
+    project = data.get("project") if isinstance(data, dict) else None
+    raw = project.get("version") if isinstance(project, dict) else None
+    if raw is None or isinstance(raw, bool) or not isinstance(raw, (str, int, float)):
+        return ""
+    return str(raw)
+
+
+def pinned_package_version(plugin_dir: str) -> str:
+    """The version the pinned package declares for itself, or ``""`` when it declares none.
+
+    Only the selected manifest's ``version`` counts — a native
+    ``plugin.yaml``/``plugin.yml`` wins over a portable ``plugin.json`` beside it, as
+    it does at load time — with ``pyproject.toml`` as the fallback when the manifest
+    is silent. A numeric YAML/JSON version is stringified the way the runtime
+    manifest parsers stringify it (``version: 1.30`` reads back ``"1.3"``);
+    anything else (a mapping, a list, a bool) is not a version at all.
+    """
+    name, data = _selected_manifest(plugin_dir)
+    raw = data.get("version") if isinstance(data, dict) else None
+    if raw is None:
+        return _pyproject_version(plugin_dir)
+    if isinstance(raw, bool) or not isinstance(raw, (str, int, float)):
+        raise EntryRejected(f"pinned manifest {name} declares a non-scalar version: {raw!r}")
+    return str(raw)
 
 
 def _versions_match(entry_version: str, package_version: str) -> bool:
@@ -273,6 +315,87 @@ def _check_version(entry: str, entry_version: str, plugin_dir: str) -> None:
     if not _versions_match(entry_version, package_version):
         raise EntryRejected(f"entry version {entry_version!r} does not match the pinned "
                             f"package version {shown!r} (README rule 14)")
+
+
+def _pinned_capabilities(plugin_dir: str) -> dict[str, list[str]] | None:
+    """The selected manifest's own ``provides_*`` declarations, or ``None`` for portable.
+
+    A native manifest declares ``provides_tools`` / ``provides_hooks`` (the bundled
+    ``hooks:`` spelling counts the same, as the runtime and ``hermes plugins
+    validate`` read it) / ``provides_middleware``; an absent key declares an empty
+    list, exactly as the loaders' defaults read it. A present-but-malformed
+    declaration (a bare string where a list belongs) fails closed: it is not a
+    declaration anything registers under. ``None`` — a portable ``plugin.json``
+    package — means the schema carries no ``provides_*`` lists to compare with.
+    """
+    name, data = _selected_manifest(plugin_dir)
+    if name == "plugin.json":
+        return None
+    mapping = data if isinstance(data, dict) else {}
+    declared: dict[str, list[str]] = {}
+    for key, spellings in (
+        ("provides_tools", ("provides_tools",)),
+        ("provides_hooks", ("provides_hooks", "hooks")),
+        ("provides_middleware", ("provides_middleware",)),
+    ):
+        raw = None
+        used = spellings[0]
+        for spelling in spellings:
+            if spelling in mapping:
+                raw, used = mapping[spelling], spelling
+                break
+        if raw is None:
+            declared[key] = []
+            continue
+        shown = str(raw).replace("\r", " ").replace("\n", " ")
+        if not isinstance(raw, list):
+            raise EntryRejected(f"pinned manifest {name} {used} is not a list: {shown!r}")
+        if not all(isinstance(item, str) for item in raw):
+            raise EntryRejected(f"pinned manifest {name} {used} must be a list of strings: {shown!r}")
+        declared[key] = raw
+    return declared
+
+
+def _one_line(name: str) -> str:
+    # Manifest-declared names are plugin-controlled: one line, or the ::error
+    # line in main() could be made to forge a second workflow command.
+    return name.replace("\r", " ").replace("\n", " ")
+
+
+def _check_capabilities(entry: str, entry_tools: list[str], entry_hooks: list[str],
+                        entry_middleware: list[str], plugin_dir: str) -> None:
+    """README rule 6: the entry's ``capabilities`` block must match the pinned manifest.
+
+    Exact set equality per list — an understated block is capability creep the
+    card never disclosed, an overstated one promises tools the pin does not
+    declare. File-only, so it runs before (and independently of) the capability
+    probe: an entry capped below this core still has its block checked here.
+    A portable ``plugin.json`` declares no ``provides_*`` lists, so a non-empty
+    entry block there is unverifiable rather than wrong: warn and pass, the same
+    posture as an undeclared version.
+    """
+    entry_sets = {
+        "provides_tools": set(entry_tools),
+        "provides_hooks": set(entry_hooks),
+        "provides_middleware": set(entry_middleware),
+    }
+    declared = _pinned_capabilities(plugin_dir)
+    if declared is None:
+        if any(entry_sets.values()):
+            message = ("entry declares capabilities that cannot be checked: a portable "
+                       "plugin.json package declares no provides_* lists (README rule 6)")
+            print(f"::warning file={_escape_gha_property(entry)}::{_escape_gha_data(message)}")
+        return
+    for key in ("provides_tools", "provides_hooks", "provides_middleware"):
+        mine, theirs = entry_sets[key], set(declared[key])
+        if mine == theirs:
+            continue
+        only_entry = ", ".join(_one_line(item) for item in sorted(mine - theirs))
+        only_manifest = ", ".join(_one_line(item) for item in sorted(theirs - mine))
+        raise EntryRejected(
+            f"entry capabilities.{key} does not match the pinned manifest: "
+            f"only in the entry [{only_entry}]; only in the pinned manifest "
+            f"[{only_manifest}] (README rule 6)")
 
 
 def _check_attested(attested: str, plugin_dir: str, repo: str, sha: str) -> None:
@@ -502,6 +625,16 @@ def validate_entry(entry: str, workroot: str, *, core_version: str,
     # The label users see (and the live-catalog tiebreak reads) must name the pinned code:
     # checked on the manifest's own text, before `hermes plugins validate` runs any of it.
     _check_version(entry, fields.get("VERSION", ""), plugin_dir)
+    # The entry's declared capabilities must match the pinned manifest's own declaration
+    # (README rule 6): also file-only, so it gates here — before `core_excluded()` decides
+    # whether the capability probe (the one check that imports the pin) may fail.
+    _check_capabilities(
+        entry,
+        list(filter(None, fields.get("CAP_TOOLS", "").split("\n"))),
+        list(filter(None, fields.get("CAP_HOOKS", "").split("\n"))),
+        list(filter(None, fields.get("CAP_MIDDLEWARE", "").split("\n"))),
+        plugin_dir,
+    )
     # Manifest schema + declared-vs-registered capability check, on this core. An entry capped
     # below it (pinned code that needs core modules this release dropped) is installed only by the
     # older Hermes it names, so its import here may fail; every check that reads files still gates.
