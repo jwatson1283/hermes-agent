@@ -174,7 +174,9 @@ def main(argv) -> int:
         return 68
     if verb == "status":
         if state.get("hang_status"):
-            time.sleep(30)
+            # The hang IS the behaviour under test; a separate process cannot see a
+            # test-set Event at teardown, so the clock is the only way to hang.
+            time.sleep(30)  # health: allow HX013 -- the hang is under test
         emit(
             {
                 "pools": [
