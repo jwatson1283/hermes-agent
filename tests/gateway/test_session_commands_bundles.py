@@ -10,7 +10,10 @@ bundle refused ``command_unavailable`` with a detail instead of an empty turn or
 fallthrough to a same-named skill, a malformed bundle file treated as no bundle),
 platform scoping of the member check, and parity across the two local dispatch
 shapes (``slash.exec`` and ``command.dispatch``) like
-``test_session_commands.test_command_authority_precedes_resolution_and_mutation``.
+``test_session_commands.test_command_authority_precedes_resolution_and_mutation``,
+and review follow-ups: a non-UTF-8 bundle file skipped rather than fatal, a
+platform-disabled member named in the directive ``notice``, and resolution
+failure degraded to ``command_unavailable`` instead of hanging the client.
 """
 import json
 from types import SimpleNamespace
@@ -233,5 +236,77 @@ async def test_local_session_refuses_dead_bundle_on_both_shapes(bundle_env, monk
             assert error.get('message') == reason, result
             if detail_part is not None:
                 assert detail_part in (error.get('data') or {}).get('detail', ''), result
+    finally:
+        await connection.close()
+
+
+def test_bundle_with_platform_disabled_member_reports_skipped_notice(bundle_env, monkeypatch):
+    """A member disabled for the session platform is named in ``notice`` —
+    the user-visible field — not only in the message body header, so the
+    dropped skill is explained where the user looks (as missing members are)."""
+    import agent.skill_utils as skill_utils_module
+
+    monkeypatch.setattr(
+        skill_utils_module, 'get_disabled_skill_names',
+        lambda platform=None: {'beta'} if platform == 'local' else set())
+
+    directive = _skill_directive('bundle-demo', 'do it', 'route', platform='local')
+    assert 'ALPHA BODY' in directive['message']
+    assert 'BETA BODY' not in directive['message']
+    assert directive['notice'] == 'Skipped disabled skills: beta'
+
+
+@pytest.mark.asyncio
+async def test_non_utf8_bundle_file_does_not_break_skill_dispatch(bundle_env, monkeypatch):
+    """A non-UTF-8 file in ``skill-bundles/`` is skipped (logged), never
+    fatal. The bundle scanner sits on every local slash command with no
+    registered definition, so one corrupt file must not take down dispatch
+    for a plain skill, a real bundle, or an unknown name."""
+    (bundle_env / 'skill-bundles' / 'broken.yaml').write_bytes(b'\xff\xfe not utf-8')
+    connection = _local_connection(bundle_env, monkeypatch)
+    try:
+        result = await connection.dispatch(
+            {'id': 1, 'method': 'slash.exec',
+             'params': {'session_id': 'local-test', 'command': 'alpha do it'}})
+        resolved = result.get('result') or {}
+        assert resolved.get('type') == 'skill', result
+        assert 'ALPHA BODY' in resolved['message'], result
+
+        result = await connection.dispatch(
+            {'id': 1, 'method': 'slash.exec',
+             'params': {'session_id': 'local-test', 'command': 'bundle-demo do it'}})
+        resolved = result.get('result') or {}
+        assert resolved.get('type') == 'skill', result
+        assert 'ALPHA BODY' in resolved['message'], result
+        assert 'BETA BODY' in resolved['message'], result
+
+        result = await connection.dispatch(
+            {'id': 1, 'method': 'slash.exec',
+             'params': {'session_id': 'local-test', 'command': 'not-a-thing do it'}})
+        error = result.get('error') or {}
+        assert error.get('message') == 'unsupported_command', result
+    finally:
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_skill_resolution_failure_degrades_to_command_unavailable(bundle_env, monkeypatch):
+    """Defense in depth: an unexpected failure while resolving a skill or
+    bundle degrades to a renderable ``command_unavailable`` refusal instead
+    of escaping dispatch, where the control socket would leave the client
+    with a hung request and no response."""
+    import gateway.session_commands as session_commands_module
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError('scanner exploded')
+
+    monkeypatch.setattr(session_commands_module, '_skill_directive', _boom)
+    connection = _local_connection(bundle_env, monkeypatch)
+    try:
+        result = await connection.dispatch(
+            {'id': 1, 'method': 'slash.exec',
+             'params': {'session_id': 'local-test', 'command': 'alpha do it'}})
+        error = result.get('error') or {}
+        assert error.get('message') == 'command_unavailable', result
     finally:
         await connection.close()
