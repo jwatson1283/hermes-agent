@@ -504,12 +504,88 @@ def _clear_connect_cooldowns(keys=None) -> None:
             _store.connect_failures.pop(key, None)
 
 
+def _remember_orphaned_adopters(keys, owner_scope) -> None:
+    """Record profiles that ADOPTED the shared connections under *keys*, so a later drain
+    (``_reregister_orphaned_adopters``) re-runs their discovery under their own home + secret
+    scope. A teardown drops the adopters' overlays along with the owner's
+    (``_deregister_mcp_tool_all_scopes`` removes every scope); without the record nothing
+    re-runs their discovery until they reload themselves. Called from
+    ``shutdown_mcp_servers`` (owner reload) and from ``MCPServerTask._park``
+    (park/revive, #141223). Caller holds ``_store.lock``."""
+    for key in keys:
+        for adopter in _store.tool_scopes.get(key, ()):
+            if adopter is not None and adopter != owner_scope:
+                _store.orphaned_adopters.setdefault(adopter, set()).add(_key_name(key))
+                logger.debug(
+                    "MCP: recorded adopted profile scope %s for server '%s' (owner scope %s); "
+                    "its tools will be re-registered when the shared connection revives",
+                    adopter,
+                    _key_name(key),
+                    owner_scope,
+                )
+
+
+def _restore_live_adopted_overlays(adopter_scope: str, servers: dict) -> dict:
+    """Restore *adopter_scope*'s overlays for *servers* whose shared connection is still
+    live under the same key, via ``handlers.restore_adopter_overlay_for_server`` — the
+    admission-preserving path the lazy parked-tool revival uses: an unresolved secret or
+    identity digest leaves the adopter's admission intact for the next call, where full
+    discovery (``register_mcp_servers``) would detach it as stale. Returns the servers NOT
+    handled here (no live adopted connection, or the restore itself detached the adopter:
+    config gone/disabled or route mismatch), for the caller to settle by full discovery."""
+    from tools.mcp import handlers as _registration  # health: allow PLC0415 -- avoid runtime<->handlers cycle
+
+    remaining = {}
+    for name, cfg in servers.items():
+        with _store.lock:
+            key = next(
+                (
+                    k
+                    for k, scopes in _store.tool_scopes.items()
+                    if adopter_scope in scopes and _key_name(k) == name and _key_scope(k) != adopter_scope
+                ),
+                None,
+            )
+            server = _store.servers.get(key) if key is not None else None
+        if server is None or getattr(server, "session", None) is None:
+            remaining[name] = cfg
+            continue
+        _registration.restore_adopter_overlay_for_server(key, name, server, adopter_scope)
+        with _store.lock:
+            still_admitted = adopter_scope in _store.tool_scopes.get(key, ())
+        if not still_admitted:
+            remaining[name] = cfg
+    return remaining
+
+
 def _reregister_orphaned_adopters() -> None:
+    """Re-run MCP registration for profiles whose ADOPTED shared connection an owner's
+    ``/reload mcp`` just tore down, or whose shared connection parked (#141223). Their tools
+    vanished with the owner's teardown and nothing re-runs their discovery until THEY reload,
+    so they sat tool-less behind a healthy-looking status (#106005). Runs after the owner's
+    rediscovery, under each adopter's own home + secret scope (its ``${VAR}`` refs must
+    resolve to ITS credentials): the adopter re-adopts the owner's new identical connection
+    or connects its own. Safe from any thread: on the MCP loop thread (a revival's
+    re-registration runs there) the drain is handed to a context thread, because it may
+    CONNECT servers and ``_run_on_mcp_loop`` blocks its calling thread until the pass
+    completes — and ``_store.lock`` is non-reentrant, so the drain must also run outside it."""
+    if _store.thread is not None and threading.current_thread() is _store.thread:
+        with _store.lock:
+            pending = bool(_store.orphaned_adopters)
+        if pending:
+            from agent.memory_provider import spawn_context_thread  # health: allow PLC0415 -- avoid startup import of memory_provider
+
+            spawn_context_thread(_reregister_orphaned_adopters, name="mcp-adopter-rereg").start()
+        return
     with _store.lock:
         pending = dict(_store.orphaned_adopters)
         _store.orphaned_adopters.clear()
     if not pending:
         return
+    logger.info(
+        "MCP: re-registering adopted profile scope(s) after shared-connection revival/teardown: %s",
+        ", ".join(f"{scope} (servers: {', '.join(sorted(names))})" for scope, names in sorted(pending.items())),
+    )
     from agent.secret_scope import build_profile_secret_scope, reset_secret_scope, set_secret_scope
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
     from tools.mcp import manager as _discovery  # health: allow PLC0415 -- avoid runtime<->manager cycle
@@ -520,9 +596,16 @@ def _reregister_orphaned_adopters() -> None:
         try:
             home_token = set_hermes_home_override(adopter)
             secret_token = set_secret_scope(build_profile_secret_scope(Path(adopter)), profile_home=adopter)
-            servers = {n: c for n, c in (_load_mcp_config() or {}).items() if n in names}
+            # Serialise the adopter config read under the same scope-refresh lock the
+            # grant/restore paths hold (released again before they re-acquire it below).
+            from tools.mcp.handlers import _SCOPE_REFRESH_LOCKS  # health: allow PLC0415 -- avoid runtime<->handlers cycle
+
+            with _SCOPE_REFRESH_LOCKS[hash(adopter) % len(_SCOPE_REFRESH_LOCKS)]:
+                servers = {n: c for n, c in (_load_mcp_config() or {}).items() if n in names}
             if servers:
-                _discovery.register_mcp_servers(servers)
+                remaining = _restore_live_adopted_overlays(adopter, servers)
+                if remaining:
+                    _discovery.register_mcp_servers(remaining)
         except Exception:
             logger.debug("MCP: re-registration for profile scope %s failed", adopter, exc_info=True)
         finally:
@@ -558,10 +641,7 @@ def shutdown_mcp_servers(*, scope: Optional[str] = None, names: Optional[set] = 
         else:
             selected_status = {key for key, owner in _store.scope_keys.items() if owner == scope}
         if not wildcard:
-            for key in selected:
-                for adopter in _store.tool_scopes.get(key, ()):
-                    if adopter is not None and adopter != scope:
-                        _store.orphaned_adopters.setdefault(adopter, set()).add(_key_name(key))
+            _remember_orphaned_adopters(selected, scope)
 
     def clear_selected_status():
         _store.connecting.difference_update(selected_status)

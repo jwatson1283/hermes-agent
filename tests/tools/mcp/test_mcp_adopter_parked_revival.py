@@ -15,10 +15,10 @@ from tests.tools.mcp.fixtures import (
     reset_mcp_state,
     scoped_home,
 )
+from tests.waiting import wait_until
 from tools.calls import handle_function_call
 from tools.mcp import handlers as mcp_handlers
 from tools.mcp import models as mcp_models
-from tools.mcp import runtime as mcp_runtime
 from tools.mcp import transport as mcp_transport
 from tools.mcp.manager import discover_mcp_tools, lookup_parked_mcp_tool, try_revive_parked_tool
 from tools.mcp.models import get_runtime_store
@@ -83,7 +83,14 @@ def test_adopting_profile_restores_its_overlay_after_parked_tool_revival(tmp_pat
             assert live_session is not None and not task_a._parked_tool_names
 
         with scoped_home(adopter_home):
-            assert registry.get_entry("mcp__shared__read_item") is None
+            # The owner's revival now restores the adopter overlay passively via the
+            # park/revive drain (#141223) — no adopter tool call needed to bring the
+            # schemas back. The drain runs on a context thread, so wait for it.
+            wait_until(
+                lambda: registry.get_entry("mcp__shared__read_item") is not None,
+                timeout=5.0,
+                what="adopter overlay restored by owner revival drain",
+            )
             adopter_res = json.loads(
                 handle_function_call(
                     "tool_call",
@@ -132,7 +139,12 @@ def test_adopter_revival_preserves_adopter_utilities_and_guards_grant_and_repark
             assert registry.get_entry("mcp__shared__list_resources") is None
 
         with scoped_home(adopter_home):
-            assert registry.get_entry("mcp__shared__list_resources") is None
+            # Owner revival restores adopter utilities passively too (drain thread).
+            wait_until(
+                lambda: registry.get_entry("mcp__shared__list_resources") is not None,
+                timeout=5.0,
+                what="adopter utility restored by owner revival drain",
+            )
             res_u = json.loads(
                 handle_function_call(
                     "tool_call",
@@ -157,20 +169,25 @@ def test_adopter_revival_preserves_adopter_utilities_and_guards_grant_and_repark
             store.adopted_identities.setdefault(shared_key, {})[adopter_scope] = orig_digest
             task_obj._adopter_tool_names[adopter_scope] = {"mcp__shared__read_item", "mcp__shared__list_resources"}
 
-        real_wake = mcp_runtime._wake_if_disconnected_and_wait
+        # Adopter disables the server before the owner's revival wake: neither the
+        # park/revive drain nor the lazy call path may restore its overlay, and its
+        # admission must end up detached rather than dangling.
+        (adopter_home / "config.yaml").write_text("mcp_servers:\n  shared:\n    enabled: false\n", encoding="utf-8")
+        with scoped_home(owner_home):
+            assert try_revive_parked_tool("mcp__shared__read_item") is None
 
-        def _wake_and_disable_adopter(server_name, server, **kw):
-            ok = real_wake(server_name, server, **kw)
-            (adopter_home / "config.yaml").write_text("mcp_servers:\n  shared:\n    enabled: false\n", encoding="utf-8")
-            return ok
-
-        monkeypatch.setattr(mcp_runtime, "_wake_if_disconnected_and_wait", _wake_and_disable_adopter)
-        with scoped_home(adopter_home):
-            assert try_revive_parked_tool("mcp__shared__read_item") is not None
-            assert registry.get_entry("mcp__shared__read_item") is None
+        def _adopter_detached() -> bool:
             with store.lock:
-                assert adopter_scope not in store.tool_scopes.get(shared_key, ())
-        monkeypatch.setattr(mcp_runtime, "_wake_if_disconnected_and_wait", real_wake)
+                return adopter_scope not in store.tool_scopes.get(shared_key, ())
+
+        with scoped_home(adopter_home):
+            # Either path may win the race: the drain detaches first (then the lazy
+            # lookup finds no parked tool in this scope and returns None), or the lazy
+            # call path revalidates first and refuses. Both must end with no overlay
+            # and the admission detached.
+            try_revive_parked_tool("mcp__shared__read_item")
+            assert registry.get_entry("mcp__shared__read_item") is None
+            wait_until(_adopter_detached, timeout=5.0, what="adopter detached after disabled-config revival")
 
         (adopter_home / "config.yaml").write_text(adopter_yaml, encoding="utf-8")
         with scoped_home(adopter_home):
@@ -180,6 +197,17 @@ def test_adopter_revival_preserves_adopter_utilities_and_guards_grant_and_repark
         force_park_http_server("shared", task_obj, owner_home=owner_home)
         with scoped_home(owner_home):
             assert try_revive_parked_tool("mcp__shared__read_item") is None
+
+        # Let the revival drain settle (it restores the adopter overlay), then drop the
+        # adopter entry again on the still-live connection so the lazy restore below —
+        # with a repark landing mid-digest — is what must abort and preserve admission.
+        with scoped_home(adopter_home):
+            wait_until(
+                lambda: registry.get_entry("mcp__shared__read_item") is not None,
+                timeout=5.0,
+                what="adopter overlay restored by owner revival drain",
+            )
+            registry.deregister("mcp__shared__read_item", scope=adopter_scope)
 
         real_digest = mcp_handlers._adopter_identity_digest
 
@@ -211,6 +239,17 @@ def test_adopter_revival_handles_rotated_live_identity_unavailable_digest_and_st
         force_park_http_server("shared", task_obj, owner_home=owner_home)
         with scoped_home(owner_home):
             assert try_revive_parked_tool("mcp__shared__read_item") is None
+
+        # The revival drain restores the adopter overlay passively (#141223); wait for
+        # it, then simulate the overlay being lost again on the still-live connection
+        # so the lazy restore path re-admits under the rotated identity below.
+        with scoped_home(adopter_home):
+            wait_until(
+                lambda: registry.get_entry("mcp__shared__read_item") is not None,
+                timeout=5.0,
+                what="adopter overlay restored by owner revival drain",
+            )
+            registry.deregister("mcp__shared__read_item", scope=adopter_scope)
 
         task_obj._resolved_identity = "rotated-live-digest"
         with store.lock:
@@ -323,5 +362,6 @@ def test_adopter_revival_preserves_admission_on_unresolved_header_secret_and_ser
         monkeypatch.setattr(mcp_transport, "_load_mcp_config", _checked_load)
         with scoped_home(adopter_home):
             assert try_revive_parked_tool("mcp__shared__read_item") is None
-            assert len(adopter_load_locked) == 2 and all(adopter_load_locked)
+            # >= 2: the park/revive drain adds its own locked adopter config load (#141223).
+            assert len(adopter_load_locked) >= 2 and all(adopter_load_locked)
             assert owner_reconnect_locked and not any(owner_reconnect_locked)
