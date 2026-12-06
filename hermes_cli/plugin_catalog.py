@@ -138,7 +138,8 @@ class PluginCatalogEntry:
     requires_hermes: str = ""
     subdir: str = ""
     docs_url: str = ""
-    version: str = ""            # human label for the pinned sha ("1.4.0"); cosmetic, never parsed
+    version: str = ""            # human label for the pinned sha ("1.4.0"); admission-checked against the
+    #                              pin, parsed only as the live-merge tiebreak (see _prefer_in_tree_entry)
     image: str = ""              # https image URL on a GitHub host; shown on catalog cards
     screenshots: list[str] = field(default_factory=list)  # GitHub-hosted https URLs; gallery on /marketplace/<name>
     readme: bool = False         # the Marketplace renders the README from the pinned commit on the entry's page
@@ -635,7 +636,11 @@ def _prefer_in_tree_entry(tree: PluginCatalogEntry, live: PluginCatalogEntry, tr
     """For one entry present in both sources with a different pin: the newer catalog wins. Newer is
     decided by the checkout's catalog commit time vs the doc's ``generated_at`` when both resolve;
     otherwise by the entries' ``version`` labels when both parse; otherwise the live doc wins (a release
-    install's in-tree copy is frozen at release time)."""
+    install's in-tree copy is frozen at release time). Admission CI checks each label against its
+    pinned manifest's own version whenever the package declares one
+    (``scripts/ci/catalog_validate_pinned_entries.py``), so ordering by the labels orders
+    releases. It never picks a sha by itself: both entries already carry their pins and the
+    newer catalog supplies the entry whole."""
     if tree.sha == live.sha:
         return False
     if tree_is_newer is not None:

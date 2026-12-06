@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Read the PR-controlled clone source of one catalog entry and print it as one JSON object.
 
-Prints ``{"REPO": ..., "SHA": ..., "SUBDIR": ..., "ATTESTED": ..., "REQUIRES_HERMES": ..., "BAD": ...}``,
+Prints ``{"REPO": ..., "SHA": ..., "SUBDIR": ..., "ATTESTED": ..., "VERSION": ...,
+"REQUIRES_HERMES": ..., "BAD": ...}``,
 every value a string (``ATTESTED`` is newline-separated). These fields are
 PR-controlled, so the entry is rejected here (non-empty ``BAD``) before anything uses them: the
 clone must be remote-only and the subdir a plain relative path, or the pinned sha ends up
@@ -91,6 +92,24 @@ def _requires_hermes(data: object) -> tuple[str, str]:
     return spec.strip(), ""
 
 
+def _version(data: object) -> tuple[str, str]:
+    """The entry's ``version`` label and the rejection for a malformed one.
+
+    The pinned gate echoes the label into the log and compares it with the pinned
+    package's own version (README rule 14), so it must already satisfy the
+    structural validator's shape here: an unquoted ``version: 1.28`` arrives as a
+    float, not a label, and a newline would smuggle a workflow command.
+    """
+    version = data.get("version") if isinstance(data, dict) else None
+    if version is None:
+        return "", ""
+    if not isinstance(version, str):
+        return "", "version must be a string"
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,31}", version):
+        return "", "version must be 1-32 chars of [A-Za-z0-9._+-] (quote it in YAML)"
+    return version, ""
+
+
 _KNOWN_PLATFORMS = frozenset({"linux", "macos", "windows"})
 
 
@@ -102,7 +121,7 @@ def _platforms(data: object) -> list[str]:
 
 
 def source_fields(data: object) -> dict[str, str]:
-    """REPO, SHA, SUBDIR, ATTESTED, DEFAULT, PLATFORMS, REQUIRES_HERMES and the BAD verdict for a parsed entry."""
+    """REPO, SHA, SUBDIR, ATTESTED, VERSION, DEFAULT, PLATFORMS, REQUIRES_HERMES and the BAD verdict for a parsed entry."""
     mapping = data if isinstance(data, dict) else {}
     repo = str(mapping.get("repo", ""))
     sha = mapping.get("sha", "")
@@ -111,13 +130,16 @@ def source_fields(data: object) -> dict[str, str]:
         subdir_raw = ""  # `subdir:` with no value means the repo root
     subdir = subdir_raw if isinstance(subdir_raw, str) else ""
     attested, attested_bad = _attested(data)
+    version_label, version_bad = _version(data)
     requires_hermes, requires_bad = _requires_hermes(data)
-    bad = _rejection(data, repo, sha, subdir_raw, subdir) or attested_bad or requires_bad
+    bad = _rejection(data, repo, sha, subdir_raw, subdir) or attested_bad or version_bad \
+        or requires_bad
     return {
         "REPO": repo,
         "SHA": str(sha),
         "SUBDIR": subdir,
         "ATTESTED": "\n".join(attested),
+        "VERSION": version_label,
         # A ``default: ">=X"`` spec is a default too (on Hermes X+), so it gets the same venv-rebuild lint.
         "DEFAULT": "true" if mapping.get("default") is True or (
             isinstance(mapping.get("default"), str) and mapping["default"].strip()) else "",

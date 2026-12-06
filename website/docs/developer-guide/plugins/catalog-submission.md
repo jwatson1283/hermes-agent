@@ -207,7 +207,15 @@ the same file. The README at the pinned commit renders there by default, and
    (`plugin.json`) has no `requires_hermes` field, so the catalog entry's
    `requires_hermes` is its only floor: set one when the package needs a recent
    Hermes (a server declaration key an older release ignores). `version` matches the
-   pinned code, and Python dependencies resolve under Hermes's core constraints
+   pinned code — the pinned-source gate compares it with the version the pinned
+   manifest itself declares at that sha (`plugin.json` for a portable package,
+   `plugin.yaml`/`plugin.yml` for a legacy one) and rejects the entry on a
+   disagreement: identical labels match, and otherwise PEP 440 equality decides
+   (`1.4` matches a package declaring `1.4.0`). When the entry omits `version`, or
+   the pinned package declares no version, there is nothing to disagree with and
+   the gate warns that the label is unverified instead of failing — both schemas
+   treat `version` as optional, so an absent declaration cannot block a pin bump.
+   And Python dependencies resolve under Hermes's core constraints
    (`hermes plugins validate --install-deps` is what CI runs, on the PR's own Hermes;
    for an entry whose `requires_hermes` excludes that Hermes, such as a cap below it,
    only the capability probe that imports the plugin may fail there, and every other

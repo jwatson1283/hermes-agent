@@ -9,6 +9,11 @@ The supply-chain half of the plugin-catalog admission gate. For every entry path
 * a repo that does not clone, or a pin that is not a reachable commit object;
 * a subdir or any symlink in the clone that resolves outside the pinned clone;
 * a subdir with no ``plugin.yaml``/``plugin.yml``/``plugin.json``;
+* a ``version`` label that disagrees with the version that same manifest declares at the pin
+  (README rule 14): the label is what catalog cards show and what the live-catalog merge
+  tiebreaks on, so a pin bump that forgets it — or fat-fingers it — must fail admission, not
+  ship. When either side declares no version there is nothing to disagree with: the gate warns
+  (an unverifiable label) and passes, because both schemas treat ``version`` as optional;
 * a failing ``hermes plugins validate --install-deps --catalog-entry <entry>``: the entry's
   maintainer-reviewed ``reviewed_scan_findings`` leave the scan verdict at this pin exactly as they
   do for a catalog install, each one printed with its reason; one that no longer occurs warns.
@@ -109,7 +114,8 @@ def _substituted(output: bytes) -> str:
     return os.fsdecode(output.replace(b"\0", b"")).rstrip("\n")
 
 
-_FIELDS = ("REPO", "SHA", "SUBDIR", "ATTESTED", "DEFAULT", "PLATFORMS", "REQUIRES_HERMES", "BAD")
+_FIELDS = ("REPO", "SHA", "SUBDIR", "ATTESTED", "VERSION", "DEFAULT", "PLATFORMS",
+           "REQUIRES_HERMES", "BAD")
 # Flip to True (or pass --fail-on-default-rebuild) to make default: true venv rebuilds a hard CI error.
 _FAIL_ON_DEFAULT_PLUGIN_REBUILD = False
 
@@ -181,6 +187,92 @@ def _check_confinement(clone_dir: str, plugin_dir: str, subdir: str) -> None:
         raise EntryRejected(f"subdir '{subdir}' resolves outside the pinned clone")
     if escaping_symlink(clone_dir) is not None:
         raise EntryRejected("a symlink in the repo resolves outside the pinned clone")
+
+
+def pinned_package_version(plugin_dir: str) -> str:
+    """The version the pinned package declares for itself, or ``""`` when it declares none.
+
+    The manifest is the one ``validate_entry`` already selected, in ``_MANIFESTS``
+    order — a native ``plugin.yaml``/``plugin.yml`` wins over a portable
+    ``plugin.json`` beside it, as it does at load time, so only that file's
+    ``version`` counts. A numeric YAML/JSON version is stringified the way the
+    runtime manifest parsers stringify it (``version: 1.30`` reads back ``"1.3"``);
+    anything else (a mapping, a list, a bool) is not a version at all.
+    """
+    for name in _MANIFESTS:
+        manifest = f"{plugin_dir}/{name}"
+        if not os.path.isfile(manifest):
+            continue
+        try:
+            if name.endswith(".json"):
+                data = json.loads(Path(manifest).read_text(encoding="utf-8-sig"))
+            else:
+                from ruamel.yaml import YAML
+
+                with open(manifest, encoding="utf-8-sig") as fh:
+                    data = YAML(typ="safe").load(fh)
+        except Exception as exc:
+            # Parser diagnostics are plugin-controlled text: one line, or the ::error
+            # line in main() could be made to forge a second workflow command.
+            detail = str(exc).replace("\r", " ").replace("\n", " ")
+            raise EntryRejected(f"pinned manifest {name} is unparseable: {detail}") from exc
+        raw = data.get("version") if isinstance(data, dict) else None
+        if raw is None:
+            return ""
+        if isinstance(raw, bool) or not isinstance(raw, (str, int, float)):
+            raise EntryRejected(f"pinned manifest {name} declares a non-scalar version: {raw!r}")
+        return str(raw)
+    return ""  # unreachable once validate_entry has found a manifest; stay total
+
+
+def _versions_match(entry_version: str, package_version: str) -> bool:
+    """Whether the entry's label and the package's version name the same release.
+
+    Identical labels always match, including non-PEP 440 ones (``latest``) the
+    entry schema permits. Otherwise PEP 440 equality decides — the same parser
+    the live-catalog tiebreak (``plugin_catalog._prefer_in_tree_entry``) orders
+    labels with — so ``1.4`` matches a package declaring ``1.4.0`` while
+    ``1.30.0+build`` does not match ``1.30.0``. Labels packaging cannot parse
+    match only when identical, which the first check already handled.
+    """
+    if entry_version == package_version:
+        return True
+    try:
+        from packaging.version import Version
+    except ImportError:
+        return False
+    try:
+        return Version(entry_version) == Version(package_version)
+    except Exception:
+        return False
+
+
+def _check_version(entry: str, entry_version: str, plugin_dir: str) -> None:
+    """README rule 14: the entry's ``version`` label must match the pinned code.
+
+    Both sides declaring a version is the only disagreement that can fail: a
+    missing entry label is optional schema, and a package that declares no
+    version cannot contradict a label — either way the gate warns so the
+    reviewer sees the label is unverified, and passes. The package version is
+    plugin-controlled and echoed into the log, so it is flattened to one line
+    first, like every other repo-controlled string here.
+    """
+    package_version = pinned_package_version(plugin_dir)
+    if not entry_version and not package_version:
+        return
+    shown = package_version.replace("\r", " ").replace("\n", " ")
+    if not entry_version:
+        message = f"entry omits version; the pinned package declares {shown!r} (README rule 14)"
+        print(f"::warning file={_escape_gha_property(entry)}::{_escape_gha_data(message)}")
+        return
+    if not package_version:
+        message = (f"entry version {entry_version!r} cannot be checked: the pinned package "
+                   f"declares no version (README rule 14)")
+        print(f"::warning file={_escape_gha_property(entry)}::{_escape_gha_data(message)}")
+        return
+    if not _versions_match(entry_version, package_version):
+        raise EntryRejected(f"entry version {entry_version!r} does not match the pinned "
+                            f"package version {shown!r} (README rule 14)")
 
 
 def _check_attested(attested: str, plugin_dir: str, repo: str, sha: str) -> None:
@@ -396,7 +488,8 @@ def validate_entry(entry: str, workroot: str, *, core_version: str,
     if fields.get("BAD"):
         raise EntryRejected(fields["BAD"])
     repo, sha, subdir = fields.get("REPO", ""), fields.get("SHA", ""), fields.get("SUBDIR", "")
-    print(f"repo={repo} sha={sha} subdir={subdir}")
+    # VERSION already passed the field reader's shape check, so echoing its value is safe.
+    print(f"repo={repo} sha={sha} subdir={subdir} version={fields.get('VERSION', '')}")
 
     clone_dir = os.path.realpath(tempfile.mkdtemp(prefix="tmp.", dir=workroot))
     _checkout_pin(repo, sha, clone_dir)
@@ -406,6 +499,9 @@ def validate_entry(entry: str, workroot: str, *, core_version: str,
     # when both exist).
     if not any(os.path.isfile(f"{plugin_dir}/{name}") for name in _MANIFESTS):
         raise EntryRejected(f"no plugin.yaml or plugin.json at subdir '{subdir}' of {repo}@{sha}")
+    # The label users see (and the live-catalog tiebreak reads) must name the pinned code:
+    # checked on the manifest's own text, before `hermes plugins validate` runs any of it.
+    _check_version(entry, fields.get("VERSION", ""), plugin_dir)
     # Manifest schema + declared-vs-registered capability check, on this core. An entry capped
     # below it (pinned code that needs core modules this release dropped) is installed only by the
     # older Hermes it names, so its import here may fail; every check that reads files still gates.

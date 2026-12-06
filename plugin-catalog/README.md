@@ -149,7 +149,15 @@ meaningful:
    (`plugin.json`) has no `requires_hermes` field, so the catalog entry's
    `requires_hermes` is its only floor: set one when the package needs a recent
    Hermes (a server declaration key an older release ignores). `version` matches the
-   pinned code, and Python dependencies resolve under Hermes's core constraints
+   pinned code — the pinned-source gate compares it with the version the pinned
+   manifest itself declares at that sha (`plugin.json` for a portable package,
+   `plugin.yaml`/`plugin.yml` for a legacy one) and rejects the entry on a
+   disagreement: identical labels match, and otherwise PEP 440 equality decides
+   (`1.4` matches a package declaring `1.4.0`). When the entry omits `version`, or
+   the pinned package declares no version, there is nothing to disagree with and
+   the gate warns that the label is unverified instead of failing — both schemas
+   treat `version` as optional, so an absent declaration cannot block a pin bump.
+   And Python dependencies resolve under Hermes's core constraints
    (`hermes plugins validate --install-deps` is what CI runs, on the PR's own Hermes;
    for an entry whose `requires_hermes` excludes that Hermes, such as a cap below it,
    only the capability probe that imports the plugin may fail there, and every other
@@ -315,9 +323,18 @@ enables it automatically:
   including the move of an existing user's setup off a core that dropped the
   platform before the release that `default` names.
 
-`version`, `image`, `screenshots` and `readme` are cosmetic: none is parsed or
-used to pick what installs. The sha stays the release; bump `version` in the
-same PR that bumps `sha` so the label on the card matches the code. Images must
+`image`, `screenshots` and `readme` are cosmetic: none is parsed or used to pick
+what installs. `version` is a display label with exactly two readers, neither of
+which picks a sha: admission CI verifies it against the pinned manifest's own
+version (rule 14), and the live-catalog merge (`_prefer_in_tree_entry` in
+`hermes_cli/plugin_catalog.py`) parses it with `packaging.version.Version` only
+to break a tree-vs-live tie for the same entry when neither source's commit
+time resolves — the entries' shas still decide what installs. That tiebreak is
+deliberate (commit `958188f`): without it, a live cache fetched before
+`hermes update` bumped an in-tree pin would reinstall the old sha, and it only
+ever orders labels the rule-14 check keeps truthful. The sha stays the release;
+bump `version` in the same PR that bumps `sha` so the label on the card matches
+the code. Images must
 live on `raw.githubusercontent.com`, `github.com` or `*.githubusercontent.com`
 so the Desktop catalog and the docs site never fetch from third-party hosts;
 pin the raw URL to the entry's commit and the picture is as immutable as the

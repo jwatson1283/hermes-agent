@@ -82,9 +82,13 @@ KNOWN_KEYS = {
     "attested_binaries",
     "reviewed_scan_findings",
 }
-# Cosmetic labels attached to the pin. ``version`` is never parsed; ``image`` and ``screenshots``
-# may only point at GitHub so the Desktop catalog browser and the docs site never fetch from
-# third-party hosts and a raw URL pinned to the entry's commit stays as immutable as the sha.
+# Cosmetic labels attached to the pin. ``version`` is display-only in this validator
+# (shape-checked below): admission's pinned-source gate compares it with the pinned
+# manifest's own version, and the runtime parses it solely as the live-catalog
+# tiebreak when commit times do not resolve — neither reader lets it pick a sha.
+# ``image`` and ``screenshots`` may only point at GitHub so the Desktop catalog browser and
+# the docs site never fetch from third-party hosts and a raw URL pinned to the entry's
+# commit stays as immutable as the sha.
 VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,31}\Z")
 IMAGE_HOSTS = ("raw.githubusercontent.com", "github.com")
 IMAGE_HOST_SUFFIX = ".githubusercontent.com"
