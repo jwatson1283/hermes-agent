@@ -4361,6 +4361,7 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
     setProfileFailed: string
     sttDisabled: string
     stopFailed: string
+    stopRetry: string
     regenerateFailed: string
     editFailed: string
     editTurnUnavailable: string
