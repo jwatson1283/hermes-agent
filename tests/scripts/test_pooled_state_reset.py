@@ -64,3 +64,25 @@ def test_cross_file_teardown_resets_leaked_singletons_and_contextvars(tmp_path, 
     assert config_backend._BOOTSTRAPPED is False
     assert "leaked-id" not in update_receipt._FINALIZED
     assert backend_retirement.retirement._committed is False
+
+
+def test_cross_file_teardown_undoes_a_mid_run_truststore_injection(monkeypatch):
+    """A file that injects truststore must not leave botocore's import-bound stdlib
+    ``SSLContext`` recursing for the next file (every boto3 client: RecursionError)."""
+    import ssl
+
+    httpsession = pytest.importorskip("botocore.httpsession")  # binds the stdlib class now
+    pytest.importorskip("truststore")
+    from agent import ssl_verify
+
+    if ssl.SSLContext.__module__ != "ssl":
+        pytest.skip("session started injected: nothing to undo")
+    monkeypatch.setattr(ssl_verify, "_installed", None)
+    assert ssl_verify.install_truststore() is True  # what any provider-client test reaches
+
+    item = types.SimpleNamespace(path=Path("tests/agent/test_a.py"))
+    reset_test_state_after_teardown(item, types.SimpleNamespace(path=Path("tests/agent/test_b.py")))
+
+    assert ssl.SSLContext.__module__ == "ssl"
+    assert httpsession.create_urllib3_context() is not None
+    assert ssl_verify._installed is None  # the next file's first client injects afresh
