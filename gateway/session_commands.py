@@ -261,6 +261,7 @@ def _bundle_directive(name, arg, route, platform):
     fallthrough to a same-named skill."""
     from agent.i18n import t
     from agent.skill_bundles import build_bundle_invocation_message, get_skill_bundles, resolve_bundle_command_key
+    from agent.skill_commands import _disabled_skill_names
     from session_rules.turns import describe_skill_invocation
     bundle_key = resolve_bundle_command_key(name)
     if bundle_key is None:
@@ -274,9 +275,17 @@ def _bundle_directive(name, arg, route, platform):
         raise AuthorityRefusal('command_unavailable',
                                detail=f"bundle '{bundle_key.lstrip('/')}' loaded no skills (declared: {declared})")
     message, _loaded, missing = built
+    # The builder names platform-disabled members only in the message header; surface them in the
+    # user-visible notice too (declared ∩ disabled for this platform), as missing members already are.
+    disabled_names = _disabled_skill_names(platform)
+    skipped_disabled = [s for s in (info.get('skills') or [])
+                        if s in disabled_names and s not in missing]
+    notices = [t('cli.skills.skipped_missing', names=', '.join(missing))] if missing else []
+    if skipped_disabled:
+        notices.append(t('cli.skills.skipped_disabled', names=', '.join(skipped_disabled)))
     return {'type': 'skill', 'name': info.get('name') or bundle_key.lstrip('/'), 'message': message,
             'display': describe_skill_invocation(message, separator=' '),
-            **({'notice': t('cli.skills.skipped_missing', names=', '.join(missing))} if missing else {})}
+            **({'notice': '; '.join(notices)} if notices else {})}
 
 
 def _skill_directive(name, arg, route, platform=None):
@@ -552,9 +561,18 @@ async def execute_command(connection, ref, params, *, dispatch=False):
     if definition is None:
         def build():  # in the session's folder: its trusted project skills, as its catalog lists them
             with _profile_runtime_scope(home), _session_workspace(authority.runner, live.source):
-                return _skill_directive(name, arg, live.route,
-                                        getattr(live.source.platform, 'value', live.source.platform)
-                                        if live.source.platform else None)
+                try:
+                    return _skill_directive(name, arg, live.route,
+                                            getattr(live.source.platform, 'value', live.source.platform)
+                                            if live.source.platform else None)
+                except AuthorityRefusal:
+                    raise
+                except Exception:
+                    # Resolution must degrade to a renderable refusal: anything else escapes
+                    # dispatch and the control socket writes no response, hanging the client.
+                    logger.exception('Local slash resolution failed for /%s', name)
+                    raise AuthorityRefusal('command_unavailable',
+                                           detail='skill command could not be resolved')
         return await asyncio.to_thread(build)
 
     if canonical in _INFO_READS:

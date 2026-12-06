@@ -3394,6 +3394,7 @@ cli:
     bundle_load_failed: "Failed to load bundle for {command}"
     loading_bundle: "Loading bundle: {name} ({count} skills)"
     skipped_missing: "Skipped missing skills: {names}"
+    skipped_disabled: "Skipped disabled skills: {names}"
     stacked_load_failed: "Failed to load stacked skills for {command}"
     loading_stacked: "Loading {count} stacked skills: {names}"
     loading_skill: "Loading skill: {name}"
