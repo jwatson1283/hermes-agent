@@ -298,6 +298,31 @@ interface StoredRowSlot {
   message: ChatMessage
   /** Rows without a stored id (e.g. a page-local tool fold) that precede this row. */
   leading: ChatMessage[]
+  /** Settled synthetic tools immediately following this durable anchor. */
+  trailing: ChatMessage[]
+}
+
+/**
+ * A closed question/tool card is history, not a live suffix: every part is a
+ * settled tool call even when the holder message is still `pending` (the turn
+ * keeps streaming after the answer, see `settlePendingClarifyToolCall`'s
+ * `keepMessageRunning`). Eligibility therefore reads the parts, never the
+ * holder's `pending` bit — that bit conflates "not yet authoritative" with
+ * "belongs to the live tail", and using it here tails an answered card below
+ * newer content, then drops it entirely once the bit flips.
+ */
+function isSettledToolRow(message: ChatMessage): boolean {
+  return (
+    message.role === 'assistant' &&
+    !message.interim &&
+    !message.error &&
+    message.durableComplete !== false &&
+    message.persistedTurn?.complete !== false &&
+    message.parts.length > 0 &&
+    message.parts.every(
+      part => part.type === 'tool-call' && (part.result !== undefined || part.completedAt !== undefined)
+    )
+  )
 }
 
 /** A running turn has no receipt yet. When the page stores its send, drop that live prompt and
@@ -314,8 +339,9 @@ function withoutLiveTurnsThePageStores(trailing: ChatMessage[], page: ChatMessag
 /**
  * Stored-id merge for a page that overlaps the window but does not anchor in
  * front of it. A row with no stored id travels with the next stored row after
- * it, so a page-local fold stays in front of the row it preceded. Rows with no
- * stored id after the last stored row stay at the end (page first, then live).
+ * it, so a page-local fold stays in front of the row it preceded. Settled
+ * synthetic tool rows stay just after their previous durable anchor instead;
+ * unbound live rows stay at the end (page first, then live).
  */
 function mergeOverlappingTail(previous: ChatMessage[], refreshedTail: ChatMessage[]): ChatMessage[] {
   // Compaction, rewind, or a different session arrives as new stored ids.
@@ -353,8 +379,32 @@ function mergeOverlappingTail(previous: ChatMessage[], refreshedTail: ChatMessag
     return true
   }
 
+  const placeUnstored = (
+    message: ChatMessage,
+    sourceIds: number[],
+    fresh: boolean,
+    pending: ChatMessage[],
+    lastRowId: number | undefined
+  ): void => {
+    // The fresh page's copy of an unstored row wins over the window's.
+    if (!fresh && refreshedIds.has(message.id)) {
+      return
+    }
+
+    const previousSlot = lastRowId === undefined ? undefined : byRowId.get(lastRowId)
+
+    // A closed question/tool card is history, not a live suffix. Do not
+    // borrow an anchor across unbound content or move page-local folds.
+    if (!fresh && !sourceIds.length && !pending.length && previousSlot && isSettledToolRow(message)) {
+      previousSlot.trailing.push(message)
+    } else {
+      pending.push(message)
+    }
+  }
+
   const place = (messages: ChatMessage[], fresh: boolean): ChatMessage[] => {
     let pending: ChatMessage[] = []
+    let lastRowId: number | undefined
 
     for (const message of messages) {
       const sourceIds = transcriptRowIds(message)
@@ -377,14 +427,18 @@ function mergeOverlappingTail(previous: ChatMessage[], refreshedTail: ChatMessag
       const rowId = covered ? (folded?.rowId ?? message.rowId) : message.rowId
 
       if (rowId === undefined) {
-        // The fresh page's copy of an unstored row wins over the window's.
-        if (fresh || !refreshedIds.has(message.id)) {
-          pending.push(message)
+        placeUnstored(message, sourceIds, fresh, pending, lastRowId)
+
+        // Even when the page owns this row, it separates a later card from
+        // our last durable slot. Suppressing its copy must not erase that barrier.
+        if (refreshedIds.has(message.id)) {
+          lastRowId = undefined
         }
 
         continue
       }
 
+      lastRowId = rowId
       const existing = byRowId.get(rowId)
 
       if (!fresh && existing) {
@@ -396,7 +450,7 @@ function mergeOverlappingTail(previous: ChatMessage[], refreshedTail: ChatMessag
       // The fresh page replaces the row; keep the window's leading rows when
       // the page brought none of its own for it.
       const leading = fresh && existing && pending.length === 0 ? existing.leading : pending
-      byRowId.set(rowId, { message, leading })
+      byRowId.set(rowId, { message, leading, trailing: existing?.trailing ?? [] })
       pending = []
     }
 
@@ -416,12 +470,141 @@ function mergeOverlappingTail(previous: ChatMessage[], refreshedTail: ChatMessag
 
   const stored = [...byRowId.entries()]
     .sort((left, right) => left[0] - right[0])
-    .flatMap(([rowId, { leading, message }]) => [...leading, ...(anchored.get(rowId) ?? []), message])
+    .flatMap(([rowId, { leading, message, trailing }]) => [
+      ...leading,
+      ...(anchored.get(rowId) ?? []),
+      message,
+      ...trailing
+    ])
 
   // A notice whose anchor row the page dropped after all still stays on screen.
   const unplaced = [...anchored.entries()].filter(([rowId]) => !byRowId.has(rowId)).flatMap(([, notices]) => notices)
 
   return [...stored, ...refreshedTrailing, ...previousTrailing, ...unplaced]
+}
+
+/**
+ * Re-graft settled renderer-only tool cards a refreshed page cannot carry.
+ *
+ * The page is authoritative for stored rows, but a question/connection card
+ * has no stored row: the prefix-replace and page-replaces-window exits below
+ * discard it, and the merge above only sees it on its own branch. Continuity
+ * for unstored rows is bought back one row class at a time (system notices,
+ * assistant errors, pending turns); this pass is the settled-card rule,
+ * modelled on `insertPreservedErrorRuns`: a run of cards goes back after the
+ * row it followed in `previous`, carrying that predecessor edge explicitly —
+ * position is never invented from text or ordinals, and a card already in
+ * `nextMessages` is left exactly where the graft put it (the fresh page's
+ * copy keeps its place, and correct output is a same-reference no-op, so
+ * re-running a refresh is idempotent). A run whose neighbours all vanished
+ * from the page was retired by the rewrite that replaced them (compaction,
+ * rewind, another session) and stays gone; only a run that was the whole
+ * window keeps a tail slot.
+ */
+export function preserveSettledToolCards(nextMessages: ChatMessage[], previousMessages: ChatMessage[]): ChatMessage[] {
+  if (!nextMessages.length || !previousMessages.length) {
+    return nextMessages
+  }
+
+  // Renderer-only and visible: a durable-addressed part belongs to the
+  // page's fold slot, and a hidden row was never meant to render.
+  const isCardRunMember = (message: ChatMessage): boolean =>
+    message.rowId === undefined &&
+    !message.hidden &&
+    transcriptRowIds(message).length === 0 &&
+    isSettledToolRow(message)
+
+  const nextById = new Map(nextMessages.map(message => [message.id, message]))
+  const nextByRowId = new Map<number, ChatMessage>()
+
+  for (const message of nextMessages) {
+    if (message.rowId !== undefined && !nextByRowId.has(message.rowId)) {
+      nextByRowId.set(message.rowId, message)
+    }
+  }
+
+  const heldInNext = (message: ChatMessage): ChatMessage | undefined =>
+    (message.rowId !== undefined ? nextByRowId.get(message.rowId) : undefined) ?? nextById.get(message.id)
+
+  const keptAfter = new Map<string, ChatMessage[]>()
+  const keptBefore = new Map<string, ChatMessage[]>()
+  const tail: ChatMessage[] = []
+  let changed = false
+
+  for (let index = 0; index < previousMessages.length; ) {
+    if (!isCardRunMember(previousMessages[index])) {
+      index += 1
+
+      continue
+    }
+
+    const start = index
+
+    while (index < previousMessages.length && isCardRunMember(previousMessages[index])) {
+      index += 1
+    }
+
+    const run = previousMessages.slice(start, index)
+
+    // A run is one positional unit: if the graft kept any member (anchored,
+    // tailed behind unbound content, or a fresh page copy), its placement
+    // already decided the run's slot — reinserting the rest beside the
+    // anchor could split or reverse it.
+    if (run.some(message => nextById.has(message.id))) {
+      continue
+    }
+
+    let anchor: ChatMessage | undefined
+
+    for (let probe = start - 1; probe >= 0 && !anchor; probe -= 1) {
+      const candidate = previousMessages[probe]
+
+      if (!isCardRunMember(candidate)) {
+        anchor = heldInNext(candidate)
+      }
+    }
+
+    if (anchor) {
+      keptAfter.set(anchor.id, [...(keptAfter.get(anchor.id) ?? []), ...run])
+      changed = true
+
+      continue
+    }
+
+    let successor: ChatMessage | undefined
+
+    for (let probe = index; probe < previousMessages.length && !successor; probe += 1) {
+      const candidate = previousMessages[probe]
+
+      if (!isCardRunMember(candidate)) {
+        successor = heldInNext(candidate)
+      }
+    }
+
+    if (successor) {
+      keptBefore.set(successor.id, [...(keptBefore.get(successor.id) ?? []), ...run])
+      changed = true
+
+      continue
+    }
+
+    if (start === 0 && index === previousMessages.length) {
+      tail.push(...run)
+      changed = true
+    }
+  }
+
+  if (!changed) {
+    return nextMessages
+  }
+
+  const merged = nextMessages.flatMap(message => [
+    ...(keptBefore.get(message.id) ?? []),
+    message,
+    ...(keptAfter.get(message.id) ?? [])
+  ])
+
+  return tail.length ? [...merged, ...tail] : merged
 }
 
 export function graftRefreshedTailOntoBackfill(refreshedTail: ChatMessage[], previous: ChatMessage[]): ChatMessage[] {
@@ -448,7 +631,7 @@ export function graftRefreshedTailOntoBackfill(refreshedTail: ChatMessage[], pre
     previous.slice(0, anchor).every(message => message.rowId === undefined || message.rowId < anchorRowId)
 
   if (anchor === 0) {
-    return retainCompletedTurnTools(refreshedTail, previous)
+    return preserveSettledToolCards(retainCompletedTurnTools(refreshedTail, previous), previous)
   }
 
   if (prefixIsEarlier) {
@@ -467,7 +650,10 @@ export function graftRefreshedTailOntoBackfill(refreshedTail: ChatMessage[], pre
       .slice(0, anchor)
       .filter(message => message.rowId !== undefined || !refreshedIds.has(message.id))
 
-    return retainCompletedTurnTools(prefix.length ? [...prefix, ...refreshedTail] : refreshedTail, previous)
+    return preserveSettledToolCards(
+      retainCompletedTurnTools(prefix.length ? [...prefix, ...refreshedTail] : refreshedTail, previous),
+      previous
+    )
   }
 
   const refreshedIds = new Set(refreshedTail.map(message => message.id))
@@ -476,10 +662,13 @@ export function graftRefreshedTailOntoBackfill(refreshedTail: ChatMessage[], pre
   // tail really did cover. Take the page. This is what keeps a finished reply
   // through a long tool turn.
   if (pageCoversWindow(previous, refreshedIds, refreshedRowIds)) {
-    return retainCompletedTurnTools(refreshedTail, previous)
+    return preserveSettledToolCards(retainCompletedTurnTools(refreshedTail, previous), previous)
   }
 
-  return retainCompletedTurnTools(mergeOverlappingTail(previous, refreshedTail), previous)
+  return preserveSettledToolCards(
+    retainCompletedTurnTools(mergeOverlappingTail(previous, refreshedTail), previous),
+    previous
+  )
 }
 
 const REFRESH_OVERLAP_PAGE_LIMIT = 4
