@@ -1369,23 +1369,37 @@ def resolve_pre_tool_block(
 
 def _resolve_block_from_details(
     details: _PreToolCallDirective, tool_name: str, *, turn_id: str = "", tool_call_id: str = "",
-    session_id: str = "",
+    session_id: str = "", args: Optional[dict[str, Any]] = None,
 ) -> Optional[str]:
     """The ONE place for the fail-closed approval logic: ``block`` blocks with its message; an
-    ``approve`` whose gate errors, denies, or times out is blocked; anything else proceeds."""
+    ``approve`` whose gate errors, denies, or times out is blocked; anything else proceeds.
+
+    ``args`` is the tool's original argument dict. The approval prompt's display target is
+    rendered from the EFFECTIVE args — ``args`` shallow-merged with ``details.modified_args`` —
+    because the modify directive is applied after the gate, so an approved call runs the
+    modified dict and the prompt must show that dict, not the pre-modify one. The rendering
+    (:func:`approval.gate.summarize_tool_args_for_approval`) is redacted and bounded at
+    construction; a plugin cannot supply the display target itself.
+    """
     if details.action == "block":
         return details.message
     if details.action != "approve":
         return None
     try:
-        from approval.gate import request_tool_approval
+        from approval.gate import request_tool_approval, summarize_tool_args_for_approval
         from approval.context import reset_current_observability_context, set_current_observability_context
         approval_tokens = None
         with suppress(Exception):
             approval_tokens = set_current_observability_context(
                 turn_id=turn_id, tool_call_id=tool_call_id, session_id=session_id)
         try:
-            result = request_tool_approval(tool_name, details.message or "", rule_key=details.rule_key or tool_name)
+            effective_args = dict(args) if isinstance(args, dict) else {}
+            if isinstance(details.modified_args, dict):
+                effective_args.update(details.modified_args)
+            result = request_tool_approval(
+                tool_name, details.message or "", rule_key=details.rule_key or tool_name,
+                display_target=summarize_tool_args_for_approval(effective_args),
+            )
         finally:
             if approval_tokens is not None:
                 with suppress(Exception):
@@ -1406,7 +1420,8 @@ def _dispatch_pre_tool_call_hooks(
     block/approve message (``None`` to proceed) and merged ``modify`` args (``None`` if none)."""
     details = _get_pre_tool_call_directive_details(tool_name, args, **hook_kwargs)
     block_msg = _resolve_block_from_details(
-        details, tool_name, **{k: hook_kwargs.get(k, "") for k in ("turn_id", "tool_call_id", "session_id")})
+        details, tool_name, args=args,
+        **{k: hook_kwargs.get(k, "") for k in ("turn_id", "tool_call_id", "session_id")})
     return (block_msg, details.modified_args)
 
 

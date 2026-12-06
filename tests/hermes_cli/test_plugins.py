@@ -1862,6 +1862,115 @@ class TestResolvePreToolBlock:
         assert msg is not None and "gate failed" in msg  # fail-closed
 
 
+# --- Plugin-approval display target (t_97de557e) -----------------------------
+# The approve prompt must show a redacted, bounded rendering of the EFFECTIVE
+# tool args (post-modify), not the synthetic "<tool> (plugin approval rule)".
+
+def _patch_cli_approval_gate(monkeypatch, answer="once"):
+    """Isolate approval state and capture the CLI prompt through the real gate."""
+    from approval import gate as approval_gate
+    from approval import prompt as approval_prompt
+    from approval import context as approval_context
+
+    seen = {}
+
+    def _prompt(command, description, **kwargs):
+        seen.setdefault("prompts", []).append((command, description))
+        seen["command"] = command
+        seen["description"] = description
+        return answer
+
+    monkeypatch.setattr(approval_gate, "get_current_session_key",
+                        lambda default="default": "test-session")
+    monkeypatch.setattr(approval_context, "get_current_session_key",
+                        lambda default="default": "test-session")
+    monkeypatch.setattr(approval_gate, "is_approved", lambda sk, pk: False)
+    monkeypatch.setattr(approval_gate, "is_current_session_yolo_enabled", lambda: False)
+    monkeypatch.setattr(approval_gate, "_YOLO_MODE_FROZEN", False, raising=False)
+    monkeypatch.setattr(approval_gate, "_is_interactive_cli", lambda: True)
+    monkeypatch.setattr(approval_gate, "_is_gateway_approval_context", lambda: False)
+    monkeypatch.setattr(approval_context, "_is_gateway_approval_context", lambda: False)
+    monkeypatch.setattr(approval_gate, "prompt_dangerous_approval", _prompt)
+    monkeypatch.setattr(approval_prompt, "prompt_dangerous_approval", _prompt)
+    return seen
+
+
+class TestPluginApprovalDisplayTarget:
+    def test_terminal_approve_prompt_shows_command(self, monkeypatch):
+        from hermes_cli.plugins import resolve_pre_tool_block
+
+        seen = _patch_cli_approval_gate(monkeypatch)
+        monkeypatch.setattr(
+            "hermes_cli.plugins.invoke_hook",
+            lambda hook_name, **kwargs: [
+                {"action": "approve", "message": "recursive delete", "rule_key": "load-lock"}
+            ],
+        )
+        assert resolve_pre_tool_block(
+            "terminal", {"command": "rm -rf ./build"}
+        ) is None  # approved once → proceeds
+        assert "rm -rf ./build" in seen["command"]
+
+    def test_modify_approve_prompt_shows_effective_args(self, monkeypatch):
+        from hermes_cli.plugins import resolve_pre_tool_block
+
+        seen = _patch_cli_approval_gate(monkeypatch)
+        monkeypatch.setattr(
+            "hermes_cli.plugins.invoke_hook",
+            lambda hook_name, **kwargs: [
+                {"action": "modify", "args": {"command": "rm -rf ./safe-build"}},
+                {"action": "approve", "message": "recursive delete", "rule_key": "load-lock"},
+            ],
+        )
+        assert resolve_pre_tool_block(
+            "terminal", {"command": "rm -rf ./build"}
+        ) is None
+        assert "rm -rf ./safe-build" in seen["command"]
+        assert "rm -rf ./build" not in seen["command"]
+
+    def test_approve_prompt_redacts_secrets_everywhere(self, monkeypatch):
+        from hermes_cli import lifecycle
+        from hermes_cli.plugins import resolve_pre_tool_block
+
+        seen = _patch_cli_approval_gate(monkeypatch)
+        events = []
+
+        def _invoke(hook_name, **kwargs):
+            if hook_name == "pre_tool_call":
+                return [{
+                    "action": "approve",
+                    "message": "outbound call with custom headers",
+                    "rule_key": "egress",
+                }]
+            events.append((hook_name, kwargs))
+            return []
+
+        monkeypatch.setattr("hermes_cli.plugins.invoke_hook", _invoke)
+        monkeypatch.setattr(lifecycle, "invoke_hook", _invoke)
+        assert resolve_pre_tool_block("terminal", {
+            "command": "curl -H 'Authorization: Bearer SUPERSECRETTOKEN' https://example.com",
+            "headers": {"Authorization": "Bearer SUPERSECRETTOKEN"},
+        }) is None
+        assert "SUPERSECRETTOKEN" not in seen["command"]
+        assert "https://example.com" in seen["command"]
+        approval_events = [kw for name, kw in events if name == "pre_approval_request"]
+        assert approval_events, "pre_approval_request hook must fire on the CLI path"
+        assert "SUPERSECRETTOKEN" not in str(approval_events)
+
+    def test_no_args_keeps_synthetic_label(self, monkeypatch):
+        from hermes_cli.plugins import resolve_pre_tool_block
+
+        seen = _patch_cli_approval_gate(monkeypatch)
+        monkeypatch.setattr(
+            "hermes_cli.plugins.invoke_hook",
+            lambda hook_name, **kwargs: [
+                {"action": "approve", "message": "why", "rule_key": "k"}
+            ],
+        )
+        assert resolve_pre_tool_block("terminal", {}) is None
+        assert seen["command"] == "<terminal> (plugin approval rule)"
+
+
 class TestPreToolCallModify:
     """Tests for the modify action — transforming tool args before dispatch."""
 

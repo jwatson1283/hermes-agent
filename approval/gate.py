@@ -1437,7 +1437,80 @@ def check_dangerous_command(command: str, env_type: str,
     )
 
 
-def request_tool_approval(tool_name: str, reason: str, *, rule_key: str = "", approval_callback=None) -> dict:
+# --- Plugin-escalation display target ----------------------------------------------------
+# What a human is shown for a plugin ``approve`` escalation: a rendered summary of the
+# EFFECTIVE tool args (post-modify), derived by the gate — never a plugin-supplied string,
+# which would reintroduce the unverifiable-text problem this exists to remove.
+_APPROVAL_DISPLAY_PAYLOAD_KEYS = (
+    "command", "cmd", "script", "code", "path", "file_path", "target_path",
+    "url", "query", "content", "new_string", "old_string",
+)
+_APPROVAL_DISPLAY_MAX_CHARS = 300
+
+
+def _renderable_scalar(value: Any) -> Optional[str]:
+    """The display rendering of a scalar arg value, or ``None`` when not renderable.
+
+    Only str/int/float/bool render; empty strings and every non-scalar (dict, list,
+    arbitrary object) are skipped. Skipping nested values is a redaction requirement,
+    not a preference: measured 2026-12-06, ``redact_approval_display`` leaves the
+    JSON-form credential ``{"Authorization": "Bearer …"}`` unchanged, so JSON-rendering
+    a nested dict here would leak it past the redaction below.
+    """
+    if isinstance(value, str):
+        return value or None
+    if isinstance(value, (bool, int, float)):
+        return str(value)
+    return None
+
+
+def summarize_tool_args_for_approval(args: Any) -> str:
+    """Render effective tool ``args`` as a plugin-approval display target.
+
+    Payload-bearing keys first (fixed order, ``_APPROVAL_DISPLAY_PAYLOAD_KEYS``), then
+    any remaining non-empty scalar keys as ``k=v`` in insertion order. A lone payload
+    entry renders verbatim (it should read like the thing it is); several entries render
+    as ``k=v`` pairs joined with ``", "``. The result is redacted HERE, at construction:
+    ``_ACTION_GATE`` runs ``redact_cli=False, pending_keys=False``, so an unredacted
+    string would reach the CLI prompt, the ``pre_approval_request`` /
+    ``post_approval_response`` hook kwargs, and the pending-approval card verbatim.
+    Bounded to ``_APPROVAL_DISPLAY_MAX_CHARS`` including an explicit ``…`` truncation
+    marker — never a silent cut. No renderable args → ``""`` (the gate keeps its
+    synthetic label). Never raises: any unexpected shape falls back to ``""``, so
+    rendering can never turn the approval gate into a crash path.
+    """
+    try:
+        if not isinstance(args, dict) or not args:
+            return ""
+        entries: list[tuple[str, str, bool]] = []  # (key, rendered value, is-payload)
+        for key in _APPROVAL_DISPLAY_PAYLOAD_KEYS:
+            if key in args:
+                rendered = _renderable_scalar(args[key])
+                if rendered is not None:
+                    entries.append((key, rendered, True))
+        for key, raw in args.items():
+            if key in _APPROVAL_DISPLAY_PAYLOAD_KEYS:
+                continue
+            rendered = _renderable_scalar(raw)
+            if rendered is not None:
+                entries.append((str(key), rendered, False))
+        if not entries:
+            return ""
+        if len(entries) == 1 and entries[0][2]:
+            text = entries[0][1]
+        else:
+            text = ", ".join(f"{key}={value}" for key, value, _ in entries)
+        from agent.redact import redact_approval_display
+
+        text = redact_approval_display(text)
+        if len(text) > _APPROVAL_DISPLAY_MAX_CHARS:
+            text = text[:_APPROVAL_DISPLAY_MAX_CHARS - 1] + "…"
+        return text
+    except Exception:
+        return ""
+
+
+def request_tool_approval(tool_name: str, reason: str, *, rule_key: str = "", approval_callback=None, display_target: str = "") -> dict:
     """Escalate an arbitrary tool call to the human-approval gate.
 
     Entry point for a plugin ``pre_tool_call`` hook returning ``{"action": "approve", ...}``:
@@ -1446,7 +1519,13 @@ def request_tool_approval(tool_name: str, reason: str, *, rule_key: str = "", ap
     the LLM cannot skip it. Cron honors ``approvals.cron_mode``; any OTHER non-interactive
     context without an approval bridge fails CLOSED. ``rule_key`` controls the ``[a]lways``
     allowlist grain; when empty it is ``tool_name`` + a hash of ``reason`` so DISTINCT reasons
-    on the same tool persist independently. Returns the ``check_dangerous_command`` result shape.
+    on the same tool persist independently. ``display_target`` is the text shown to the human
+    as the thing being approved; empty keeps the synthetic ``<{tool_name}> (plugin approval
+    rule)`` label, so existing callers are unchanged. Callers must pass already-redacted,
+    bounded text — build it with :func:`summarize_tool_args_for_approval` over the effective
+    args; a plugin may not supply it. The display target is display-only: it never reaches
+    ``pattern_key``/``pattern_keys`` or any allowlist lookup. Returns the
+    ``check_dangerous_command`` result shape.
     """
     description = reason or f"Plugin requires approval for {tool_name}"
     if not rule_key:
@@ -1462,9 +1541,10 @@ def request_tool_approval(tool_name: str, reason: str, *, rule_key: str = "", ap
 
     return _run_approval_gate(
         # Namespaced so plugin-rule approvals share the allowlist machinery without ever colliding with a real
-        # command pattern key; the display target is a synthetic label for the display/allowlist layer.
+        # command pattern key. The display target is display-only (the synthetic label when the caller
+        # supplied none); the allowlist identity is pattern_key alone.
         pattern_key=f"plugin_rule:{rule_key}", description=description,
-        display_target=f"<{tool_name}> (plugin approval rule)", approval_callback=approval_callback,
+        display_target=display_target or f"<{tool_name}> (plugin approval rule)", approval_callback=approval_callback,
         subject=subject,
         single_query_deny_message=plugin_deny(_SINGLE_QUERY_CTX.clause),
         cron_deny_message=plugin_deny(_CRON_CTX.clause),

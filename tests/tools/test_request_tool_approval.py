@@ -247,3 +247,182 @@ class TestRequestToolApproval:
         )
         res = request_tool_approval("computer_use", "click", rule_key="cua")
         assert res == {"approved": True, "message": None}
+
+
+def _cli_prompt_capture(monkeypatch, answer="once"):
+    """Force the interactive-CLI branch and capture what the prompt is shown."""
+    seen = {}
+
+    def _prompt(command, description, **kwargs):
+        seen["command"] = command
+        seen["description"] = description
+        return answer
+
+    monkeypatch.setattr(approval, "_is_interactive_cli", lambda: True)
+    monkeypatch.setattr(approval, "_is_gateway_approval_context", lambda: False)
+    monkeypatch.setattr(tools_approval_context, "_is_gateway_approval_context", lambda: False)
+    monkeypatch.setattr(approval, "prompt_dangerous_approval", _prompt)
+    monkeypatch.setattr(approval_prompt, "prompt_dangerous_approval", _prompt)
+    return seen
+
+
+class TestDisplayTarget:
+    """The rendered display target (spec t_97de557e): shown verbatim in prompts,
+    never part of the allowlist key, and absent → today's synthetic label."""
+
+    def test_display_target_reaches_cli_prompt(self, monkeypatch):
+        seen = _cli_prompt_capture(monkeypatch)
+        res = request_tool_approval(
+            "terminal", "recursive delete", rule_key="load-lock",
+            display_target="rm -rf ./build",
+        )
+        assert res["approved"] is True
+        assert "rm -rf ./build" in seen["command"]
+
+    def test_summarized_command_reaches_cli_prompt(self, monkeypatch):
+        seen = _cli_prompt_capture(monkeypatch)
+        display_target = approval.summarize_tool_args_for_approval(
+            {"command": "rm -rf ./build"}
+        )
+        assert display_target == "rm -rf ./build"  # lone payload renders verbatim
+        res = request_tool_approval(
+            "terminal", "recursive delete", rule_key="load-lock",
+            display_target=display_target,
+        )
+        assert res["approved"] is True
+        assert "rm -rf ./build" in seen["command"]
+
+    def test_no_display_target_keeps_synthetic_label(self, monkeypatch):
+        seen = _cli_prompt_capture(monkeypatch)
+        res = request_tool_approval("terminal", "recursive delete", rule_key="load-lock")
+        assert res["approved"] is True
+        assert seen["command"] == "<terminal> (plugin approval rule)"
+
+    def test_session_grant_persists_rule_key_not_display_text(self, monkeypatch):
+        _cli_prompt_capture(monkeypatch, answer="session")
+        calls = {"session": [], "permanent": []}
+        monkeypatch.setattr(approval, "approve_session",
+                            lambda sk, pk: calls["session"].append(pk))
+        monkeypatch.setattr(approval, "approve_permanent",
+                            lambda pk: calls["permanent"].append(pk))
+        monkeypatch.setattr(approval, "save_permanent_allowlist", lambda x: None)
+        res = request_tool_approval(
+            "terminal", "recursive delete", rule_key="load-lock",
+            display_target="rm -rf ./build",
+        )
+        assert res["approved"] is True
+        assert calls["session"] == ["plugin_rule:load-lock"]
+        assert calls["permanent"] == []
+        assert all("rm -rf" not in pk for pk in calls["session"])
+
+    def test_always_grant_persists_rule_key_not_display_text(self, monkeypatch):
+        _cli_prompt_capture(monkeypatch, answer="always")
+        calls = {"session": [], "permanent": []}
+        monkeypatch.setattr(approval, "approve_session",
+                            lambda sk, pk: calls["session"].append(pk))
+        monkeypatch.setattr(approval, "approve_permanent",
+                            lambda pk: calls["permanent"].append(pk))
+        monkeypatch.setattr(approval, "save_permanent_allowlist", lambda x: None)
+        res = request_tool_approval(
+            "terminal", "recursive delete", rule_key="load-lock",
+            display_target="rm -rf ./build",
+        )
+        assert res["approved"] is True
+        assert calls["permanent"] == ["plugin_rule:load-lock"]
+        assert all("rm -rf" not in pk for pk in calls["permanent"])
+
+    def test_pending_result_carries_redacted_display_target(self, monkeypatch):
+        """Gateway context with no notifier lands on the pending card, whose
+        passthrough reassigns the RAW command when pending_keys is false — so the
+        display target must already be redacted at construction (summarizer)."""
+        monkeypatch.setattr(approval, "_is_interactive_cli", lambda: False)
+        monkeypatch.setattr(approval, "_is_gateway_approval_context", lambda: True)
+        monkeypatch.setattr(tools_approval_context, "_is_gateway_approval_context", lambda: True)
+        monkeypatch.setattr(approval, "_is_cron_approval_context", lambda: False)
+        monkeypatch.setattr(tools_approval_context, "_is_cron_approval_context", lambda: False)
+        approval.unregister_gateway_notify("test-session")
+        display_target = approval.summarize_tool_args_for_approval({
+            "command": "curl -H 'Authorization: Bearer SUPERSECRETTOKEN' https://example.com",
+            "headers": {"Authorization": "Bearer SUPERSECRETTOKEN"},
+        })
+        res = request_tool_approval(
+            "terminal", "outbound call", rule_key="egress",
+            display_target=display_target,
+        )
+        assert res["approved"] is False
+        assert res["status"] == "approval_required"
+        assert "SUPERSECRETTOKEN" not in res["command"]
+        assert "SUPERSECRETTOKEN" not in res["message"]
+        assert "https://example.com" in res["command"]
+
+
+class TestSummarizeToolArgsForApproval:
+    def test_no_renderable_args_returns_empty(self):
+        summarize = approval.summarize_tool_args_for_approval
+        assert summarize(None) == ""
+        assert summarize({}) == ""
+        assert summarize({"command": ""}) == ""
+        assert summarize({"command": None}) == ""
+        assert summarize("rm -rf ./build") == ""
+        assert summarize([("command", "ls")]) == ""
+
+    def test_lone_payload_renders_verbatim(self):
+        summarize = approval.summarize_tool_args_for_approval
+        assert summarize({"command": "rm -rf ./build"}) == "rm -rf ./build"
+        assert summarize({"path": "/tmp/x"}) == "/tmp/x"
+
+    def test_payload_keys_first_then_scalars_as_kv(self):
+        summarize = approval.summarize_tool_args_for_approval
+        out = summarize({"timeout": 5, "path": "/tmp/x", "command": "ls -la", "quiet": True})
+        assert out == "command=ls -la, path=/tmp/x, timeout=5, quiet=True"
+
+    def test_payload_order_is_fixed_not_insertion(self):
+        summarize = approval.summarize_tool_args_for_approval
+        out = summarize({"old_string": "a", "content": "b", "url": "u", "cmd": "c"})
+        assert out == "cmd=c, url=u, content=b, old_string=a"
+
+    def test_empty_and_nested_remaining_values_are_skipped(self):
+        summarize = approval.summarize_tool_args_for_approval
+        out = summarize({
+            "url": "https://example.com",
+            "note": "",
+            "missing": None,
+            "headers": {"Authorization": "Bearer SUPERSECRETTOKEN"},
+            "tags": ["a", "b"],
+        })
+        assert out == "https://example.com"
+        assert "SUPERSECRETTOKEN" not in out
+
+    def test_bounded_with_truncation_marker(self):
+        summarize = approval.summarize_tool_args_for_approval
+        out = summarize({"content": "x" * 10_000})
+        assert len(out) <= 320
+        assert out.endswith("…")
+        assert set(out[:-1]) == {"x"}
+
+    def test_secret_in_command_string_is_redacted(self):
+        summarize = approval.summarize_tool_args_for_approval
+        out = summarize({
+            "command": "curl -H 'Authorization: Bearer SUPERSECRETTOKEN' https://example.com"
+        })
+        assert "SUPERSECRETTOKEN" not in out
+        assert "***" in out
+
+    def test_nested_payload_value_is_not_rendered(self):
+        # redact_approval_display does not catch JSON-form credentials (measured:
+        # '{"Authorization": "Bearer …"}' passes through), so a dict/list under a
+        # payload key must be skipped, never JSON-rendered.
+        summarize = approval.summarize_tool_args_for_approval
+        out = summarize({"command": {"Authorization": "Bearer SUPERSECRETTOKEN"}})
+        assert out == ""
+
+    def test_defensive_on_unrenderable_values(self):
+        summarize = approval.summarize_tool_args_for_approval
+
+        class _ExplodingStr:
+            def __str__(self):
+                raise RuntimeError("boom")
+
+        assert summarize({"command": _ExplodingStr()}) == ""
+        assert summarize({"command": "ls", "weird": _ExplodingStr()}) == "ls"
+        assert summarize({"command": object()}) == ""
