@@ -1119,6 +1119,8 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       updateAllRunning: string
       updateAllDone: string
       updateAllFailed: string
+      updateAllConfirmTitle: string
+      updateAllConfirmDesc: string
       updateSkippedCloud: string
       kindLocal: string
       kindRemote: string
@@ -2394,6 +2396,8 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
     replaceValue: string
     openDocs: string
     clearField: (key: string) => string
+    clearConfirmTitle: (key: string) => string
+    clearConfirmDesc: (platform: string) => string
     addListEntry: string
     removeListEntry: string
     listEntryPlaceholder: string
@@ -2444,6 +2448,8 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       linkedAccounts: string
       unlink: string
       unlinkFailed: string
+      unlinkConfirmTitle: string
+      unlinkConfirmDesc: (account: string, platform: string) => string
       stepOpen: (platform: string) => string
       stepSend: string
       open: (platform: string) => string
