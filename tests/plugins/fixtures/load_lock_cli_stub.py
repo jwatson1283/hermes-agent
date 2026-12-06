@@ -144,7 +144,9 @@ def run(argv) -> int:
         return 70
     # The real CLI owns the permit lifecycle around the job; here the caller
     # passes an already-released permit, so just run and pass the code through.
-    completed = subprocess.run(command, shell=True, check=False)
+    completed = subprocess.run(  # noqa: S602 -- commands under test are shell strings ("exit 3", "env > f")
+        command, shell=True, check=False
+    )
     return completed.returncode
 
 
