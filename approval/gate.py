@@ -1453,9 +1453,9 @@ def _renderable_scalar(value: Any) -> Optional[str]:
 
     Only str/int/float/bool render; empty strings and every non-scalar (dict, list,
     arbitrary object) are skipped. Skipping nested values is a redaction requirement,
-    not a preference: measured 2026-12-06, ``redact_approval_display`` leaves the
-    JSON-form credential ``{"Authorization": "Bearer …"}`` unchanged, so JSON-rendering
-    a nested dict here would leak it past the redaction below.
+    not a preference: JSON-rendering a nested dict would put credential-shaped values
+    under keys the redaction below cannot reach for every shape (e.g. a short quoted
+    Bearer token passes ``redact_approval_display`` — see its docstring).
     """
     if isinstance(value, str):
         return value or None
@@ -1464,19 +1464,23 @@ def _renderable_scalar(value: Any) -> Optional[str]:
     return None
 
 
-def summarize_tool_args_for_approval(args: Any) -> str:
+def summarize_tool_args_for_approval(args: Any, tool_name: Any = None) -> str:
     """Render effective tool ``args`` as a plugin-approval display target.
 
     Payload-bearing keys first (fixed order, ``_APPROVAL_DISPLAY_PAYLOAD_KEYS``), then
     any remaining non-empty scalar keys as ``k=v`` in insertion order. A lone payload
     entry renders verbatim (it should read like the thing it is); several entries render
-    as ``k=v`` pairs joined with ``", "``. The result is redacted HERE, at construction:
+    as ``k=v`` pairs joined with ``", "``. When ``tool_name`` is given (sanitised like
+    any other scalar) it prefixes the summary as ``"[tool_name] "`` — this summary is
+    the single render path for the CLI prompt, gateway hooks and the pending card, so
+    the prefix is how the tool name reaches every human surface; its length counts
+    against the bound below. No renderable args still returns ``""`` (the gate's
+    synthetic label already names the tool). The result is redacted HERE, at construction:
     ``_ACTION_GATE`` runs ``redact_cli=False, pending_keys=False``, so an unredacted
     string would reach the CLI prompt, the ``pre_approval_request`` /
     ``post_approval_response`` hook kwargs, and the pending-approval card verbatim.
     Bounded to ``_APPROVAL_DISPLAY_MAX_CHARS`` including an explicit ``…`` truncation
-    marker — never a silent cut. No renderable args → ``""`` (the gate keeps its
-    synthetic label). Never raises: any unexpected shape falls back to ``""``, so
+    marker — never a silent cut. Never raises: any unexpected shape falls back to ``""``, so
     rendering can never turn the approval gate into a crash path.
     """
     try:
@@ -1500,6 +1504,11 @@ def summarize_tool_args_for_approval(args: Any) -> str:
             text = entries[0][1]
         else:
             text = ", ".join(f"{key}={value}" for key, value, _ in entries)
+        rendered_tool = _renderable_scalar(tool_name)
+        if rendered_tool is not None:
+            rendered_tool = rendered_tool.strip()
+        if rendered_tool:
+            text = f"[{rendered_tool}] {text}"
         from agent.redact import redact_approval_display
 
         text = redact_approval_display(text)

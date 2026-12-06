@@ -923,8 +923,20 @@ def mask_secret(value: str, *, head: int = 4, tail: int = 4, floor: int = 12,
 
 
 def redact_approval_display(text: str | None, *, force: bool = False, prose: bool = False) -> str:
-    """Secret redaction plus :func:`sanitize_command_for_display`, for every approval surface."""
-    return sanitize_command_for_display(redact_sensitive_text(str(text or ""), force=force), prose=prose)
+    """Secret redaction plus :func:`sanitize_command_for_display`, for every approval surface.
+
+    Also sweeps ``_BEARER_RESIDUE_RE`` (same sweep as :func:`redact_for_egress`): the
+    ``Authorization`` header pattern needs an unquoted key, so a credential carried as
+    quoted JSON inside a string argument (``{"Authorization": "Bearer <opaque>"}`` in a
+    command or file-content arg) passed ``redact_sensitive_text`` untouched — measured
+    2026-12-06, all four quoted-JSON shapes leaked to the CLI prompt, the
+    ``pre_approval_request`` kwargs and the pending card. The residue sweep's 20-char
+    floor keeps the English word "bearer" in benign prose intact. Known residual: a
+    quoted-JSON Bearer token shorter than that floor is not swept here."""
+    text = redact_sensitive_text(str(text or ""), force=force)
+    if "earer" in text.lower():  # IGNORECASE regex; the gate must fold case too (#108807)
+        text = _BEARER_RESIDUE_RE.sub("Bearer [redacted]", text)
+    return sanitize_command_for_display(text, prose=prose)
 
 
 def _mask_token(token: str) -> str:

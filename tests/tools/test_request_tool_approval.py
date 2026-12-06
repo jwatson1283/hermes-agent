@@ -6,6 +6,8 @@ Tier-2 dangerous-command match: session/permanent allowlist, the CLI prompt,
 the gateway pending path, cron_mode, and fail-closed timeouts.
 """
 
+import json
+
 import pytest
 
 from approval import gate as approval
@@ -292,6 +294,20 @@ class TestDisplayTarget:
         assert res["approved"] is True
         assert "rm -rf ./build" in seen["command"]
 
+    def test_tool_name_reaches_cli_prompt(self, monkeypatch):
+        seen = _cli_prompt_capture(monkeypatch)
+        display_target = approval.summarize_tool_args_for_approval(
+            {"command": "rm -rf ./build"}, tool_name="terminal",
+        )
+        assert display_target == "[terminal] rm -rf ./build"
+        res = request_tool_approval(
+            "terminal", "recursive delete", rule_key="load-lock",
+            display_target=display_target,
+        )
+        assert res["approved"] is True
+        assert "[terminal]" in seen["command"]
+        assert "rm -rf ./build" in seen["command"]
+
     def test_no_display_target_keeps_synthetic_label(self, monkeypatch):
         seen = _cli_prompt_capture(monkeypatch)
         res = request_tool_approval("terminal", "recursive delete", rule_key="load-lock")
@@ -355,6 +371,27 @@ class TestDisplayTarget:
         assert "SUPERSECRETTOKEN" not in res["message"]
         assert "https://example.com" in res["command"]
 
+    def test_pending_result_names_the_tool(self, monkeypatch):
+        """The pending card has no tool_name key, so the tool name must ride
+        inside the rendered command (the summarizer's ``[tool_name]`` prefix)."""
+        monkeypatch.setattr(approval, "_is_interactive_cli", lambda: False)
+        monkeypatch.setattr(approval, "_is_gateway_approval_context", lambda: True)
+        monkeypatch.setattr(tools_approval_context, "_is_gateway_approval_context", lambda: True)
+        monkeypatch.setattr(approval, "_is_cron_approval_context", lambda: False)
+        monkeypatch.setattr(tools_approval_context, "_is_cron_approval_context", lambda: False)
+        approval.unregister_gateway_notify("test-session")
+        display_target = approval.summarize_tool_args_for_approval(
+            {"command": "rm -rf ./build"}, tool_name="terminal",
+        )
+        res = request_tool_approval(
+            "terminal", "recursive delete", rule_key="load-lock",
+            display_target=display_target,
+        )
+        assert res["approved"] is False
+        assert res["status"] == "approval_required"
+        assert "[terminal]" in res["command"]
+        assert "rm -rf ./build" in res["command"]
+
 
 class TestSummarizeToolArgsForApproval:
     def test_no_renderable_args_returns_empty(self):
@@ -408,10 +445,99 @@ class TestSummarizeToolArgsForApproval:
         assert "SUPERSECRETTOKEN" not in out
         assert "***" in out
 
+    @pytest.mark.parametrize("make_args", [
+        pytest.param(
+            lambda s: {"command": "curl -H '" + json.dumps({"Authorization": f"Bearer {s}"}) + "' https://example.com"},
+            id="quoted_json_in_command",
+        ),
+        pytest.param(
+            lambda s: {
+                "path": "/tmp/cfg.json",
+                "content": json.dumps({"Authorization": f"Bearer {s}", "Accept": "application/json"}),
+            },
+            id="quoted_json_in_content",
+        ),
+        pytest.param(
+            lambda s: {
+                "command": "cat > /tmp/h.json <<EOF\n"
+                + json.dumps({"Authorization": f"Bearer {s}"}, indent=2) + "\nEOF"
+            },
+            id="pretty_quoted_json_in_command_heredoc",
+        ),
+        pytest.param(
+            lambda s: {
+                "command": "cat > /tmp/h.json <<EOF\n"
+                + json.dumps({"Authorization": f"Bearer {s}"}) + "\nEOF"
+            },
+            id="quoted_json_in_command_heredoc",
+        ),
+    ])
+    def test_quoted_json_bearer_in_string_arg_is_redacted(self, make_args):
+        # F2 (t_bb7f63ab): a Bearer inside quoted JSON in a STRING arg used to
+        # pass redact_approval_display untouched (the Authorization pattern
+        # needs an unquoted key) and reach the CLI prompt, the
+        # pre_approval_request kwargs and the pending card. The
+        # _BEARER_RESIDUE_RE sweep in redact_approval_display closes it.
+        summarize = approval.summarize_tool_args_for_approval
+        secret = "SENTINEL9f2b7c1de8a4b6f0c3d5e7a9"
+        out = summarize(make_args(secret))
+        assert secret not in out
+        assert "Bearer [redacted]" in out
+
+    def test_quoted_x_api_key_json_string_in_content_is_masked(self):
+        # Pair, channel 1 (content arg): quoted "X-Api-Key" values are masked
+        # by the JSON credential-key patterns — measured, not assumed.
+        summarize = approval.summarize_tool_args_for_approval
+        secret = "SENTINEL9f2b7c1de8a4b6f0c3d5e7a9"
+        out = summarize({"content": json.dumps({"X-Api-Key": secret})})
+        assert secret not in out
+
+    def test_quoted_x_api_key_json_string_in_command_is_masked(self):
+        # Pair, channel 2 (command arg): same quoted shape inside a shell string.
+        summarize = approval.summarize_tool_args_for_approval
+        secret = "SENTINEL9f2b7c1de8a4b6f0c3d5e7a9"
+        out = summarize({
+            "command": "curl -H '" + json.dumps({"X-Api-Key": secret}) + "' https://example.com"
+        })
+        assert secret not in out
+        assert "https://example.com" in out
+
+    @pytest.mark.xfail(strict=True, reason=(
+        "known residual: a quoted-JSON Bearer token shorter than the "
+        "_BEARER_RESIDUE_RE 20-char floor is not swept by "
+        "redact_approval_display (t_bb7f63ab F2 scope note)"
+    ))
+    def test_quoted_short_bearer_token_is_known_residual(self):
+        summarize = approval.summarize_tool_args_for_approval
+        out = summarize({"content": json.dumps({"Authorization": "Bearer abc123short"})})
+        assert "abc123short" not in out
+
+    def test_benign_bearer_prose_is_not_redacted(self):
+        # The residue sweep's 20-char floor must not eat the English word.
+        summarize = approval.summarize_tool_args_for_approval
+        assert summarize({"content": "the bearer of bad news"}) == "the bearer of bad news"
+
+    def test_tool_name_prefixes_summary(self):
+        summarize = approval.summarize_tool_args_for_approval
+        assert summarize({"command": "rm -rf ./build"}, tool_name="terminal") == "[terminal] rm -rf ./build"
+        # Sanitised like a scalar: a non-scalar tool name renders no prefix.
+        assert summarize({"command": "ls"}, tool_name={"x": 1}) == "ls"
+        # No renderable args -> "" (the gate's synthetic label names the tool).
+        assert summarize({}, tool_name="terminal") == ""
+        assert summarize({"command": ""}, tool_name="terminal") == ""
+
+    def test_tool_name_counts_toward_the_300_char_bound(self):
+        summarize = approval.summarize_tool_args_for_approval
+        out = summarize({"content": "x" * 400}, tool_name="write_file")
+        assert out.startswith("[write_file] ")
+        assert len(out) <= 300
+        assert out.endswith("…")
+
     def test_nested_payload_value_is_not_rendered(self):
-        # redact_approval_display does not catch JSON-form credentials (measured:
-        # '{"Authorization": "Bearer …"}' passes through), so a dict/list under a
-        # payload key must be skipped, never JSON-rendered.
+        # Nested values are skipped, never JSON-rendered: the string channel is
+        # redacted (F2 sweep above for opaque Bearer tokens), but a rendered
+        # dict could reintroduce shapes that sweep cannot reach, so only
+        # scalars render here.
         summarize = approval.summarize_tool_args_for_approval
         out = summarize({"command": {"Authorization": "Bearer SUPERSECRETTOKEN"}})
         assert out == ""

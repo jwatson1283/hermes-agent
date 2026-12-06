@@ -1398,7 +1398,7 @@ def _resolve_block_from_details(
                 effective_args.update(details.modified_args)
             result = request_tool_approval(
                 tool_name, details.message or "", rule_key=details.rule_key or tool_name,
-                display_target=summarize_tool_args_for_approval(effective_args),
+                display_target=summarize_tool_args_for_approval(effective_args, tool_name=tool_name),
             )
         finally:
             if approval_tokens is not None:

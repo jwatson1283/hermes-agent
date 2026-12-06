@@ -1957,6 +1957,70 @@ class TestPluginApprovalDisplayTarget:
         assert approval_events, "pre_approval_request hook must fire on the CLI path"
         assert "SUPERSECRETTOKEN" not in str(approval_events)
 
+    def test_approve_prompt_names_tool_on_cli_and_hook_surfaces(self, monkeypatch):
+        # F1 (t_bb7f63ab): the summarizer's [tool_name] prefix is the single
+        # render path, so the name reaches the CLI prompt AND the
+        # pre_approval_request hook kwargs with no title= threading.
+        from hermes_cli import lifecycle
+        from hermes_cli.plugins import resolve_pre_tool_block
+
+        seen = _patch_cli_approval_gate(monkeypatch)
+        events = []
+
+        def _invoke(hook_name, **kwargs):
+            if hook_name == "pre_tool_call":
+                return [{
+                    "action": "approve",
+                    "message": "recursive delete",
+                    "rule_key": "load-lock",
+                }]
+            events.append((hook_name, kwargs))
+            return []
+
+        monkeypatch.setattr("hermes_cli.plugins.invoke_hook", _invoke)
+        monkeypatch.setattr(lifecycle, "invoke_hook", _invoke)
+        assert resolve_pre_tool_block(
+            "terminal", {"command": "rm -rf ./build"}
+        ) is None
+        assert "[terminal]" in seen["command"]
+        approval_events = [kw for name, kw in events if name == "pre_approval_request"]
+        assert approval_events, "pre_approval_request hook must fire on the CLI path"
+        assert "[terminal]" in str(approval_events)
+
+    def test_approve_prompt_redacts_quoted_json_bearer_everywhere(self, monkeypatch):
+        # F2 (t_bb7f63ab): Bearer inside quoted JSON in a string arg must not
+        # reach the CLI prompt or the pre_approval_request hook kwargs.
+        import json as _json
+
+        from hermes_cli import lifecycle
+        from hermes_cli.plugins import resolve_pre_tool_block
+
+        secret = "SENTINEL9f2b7c1de8a4b6f0c3d5e7a9"
+        seen = _patch_cli_approval_gate(monkeypatch)
+        events = []
+
+        def _invoke(hook_name, **kwargs):
+            if hook_name == "pre_tool_call":
+                return [{
+                    "action": "approve",
+                    "message": "outbound call with custom headers",
+                    "rule_key": "egress",
+                }]
+            events.append((hook_name, kwargs))
+            return []
+
+        monkeypatch.setattr("hermes_cli.plugins.invoke_hook", _invoke)
+        monkeypatch.setattr(lifecycle, "invoke_hook", _invoke)
+        command = "curl -H '" + _json.dumps({"Authorization": f"Bearer {secret}"}) + "' https://example.com"
+        assert resolve_pre_tool_block("terminal", {"command": command}) is None
+        assert secret not in seen["command"]
+        assert "https://example.com" in seen["command"]
+        assert "[terminal]" in seen["command"]
+        approval_events = [kw for name, kw in events if name == "pre_approval_request"]
+        assert approval_events, "pre_approval_request hook must fire on the CLI path"
+        assert secret not in str(approval_events)
+        assert "[terminal]" in str(approval_events)
+
     def test_no_args_keeps_synthetic_label(self, monkeypatch):
         from hermes_cli.plugins import resolve_pre_tool_block
 
