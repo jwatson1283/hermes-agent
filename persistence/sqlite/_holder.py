@@ -48,7 +48,7 @@ from persistence.sqlite._state.readpool import (
 from persistence.sqlite._state import holders as _state_holders
 from persistence.sqlite._state import lockguard as _lockguard
 from persistence.sqlite._state.lockowners import log_write_lock_holders
-from persistence.sqlite._state.write import WriterMutexTimeout, write_site, writer_mutex_until
+from persistence.sqlite._state.write import WriterMutexTimeout, log_slow_hold, write_site, writer_mutex_until
 from persistence.sqlite._state.dbfile import (
     _chmod_pinned_inode, _connect_tracked_db, _fd_is_truly_unlinked, _is_operator_store_link, _prepare_connection_retirement,
     _read_sqlite_application_id, _stat_sqlite_sidecar_identity,
@@ -858,6 +858,7 @@ class StoreHolder:
         # settlement unknown and must propagate — this helper owns non-idempotent transcript/counter
         # mutations, not just idempotent UPSERTs.
         ioerr_begin_retried = False
+        site = write_site(fn)
         while True:
             self._raise_if_db_corrupt(storage=True)
             # NOTE: the replaced/generation live probe runs INSIDE the lock below,
@@ -872,20 +873,40 @@ class StoreHolder:
             # stable post-close state (identity cleared → adopt / reopen path).
             fn_started = False
             try:
-                with writer_mutex_until(self._lock, deadline, db=self, site=write_site(fn)):
+                with writer_mutex_until(self._lock, deadline, db=self, site=site) as set_phase:
+                    # Phase marks + release-time split (log_slow_hold): patience bounds only a
+                    # waiter's acquire, so a block inside BEGIN/fn/commit extends this hold
+                    # unboundedly — the marks let a timed-out waiter (and the release log)
+                    # name the phase, instead of only thread/site/age.
+                    hold_t0 = time.monotonic()
+                    set_phase("begin")
                     self._raise_if_db_replaced()
                     conn = self._conn if self._conn is not None else self._reopen_after_close_locked(context="write")
                     conn.execute("BEGIN IMMEDIATE")
+                    begin_done_t = time.monotonic()
+                    set_phase("fn")
+                    fn_done_t = None
+                    commit_done_t = None
                     try:
                         fn_started = True
                         result = fn(conn)
+                        fn_done_t = time.monotonic()
+                        set_phase("commit")
                         conn.commit()
+                        commit_done_t = time.monotonic()
                     except BaseException:
                         try:
                             conn.rollback()
                         except Exception:  # health: allow BLE001 S110 -- a failed rollback must not hide the error re-raised
                             pass
                         raise
+                    finally:
+                        now_t = time.monotonic()
+                        phase_s = {"begin": begin_done_t - hold_t0}
+                        phase_s["fn"] = (fn_done_t if fn_done_t is not None else now_t) - begin_done_t
+                        if commit_done_t is not None:
+                            phase_s["commit"] = commit_done_t - fn_done_t
+                        log_slow_hold(self, site, phase_s)
                 # Success — periodic best-effort checkpoint + FTS merge.
                 self._write_count += 1
                 if self._write_count % self._CHECKPOINT_EVERY_N_WRITES == 0:
