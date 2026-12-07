@@ -1134,6 +1134,10 @@ Hermes automatically compresses long conversations to stay within your model's c
 
 All compression settings live in `config.yaml` (no environment variables).
 
+:::warning Compaction summaries keep your wording — including text you pasted
+In `tail_mode: lean`, the summary contains a `## User Messages (verbatim, newest first)` section that is built in code from your own turns — not written by the summarizer — so your exact words survive compaction. A credential-redaction pass runs over that text before it is stored: credentials phrased with a credential word (for example “the password is …”, “here it is: …”, or a bare `Bearer …` value) are replaced wholesale with `***`. The pass is pattern-based, not a security boundary: a token-like string pasted with no credential framing is kept as-is (session ids, commit SHAs, and similar handles must survive), a lowercase-only passphrase after a credential noun is kept, and some shapes such as `password=<value>` are only head/tail masked, so part of the value stays visible. Treat anything you paste into the chat as part of the transcript — rotate a pasted secret instead of relying on compaction to remove it. See [Credential Redaction](security.md#credential-redaction).
+:::
+
 ### Full reference
 
 ```yaml
@@ -1143,7 +1147,7 @@ compression:
   threshold: 0.50                                   # Compress at this % of context limit
   threshold_tokens: null                            # Absolute token cap (optional) — takes lower of ratio vs absolute
   target_ratio: 0.20                                # Fraction of threshold to preserve as recent tail
-  tail_mode: lean                                   # Tail retention: "lean" (default — clamped 2.5% tail, 10K-25K, never above 20% of the window, with a detailed session log + anchor index + session_search recovery pointers in the summary, all from ONE auxiliary summarizer call; ~3x fewer retained tokens after compaction) or "legacy" (0.20×threshold verbatim tail)
+  tail_mode: lean                                   # Tail retention: "lean" (default — clamped 2.5% tail, 10K-25K, never above 20% of the window, with a detailed session log + anchor index + verbatim user-message section + session_search recovery pointers in the summary, all from ONE auxiliary summarizer call; ~3x fewer retained tokens after compaction) or "legacy" (0.20×threshold verbatim tail)
   protect_last_n: 20                                # Min recent messages to keep uncompressed
   protect_first_n: 3                                # Non-system head messages pinned across compactions (0 = pin nothing)
   in_place: true                                    # Compact on the same session id (no rotation) — see below

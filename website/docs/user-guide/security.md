@@ -838,6 +838,8 @@ Error messages from MCP tools are sanitized before being returned to the LLM. Th
 - Bearer tokens
 - `token=`, `key=`, `API_KEY=`, `password=`, `secret=` parameters
 
+Compaction summaries apply a separate credential pass to the text copied into them (see [Context Compression](configuration.md#context-compression)). Credentials phrased with a credential word — “the password is …”, “here it is: …”, a bare `Bearer …` value — are replaced wholesale with `***`. That pass is still pattern-based, not a security boundary: a token-like string pasted with no credential framing is kept (`password=<value>` shapes are only head/tail masked, so part of the value stays visible), and a lowercase-only passphrase after a credential noun is kept. Do not paste a secret you are not prepared to keep in the session transcript; rotate it instead of relying on compaction to remove it.
+
 ### Website Access Policy
 
 You can restrict which websites the agent can access through its web and browser tools. This is useful for preventing the agent from accessing internal services, admin panels, or other sensitive URLs.
