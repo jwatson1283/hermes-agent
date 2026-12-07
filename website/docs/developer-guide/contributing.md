@@ -8,6 +8,8 @@ description: "How to contribute to Hermes Agent — dev setup, code style, PR pr
 
 Thank you for contributing to Hermes Agent! This guide covers setting up your dev environment, understanding the codebase, and getting your PR merged.
 
+This page condenses the repository's [`CONTRIBUTING.md`](https://github.com/NousResearch/hermes-agent/blob/main/CONTRIBUTING.md). That file is normative: where the two differ, the repository copy is right, and the detail this page leaves out lives there.
+
 ## Contribution Priorities
 
 We value contributions in this order:
@@ -279,8 +281,9 @@ A job runs only when its glob matches a file in the commit or push:
 
 `pre-commit` judges only what you staged: it runs the same ruff that `just check`
 runs and one of its 24 guards (`shims`), plus oxlint for each workspace a staged
-JS/TS file belongs to. The rest run in CI and, for the changed files, in
-`pre-push`; run `just check` before opening a pull request.
+JS/TS file belongs to. `pre-push` runs ruff, oxlint, tsrs and a fast,
+diff-scoped subset of the guards — the run names the ones it skipped; CI runs all
+24. Run `just check` before opening a pull request.
 
 Neither hook needs an activated shell. The `lefthook:` key in `lefthook.yml`
 makes the installed hook run `scripts/run-lefthook`, which starts this clone's
@@ -290,7 +293,11 @@ and editable-installs the checkout's `.venv` on every commit. Each job then
 reaches `just` through `{just}` → `scripts/hook-just`, which uses a `just` that
 is already on `PATH` and otherwise `scripts/run-in-hermes-env just`. Both are
 resolved only for a job whose glob matched, so a commit that stages no lintable
-file sets up no environment.
+file sets up no environment. A job that does match composes the environment
+before it runs and prints the verifier's banner (`☤ Hermes Agent Setup` …
+`✓ Tools and dependencies installed`), ~1.5 s per matching job — the hook cannot
+see an activated shell, so each one re-checks: expected, not a sign that the
+checkout is being reinstalled.
 
 Run a hook by hand with `scripts/run-lefthook run pre-commit` (the staged files,
 as a commit sees them) or `… run pre-commit --all-files` (the whole tree). The
@@ -314,8 +321,18 @@ lefthook-owned hook, and the next `lefthook install` renames such a hook to
   the tree. Hooks are per clone, so committing such a commit prints this and
   continues instead of failing; check out a current commit.
 - **`git hooks skipped: lefthook is not installed (run pnpm install at the repo
-  root)`.** The clone has no `node_modules` holding the pinned lefthook; run
-  `just js-install`.
+  root)`.** Neither this tree nor, in a linked worktree, the clone's main checkout
+  has a `node_modules` holding the pinned lefthook (`scripts/run-lefthook` searches
+  both); run `just js-install`.
+- **`Command "oxlint" not found` from a `lint *` job.** A worktree with no
+  `node_modules` of its own: the hook starts — that is what `scripts/run-lefthook`
+  is for — but every `lint *` job runs `pnpm exec oxlint` from the worktree, which
+  has none, so a staged JS/TS file is blocked by a message that never mentions
+  worktrees. pnpm reports `ERR_PNPM_RECURSIVE_EXEC_FIRST_FAIL` with
+  `Command "oxlint" not found`; when some other `oxlint` comes first on `PATH` it is
+  `[ERR_MODULE_NOT_FOUND]: Cannot find package 'oxlint' imported from
+  …/apps/desktop/oxlint.config.ts` instead. Run `just js-install` in the worktree
+  before committing JS/TS.
 - **A commit lints nothing.** Confirm the hook file is lefthook's
   (`grep -c lefthook "$(git rev-parse --git-path hooks/pre-commit)"` prints a
   count) and that `git config --get core.hooksPath` prints nothing; then
@@ -334,13 +351,24 @@ lefthook-owned hook, and the next `lefthook install` renames such a hook to
   `$(git rev-parse --git-path hooks/pre-commit)` first to install the
   `scripts/check` hook instead, and expect the next `pnpm install` to rename it to
   `pre-commit.old`.
-- **`no bootstrap Python found; run setup-hermes.sh` from a recipe.** The recipe
-  runs on the tree's bootstrap Python at `.venv/bin/python` (`scripts/_activation.sh`
-  looks for it at the root of the tree the script is in), and a linked worktree
-  has none of its own even when the main checkout has one. Run `just setup` in
-  the worktree, or create `.venv` with the `pm.build_env` command under *Manual
-  development and test environment* below; `scripts/hook-just` can compose that
-  environment but not build it.
+- **`no bootstrap Python found; run setup-hermes.sh` from a recipe.** A recipe
+  composes its environment before it runs, by executing `pm` on a bootstrap
+  interpreter; `scripts/_activation.sh` takes the first of these that exists:
+  `<tree>/.venv/bin/python`, `<tree>/venv/bin/python`,
+  `$HERMES_RUNTIME_DIR/python-*`, `<tree>/../tools/python-*`,
+  `${HERMES_HOME:-$HOME/.hermes}/tools/python-*`. The message means none of the
+  five exists — not that the tree lacks a `.venv`: a linked worktree without one is
+  normal, and it resolves the store the `~/.hermes` root installed. Check
+  `echo $HERMES_HOME` first. A profile-scoped home such as
+  `~/.hermes/profiles/<name>` never has a `tools/`, and `pm` installs the store
+  under the default root, so `just setup` fills a store this lookup does not read
+  and cannot fix that case. Remedies: `unset HERMES_HOME`, or point it at the root
+  whose `tools/` holds the interpreter; build the tree's own interpreter with the
+  `pm.build_env` command under *Manual development and test environment* below (the
+  first candidate, valid under any `HERMES_HOME`); or `source ./activate`, so later
+  commands inherit one environment instead of composing one per job — it composes
+  one itself, so a non-default `HERMES_HOME` reports this message there too.
+  `scripts/hook-just` can compose an environment but not build it.
 - **A hook job fails and you want the command.** Every row of the hook table is a
   recipe: run it directly on the files, e.g.
   `just ruff hermes_agent/agent/calls.py`, or `just check --only shims`.
@@ -476,6 +504,7 @@ See [Package management](../reference/package-management.md) for PM commands and
 - **Error handling**: Catch specific exceptions. Use `logger.warning()`/`logger.error()` with `exc_info=True` for unexpected errors
 - **Cross-platform**: Never assume Unix (see below)
 - **Profile-safe paths**: Never hardcode `~/.hermes` — use `get_hermes_home()` from `hermes_constants` for code paths and `display_hermes_home()` for user-facing messages. See [AGENTS.md](https://github.com/NousResearch/hermes-agent/blob/main/AGENTS.md#profiles-multi-instance-support) for full rules.
+- **Code health ratchet**: `python scripts/check` runs every blocking lint check CI runs, with the same pinned tools, and gives every function and file its own cap — new functions at cyclomatic complexity ≤ 20, ≤ 300 lines and nesting ≤ 6; new files at ≤ 2,000 lines; code already over a target may only get smaller. Pattern rules (a blind `except Exception`, a missing timeout, an import inside a function under `tools/`, a hardcoded `~/.hermes` or a new `HERMES_*` var) follow each existing violation where it sits, so old debt never blocks you, but a new instance does. Rules and targets are in `scripts/code_health/config.py`, where `ENFORCEMENT` (`blocking`, `advisory` or `off`) is always read from main, never from the branch under test. The [git hooks](#git-hooks-lefthook) run the same recipes on every commit and push. The full rule set — move semantics, `# health: allow <RULE> -- <why>` waivers, TypeScript complexity, and `scripts/check --install-hook` for the non-lefthook hook — is in [`CONTRIBUTING.md`](https://github.com/NousResearch/hermes-agent/blob/main/CONTRIBUTING.md#code-style).
 
 ## Cross-Platform Compatibility
 
