@@ -407,6 +407,10 @@ class GatewaySessionCommandsMixin:
     def _same_matrix_room(current: SessionSource, origin: Optional[SessionSource]) -> bool:
         # thread_id is part of the session key, so another thread of the SAME room is a DIFFERENT
         # session; non-threaded rooms compare "" == "".
+        # This proves the ROOM only — it is necessary, never sufficient, authority over a member's
+        # session. Under ``group_sessions_per_user`` one room holds one session per member, so the
+        # caller must also prove the participant (``_same_non_dm_origin``); do not grant /resume on
+        # a room match alone (#151756 H-1).
         return (origin is not None and origin.platform == Platform.MATRIX
                 and current.platform == Platform.MATRIX and origin.chat_id == current.chat_id
                 and _sattr(current, "thread_id") == _sattr(origin, "thread_id"))
@@ -1300,11 +1304,18 @@ class GatewaySessionCommandsMixin:
     async def _resume_access_denied_reply(self, source, target_id: str, name: str, allow_all: bool,
                                           allow_cross_room: bool) -> Optional[str]:
         """IDOR guard: a session id/title is a routing handle, not authority — bind /resume to the
-        caller's own room (Matrix) or platform/user/chat (other adapters)."""
+        caller's own room (Matrix) or platform/user/chat (other adapters). One authority model on
+        every adapter: ``--all``/``--cross-room`` is an explicitly-configured admin override, and a
+        caller who proves the origin needs no flag at all."""
         if source.platform == Platform.MATRIX:
-            target_origin = self._gateway_session_origin_for_id(target_id)
-            if allow_cross_room:
+            # Same authority model as every other adapter: --all/--cross-room is an EXPLICITLY
+            # configured admin override, never a self-grant. This used to return None before any
+            # check, so any room member could cross rooms with a guessable title — and after the
+            # participant scoping of #151756 that early return also skipped the member check,
+            # leaving the flag as the last way round the guard (M-2, #151756).
+            if (allow_all or allow_cross_room) and self._resume_caller_is_admin(source):
                 return None
+            target_origin = self._gateway_session_origin_for_id(target_id)
             if target_origin is None:
                 return t("gateway.resume.matrix_blocked_no_origin", name=name)
             if not self._same_matrix_room(source, target_origin):

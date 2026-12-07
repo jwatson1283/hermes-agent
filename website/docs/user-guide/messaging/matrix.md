@@ -154,8 +154,11 @@ MATRIX_AUTO_THREAD=false
 Hermes now includes the current Matrix room name, room ID, topic, message ID,
 and a Matrix room-boundary note in the agent prompt. `/status` also shows the
 current Matrix room/session scope, and `/resume` will not silently resume a
-named session from another Matrix room unless you explicitly use
-`/resume --cross-room <session name>`.
+named session from another Matrix room. Crossing room boundaries — or, with
+`group_sessions_per_user`, resuming another member's session in the same room —
+requires `/resume --all` or `/resume --cross-room <session name>` **from a
+caller configured as an admin** in the slash-access policy. The flag is an
+explicitly-configured override on every adapter, never a self-grant.
 
 `MATRIX_SESSION_SCOPE=room` controls the room/thread lane. The existing
 `group_sessions_per_user` setting still controls whether users inside that room

@@ -342,9 +342,9 @@ gateway:
   resume:
     db_unavailable: "Níl bunachar sonraí na seisiún ar fáil."
     parse_error: "⚠️ Could not parse `/resume` arguments: {error}. Use quotes around titles with spaces, for example: `/resume \"Project A Plan\"`."
-    matrix_no_named_sessions: "No named sessions found for this Matrix room. Use `/title My Session` to name the current room session, `/resume --all` to list all Matrix sessions, or `/resume --cross-room <session name>` to explicitly cross room boundaries."
-    matrix_blocked_no_origin: "⚠️ Cuireadh cosc ar /resume Matrix: níl aon bhunús seomra taifeadta ag an seisiún ainmnithe seo, mar sin ní atosóidh Hermes é laistigh den seomra reatha de réir réamhshocraithe. Úsáid `/resume --cross-room {name}` más mian leat d'aon ghnó teorainneacha seomraí a thrasnú."
-    matrix_blocked_other_room: "⚠️ Cuireadh cosc ar /resume Matrix: baineann an seisiún sin le seomra Matrix eile. Úsáid `/resume --cross-room {name}` más mian leat d'aon ghnó é a atosú anseo."
+    matrix_no_named_sessions: "No named sessions found for this Matrix room. Use `/title My Session` to name the current room session, `/resume --all` to list all Matrix sessions."
+    matrix_blocked_no_origin: "⚠️ Cuireadh cosc ar /resume Matrix: níl aon bhunús seomra taifeadta ag an seisiún ainmnithe seo, mar sin ní atosóidh Hermes é laistigh den seomra reatha de réir réamhshocraithe ({name}). Ní féidir ach le riarthóir é seo a dhéanamh."
+    matrix_blocked_other_room: "⚠️ Cuireadh cosc ar /resume Matrix: baineann an seisiún sin le seomra Matrix eile ({name}). Ní féidir ach le riarthóir é seo a dhéanamh."
     matrix_cross_room_success: "⚠️ Cross-room resume: resumed **{title}** inside Matrix room **{room}**. Future messages in this room will use that transcript until `/reset` or another `/resume`.{msg_part}"
     blocked_not_owner: "⚠️ Cuireadh cosc ar /resume: baineann '**{name}**' le húsáideoir nó comhrá eile. Ní féidir leat ach seisiúin ón gcomhrá seo a atosú."
     no_named_sessions: "Níor aimsíodh aon seisiún ainmnithe.\nÚsáid `/title M'Ainm Seisiúin` chun do sheisiún reatha a ainmniú, ansin `/resume M'Ainm Seisiúin` chun filleadh air níos déanaí."

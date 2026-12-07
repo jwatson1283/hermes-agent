@@ -342,9 +342,9 @@ gateway:
   resume:
     db_unavailable: "会话数据库不可用。"
     parse_error: "⚠️ 无法解析 `/resume` 参数：{error}。\n含空格的标题请加引号，例如：`/resume \"Project A Plan\"`。"
-    matrix_no_named_sessions: "此 Matrix 房间中没有已命名的会话。\n使用 `/title 我的会话` 为当前房间会话命名，`/resume --all` 列出所有 Matrix 会话，或 `/resume --cross-room <会话名称>` 显式跨房间恢复。"
-    matrix_blocked_no_origin: "⚠️ Matrix /resume 已阻止：该命名会话没有记录来源房间，因此 Hermes 默认不会在当前房间恢复它。如确需跨房间恢复，请使用 `/resume --cross-room {name}`。"
-    matrix_blocked_other_room: "⚠️ Matrix /resume 已阻止：该会话属于另一个 Matrix 房间。如确需在此处恢复，请使用 `/resume --cross-room {name}`。"
+    matrix_no_named_sessions: "此 Matrix 房间中没有已命名的会话。\n使用 `/title 我的会话` 为当前房间会话命名，`/resume --all` 列出所有 Matrix 会话。"
+    matrix_blocked_no_origin: "⚠️ Matrix /resume 已阻止：该命名会话没有记录来源房间，因此 Hermes 默认不会在当前房间恢复它 ({name})。仅管理员可以执行此操作。"
+    matrix_blocked_other_room: "⚠️ Matrix /resume 已阻止：该会话属于另一个 Matrix 房间 ({name})。仅管理员可以执行此操作。"
     matrix_cross_room_success: "⚠️ 跨房间恢复：已在 Matrix 房间 **{room}** 中恢复 **{title}**。\n此房间后续消息将使用该会话记录，直到执行 `/reset` 或再次 `/resume`。{msg_part}"
     blocked_not_owner: "⚠️ /resume 已阻止：'**{name}**' 属于其他用户或聊天。你只能恢复本聊天中的会话。"
     no_named_sessions: "未找到已命名的会话。\n使用 `/title 我的会话` 为当前会话命名，然后用 `/resume 我的会话` 返回。"

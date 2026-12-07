@@ -342,9 +342,9 @@ gateway:
   resume:
     db_unavailable: "工作階段資料庫無法使用。"
     parse_error: "⚠️ Could not parse `/resume` arguments: {error}. Use quotes around titles with spaces, for example: `/resume \"Project A Plan\"`."
-    matrix_no_named_sessions: "No named sessions found for this Matrix room. Use `/title My Session` to name the current room session, `/resume --all` to list all Matrix sessions, or `/resume --cross-room <session name>` to explicitly cross room boundaries."
-    matrix_blocked_no_origin: "⚠️ Matrix /resume 已封鎖：此已命名的工作階段沒有記錄來源聊天室，因此 Hermes 預設不會在目前聊天室中恢復它。若你確實想跨越聊天室界線，請使用 `/resume --cross-room {name}`。"
-    matrix_blocked_other_room: "⚠️ Matrix /resume 已封鎖：該工作階段屬於另一個 Matrix 聊天室。若你確實想在此處恢復它，請使用 `/resume --cross-room {name}`。"
+    matrix_no_named_sessions: "No named sessions found for this Matrix room. Use `/title My Session` to name the current room session, `/resume --all` to list all Matrix sessions."
+    matrix_blocked_no_origin: "⚠️ Matrix /resume 已封鎖：此已命名的工作階段沒有記錄來源聊天室，因此 Hermes 預設不會在目前聊天室中恢復它 ({name})。僅管理員可以執行此操作。"
+    matrix_blocked_other_room: "⚠️ Matrix /resume 已封鎖：該工作階段屬於另一個 Matrix 聊天室 ({name})。僅管理員可以執行此操作。"
     matrix_cross_room_success: "⚠️ Cross-room resume: resumed **{title}** inside Matrix room **{room}**. Future messages in this room will use that transcript until `/reset` or another `/resume`.{msg_part}"
     blocked_not_owner: "⚠️ /resume 已封鎖：'**{name}**' 屬於其他使用者或聊天。你只能恢復來自此聊天的工作階段。"
     no_named_sessions: "找不到已命名的工作階段。\n使用 `/title 我的工作階段` 為目前工作階段命名，然後使用 `/resume 我的工作階段` 返回。"
