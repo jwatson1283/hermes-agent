@@ -123,6 +123,66 @@ class TestSSHBulkDownload:
 
         assert "--exclude='*.sock'" in " ".join(mock_run.call_args[0][0])
 
+    def test_ssh_bulk_download_excludes_bot_desktop(self, ssh_mock_env, tmp_path):
+        """A sandboxed Bot Screen's browser profile (a running Chromium's SingletonSocket links
+        out of the archive) never enters the tar, so the extract's data filter cannot refuse it."""
+        dest = tmp_path / "backup.tar"
+
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as mock_run:
+            ssh_mock_env._ssh_bulk_download(dest)
+
+        assert "--exclude=home/testuser/.hermes/bot-desktop" in " ".join(mock_run.call_args[0][0])
+
+    def test_ssh_bulk_download_extracts_skills_with_live_browser_symlink(self, ssh_mock_env, tmp_path):
+        """Real tar: with a live Chromium SingletonSocket (absolute symlink) inside
+        bot-desktop/, the archive sync-back extracts carries unrelated skills edits and
+        no bot-desktop entries, so extractall(filter="data") cannot refuse the whole tree.
+        A remote home with spaces exercises the quoting of both tar operands."""
+        import inspect
+        import os
+        import shutil
+        import tarfile
+        import tempfile
+
+        if os.name != "posix" or shutil.which("tar") is None:
+            pytest.skip("needs a POSIX tar")
+        if "filter" not in inspect.signature(tarfile.TarFile.extractall).parameters:
+            pytest.skip("tarfile without the data filter")
+
+        remote_home = tmp_path / "home with spaces"
+        hermes_dir = remote_home / ".hermes"
+        (hermes_dir / "skills").mkdir(parents=True)
+        (hermes_dir / "skills" / "keep.md").write_text("changed\n", encoding="utf-8")
+        profile = hermes_dir / "bot-desktop" / "browser-profile"
+        profile.mkdir(parents=True)
+        (profile / "SingletonSocket").symlink_to("/tmp/.X11-unix/X0")
+        (profile / "Cookies").write_bytes(b"jar")
+
+        ssh_mock_env._remote_home = str(remote_home)
+        dest = tmp_path / "backup.tar"
+        real_run = subprocess.run
+
+        def fake_run(cmd, **kwargs):
+            # cmd is the ssh argv; its last element is the remote shell string.
+            # Run that string locally so the real tar builds the archive.
+            return real_run(cmd[-1], shell=True, stdout=kwargs.get("stdout"),
+                            stderr=subprocess.PIPE, timeout=30, check=False)
+
+        with patch.object(subprocess, "run", side_effect=fake_run):
+            ssh_mock_env._ssh_bulk_download(dest)
+
+        with tarfile.open(dest) as tar:
+            names = tar.getnames()
+            assert names
+            assert all("bot-desktop" not in name for name in names)
+            keep = [name for name in names if name.endswith("skills/keep.md")]
+            assert keep
+            keep_file = tar.extractfile(keep[0])
+            assert keep_file is not None and keep_file.read() == b"changed\n"
+            with tempfile.TemporaryDirectory() as staging:
+                tar.extractall(staging, filter="data")  # the sync-back path: must not raise
+                assert list(Path(staging).rglob("keep.md"))
+
     def test_ssh_bulk_download_still_fails_on_every_other_status(self, ssh_mock_env, tmp_path):
         """rc=1; rc=2 with a real error beside the socket line, with no diagnostic at all, or
         with 'socket ignored' merely inside a filename — all still raise."""
