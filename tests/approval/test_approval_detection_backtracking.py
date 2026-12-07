@@ -228,7 +228,7 @@ import time
 from approval.detection.patterns import detect_hardline_command
 started = time.perf_counter()
 assert detect_hardline_command("echo " + "$''(" * 120 + "rm -rf /" + ")" * 120)[1] == "recursive delete of root filesystem"
-assert detect_hardline_command("echo " + "$''(" * 120 + "reboot")[1] == "system shutdown/reboot"
+assert detect_hardline_command("echo " + "$''(" * 120 + "reboot")[1] == "system reboot"
 assert time.perf_counter() - started < 3.0
 ''')
 

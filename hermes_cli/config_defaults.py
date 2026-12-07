@@ -1632,6 +1632,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Case-insensitive fnmatch globs against terminal commands; a match blocks even under --yolo / mode=off.
         # Quote in YAML when starting with * or containing {}/!/: e.g. "git push --force*".
         "deny": [],
+        # Reboot/shutdown opt-in: read ONLY from the root-owned managed /etc/hermes/config.yaml and
+        # ignored here (the user config is agent-writable). allow_<cat> lets that category leave the
+        # hardline floor but still requires a live human approval every time; + <cat>_without_approval
+        # additionally lets interactive sessions run it with no prompt (cron/-q/unattended always deny).
+        "allow_reboot": False, "allow_shutdown": False,
+        "reboot_without_approval": False, "shutdown_without_approval": False,
         # Who may answer a chat approval/slash confirm/clarify: ["*"] any admitted member; [] requester + admins (+ ids).
         "approvers": ["*"],
         "approvers_only": False,  # opt-in: exec approvals need a listed approver/admin, never just the requester (peer bot)

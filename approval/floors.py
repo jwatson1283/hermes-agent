@@ -20,6 +20,7 @@ from utils import unlink_files_older_than
 from approval.detection.deny_projection import _deny_projection_variants
 from approval.detection.patterns import (
     _FALLBACK_MATCH_SUFFIX, _MALFORMED_EXEC_DESCRIPTION, _PARSER_LIMIT_DESCRIPTION, _command_detection_variants)
+from approval.detection.power import hardline_opt_in_setting
 
 logger = logging.getLogger("approval.gate")
 
@@ -125,6 +126,15 @@ def _hardline_block_result(description: str, command: str = "") -> dict:
         "approvals.mode=off, or cron approve mode. If you genuinely "
         "need to run it, run it yourself in a terminal outside the agent."
     )
+    # Opt-in categories (host reboot / shutdown) name the config key that lifts them, so an operator
+    # of an always-on host knows the switch exists; enabling it still requires a human every time.
+    setting = hardline_opt_in_setting(description)
+    if setting:
+        message += (
+            f" Only the operator can allow this category, with the {setting} setting in the root-owned "
+            "/etc/hermes/config.yaml (the user config.yaml is ignored for it); the command then "
+            "requires a live human approval every time instead of being hard-blocked."
+        )
     # The parser-limit block is almost always a giant inline payload, not a forbidden operation, and is typically
     # followed by blind rephrase retries: say what to do instead, and save the payload for the user.
     if description in (_PARSER_LIMIT_DESCRIPTION, _MALFORMED_EXEC_DESCRIPTION) or description.endswith(_FALLBACK_MATCH_SUFFIX):

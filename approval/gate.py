@@ -31,8 +31,10 @@ from approval.context import (
 )
 from approval.detection.patterns import (
     _SCAN_INCOMPLETE_DESCRIPTION, _approval_key_aliases, _check_sudo_stdin_guard, detect_content_rule_keys,
-    detect_dangerous_command, detect_hardline_command, hardline_scan_incomplete, SMART_MANUAL_ONLY_DESCRIPTIONS,
+    detect_dangerous_command, detect_hardline_command, detect_power_state_categories,
+    detect_power_state_command, hardline_scan_incomplete, SMART_MANUAL_ONLY_DESCRIPTIONS,
 )
+from approval.detection.power import HARDLINE_NO_APPROVAL_SETTINGS
 from approval.detection.remote_vcs import detect_remote_writes
 from approval.floors import (
     _command_matches_permanent_allowlist, _hardline_block_result, _matching_permanent_allowlist_entry, _match_user_deny_rule, _sudo_stdin_block_result,
@@ -1385,7 +1387,10 @@ def _floor_block(command: str, *, sudo_guard: bool = False) -> dict | None:
     can run, #58748)."""
     from agent.runtime_self_protection import command_deletes_runtime
 
-    is_hardline, hardline_desc = detect_hardline_command(command)
+    # approvals.allow_reboot / allow_shutdown lift ONLY those categories off the floor; the command
+    # then meets the human-only gate (_power_command_gate), never an automatic approval.
+    is_hardline, hardline_desc = detect_hardline_command(
+        command, opt_ins=approval_context._get_hardline_opt_ins())
     if is_hardline:
         logger.warning("Hardline block: %s (command: %s)", hardline_desc, command[:200])
         return _hardline_block_result(hardline_desc, command)
@@ -1401,6 +1406,81 @@ def _floor_block(command: str, *, sudo_guard: bool = False) -> dict | None:
     return _user_deny_block(command)
 
 
+# --- Human-only gate: opted-in host reboot / shutdown ---------------------------------------------------------------
+# approvals.allow_reboot / allow_shutdown lift a power-state category off the hardline floor so a PERSON can approve
+# it. They never widen into automatic approval: the gate runs right after the floor, before yolo / approvals.mode=off,
+# the permanent command_allowlist, session approvals and the smart guardian, and resolves a chained command
+# (`sync; reboot`) through this stricter path as a whole.
+# Second level: approvals.reboot_without_approval / shutdown_without_approval (each needs its allow_* too) let an
+# INTERACTIVE session run that category with no prompt; a command touching both categories needs both. Contexts with
+# nobody present (cron, -q, unattended platforms, headless) still deny: there is no third "unattended" setting on
+# purpose, so a scheduled job or webhook payload can never power-cycle the host on its own. yolo / mode=off change
+# nothing here: the command runs unprompted only when the without_approval level is on.
+#
+# The human-only mechanics reuse the existing invariants instead of a dedicated flag: the power
+# descriptions sit in SMART_MANUAL_ONLY_DESCRIPTIONS, so _ask_human skips the guardian LLM, offers
+# once/deny only and persists nothing — the same one-shot treatment a scan-incomplete command gets.
+
+_HUMAN_ONLY_NO_SURFACE = (
+    "BLOCKED: {description} requires a live human approval every time (approvals.allow_reboot / "
+    "allow_shutdown), but no interactive prompt surface is available to ask one. Do NOT retry, rephrase, "
+    "or attempt the same outcome another way; ask the user to run it themselves or approve it from an "
+    "interactive session."
+)
+
+
+def _power_command_gate(command: str, approval_callback=None) -> dict | None:
+    """Decision for a host reboot/shutdown command that passed the floor (its category is opted in),
+    else ``None``. With nobody present (cron, -q, unattended platforms, headless runs) it is DENIED,
+    whatever the settings. In an interactive session it runs WITHOUT a prompt only when every category
+    it touches has ``approvals.<cat>_without_approval`` (plus ``allow_<cat>``) on; otherwise a live human
+    is asked every time: smart mode, allowlists, session/"always" approvals, yolo / mode=off and
+    unattended approve-modes cannot approve it."""
+    opt_ins = approval_context._get_hardline_opt_ins()
+    if not opt_ins:
+        return None  # no category opted in: any power command was already hard-blocked by the floor
+    description = detect_power_state_command(command)
+    if description is None:
+        return None
+    categories = detect_power_state_categories(command)
+    if not categories <= opt_ins:
+        # The floor is the authority and ran moments ago; a mismatch here means the managed config
+        # changed between the two reads. Fail closed at the floor, never fall through to a prompt.
+        return _hardline_block_result(description, command)
+    approval_callback, is_cli, is_gateway, is_ask = _presence(approval_callback)
+    if not is_cli and not is_gateway and not is_ask:
+        contexts = _unattended_contexts()
+        why = contexts[0].clause if contexts else "no interactive user or approval gateway is present"
+        logger.warning("Human-only power command denied (%s): %s (command: %s)", why, description, command[:200])
+        return _blocked(
+            f"BLOCKED: {description} requires a live human approval every time "
+            f"(approvals.allow_reboot / allow_shutdown), but {why}. No approval mode, allowlist or "
+            "unattended setting can approve it. Do NOT retry, rephrase, or attempt the same outcome "
+            "another way; ask the user to run it themselves.",
+            pattern_key=description, description=description)
+    # "Interactive" = a person can see this session right now: the CLI, a gateway chat, or an ask-mode
+    # client with a registered notifier. A bare HERMES_EXEC_ASK with no notifier is not a person.
+    someone_present = is_cli or is_gateway or (is_ask and _gateway_notify_cb(get_current_session_key()) is not None)
+    if (someone_present and categories
+            and categories <= approval_context._get_power_no_approval_categories()):
+        settings = ", ".join(HARDLINE_NO_APPROVAL_SETTINGS[c] for c in sorted(categories))
+        logger.warning("Power command running WITHOUT approval (%s): %s (command: %s)",
+                       settings, description, command[:200])
+        return {"approved": True, "message": None, "description": description, "power_no_approval": True}
+    if not someone_present and not _should_fall_through_to_cli_approval(
+            is_cli=is_cli, approval_callback=approval_callback, notify_cb=None):
+        # Nowhere to ask: never park this as a pending approval a later /approve could grant
+        # without the exact command in front of a person.
+        return _blocked(_HUMAN_ONLY_NO_SURFACE.format(description=description),
+                        pattern_key=description, description=description)
+    return _human_decision(
+        _COMMAND_GATE, command=command, description=description,
+        pattern_key=description, pattern_keys=[description],
+        session_key=get_current_session_key(), approval_callback=approval_callback,
+        is_cli=is_cli, is_gateway=is_gateway, is_ask=is_ask,
+    )
+
+
 def check_dangerous_command(command: str, env_type: str,
                             approval_callback=None,
                             has_host_access: bool = False) -> dict:
@@ -1412,6 +1492,9 @@ def check_dangerous_command(command: str, env_type: str,
     blocked = _floor_block(command)
     if blocked is not None:
         return blocked
+    power = _power_command_gate(command, approval_callback)
+    if power is not None:
+        return power
     unread = hardline_scan_incomplete(command)
     if _yolo_active() or approval_context._get_approval_mode() == "off":
         return _scan_incomplete_block(_NO_REVIEWER_BYPASS) if unread else _approved()
@@ -1507,6 +1590,13 @@ def check_all_command_guards(command: str, env_type: str,
     ``has_host_access``: a Docker sandbox with bind-mounted host paths takes the normal flow."""
     if (floor := _floor_verdict(command, env_type, has_host_access)) is not None:
         return floor
+
+    # Opted-in host power commands meet the human-only gate BEFORE any prepared/batched guard can
+    # vouch for them: a prepared approval was confirmed for the dangerous layer, never as consent
+    # to power-cycle the host.
+    power = _power_command_gate(command, approval_callback)
+    if power is not None:
+        return power
 
     from agent.terminal_approval_batch import consume_prepared_guard
     prepared = consume_prepared_guard(command, env_type, has_host_access)

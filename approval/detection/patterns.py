@@ -19,6 +19,11 @@ from approval.detection.parser_budget import _scan_backtick_end, _scan_dollar_pa
 from approval.detection.ansi_c import _is_shell_comment_start, expand_ansi_c_quotes
 from approval.detection.git_options import _GIT, _GIT_PUSH, _GIT_PUSH_ARGS, _join_escaped_word_chars
 from approval.detection.config_set import _HERMES_CONFIG_SET_APPROVAL_POLICY
+from approval.detection.power import (
+    HARDLINE_OPT_IN_CATEGORIES,
+    build_power_setting_patterns,
+    build_power_state_patterns,
+)
 from approval.detection.env_split import _env_split_payload
 from approval.detection.fetch_exec import (
     _PIPE_PATH_PREFIX_RE,
@@ -174,6 +179,11 @@ _PS_INCLUDE_NARROWS = r'(?!(?!(?:[^\r\n;&|]*\s)?(?:/s\b|--(?:\s|$)))(?:[^\r\n;&|
 # Package-manager global options, each optionally taking ONE non-dash operand.
 _PKG_OPTS = r'(?:-[^\s]+(?:\s+[^-\s][^\s]*)?\s+)*'
 
+# Host power-state rules (approval.detection.power): split by opt-in category, plus the
+# settings-write guard for the four power keys. Built here because they anchor on _CMDPOS.
+_POWER_STATE_PATTERNS = build_power_state_patterns(_CMDPOS)
+_POWER_SETTING_PATTERNS = build_power_setting_patterns(_CMDPOS, _GLOBAL_FLAGS, _HERMES_CONFIG_PATH)
+
 HARDLINE_PATTERNS = [
     # Root path: any root-anchored path whose components collapse to "/" in the shell ("/", "//",
     # "/.", "/./", "/../..", optional trailing glob). Each inter-slash segment must be exactly "."
@@ -211,10 +221,13 @@ HARDLINE_PATTERNS = [
     # Kill every process on the system — anchor the command-name token so `echo "kill -1 sends SIGHUP to
     # everything"` doesn't trip (#93392).
     (_CMDPOS + r'kill\s+(-[^\s]+\s+)*-1\b', "kill all processes"),
-    (_CMDPOS + r'(shutdown|reboot|halt|poweroff)\b(?!-|\.(?!exe\b))', "system shutdown/reboot"),
-    (_CMDPOS + r'init\s+[06]\b', "init 0/6 (shutdown/reboot)"),
-    (_CMDPOS + r'systemctl\s+(poweroff|reboot|halt|kexec)\b', "systemctl poweroff/reboot"),
-    (_CMDPOS + r'telinit\s+[06]\b', "telinit 0/6 (shutdown/reboot)"),
+    # Host power-state rules, split into two opt-in categories (approvals.allow_reboot /
+    # approvals.allow_shutdown, see HARDLINE_OPT_IN_CATEGORIES). A command that could plausibly
+    # do either (`shutdown -r -h`, `reboot -p`, `poweroff --reboot`) matches BOTH categories,
+    # so it stays blocked unless both are enabled — classification ambiguity never widens the
+    # opt-in. The settings-write guard (never opt-in) follows.
+    *_POWER_STATE_PATTERNS,
+    *_POWER_SETTING_PATTERNS,
     *windows_hardline_patterns(_CMDPOS),
 ]
 
@@ -363,19 +376,24 @@ def _check_sudo_stdin_guard(command: str) -> tuple:
     return check_sudo_stdin_guard(command)
 
 
-def detect_hardline_command(command: str) -> tuple:
+def detect_hardline_command(command: str, *, opt_ins=frozenset()) -> tuple:
     """Check hardline patterns (NEVER bypassable, even in YOLO) -> (is_hardline, description). The size
     and real-nesting limits refuse. A scan that runs out of its step budget refuses only when the
     linear :func:`_hardline_fallback` matches a rule; otherwise it returns (False, None) and
-    :func:`detect_dangerous_command` reports it as a finding only a human may approve, once."""
+    :func:`detect_dangerous_command` reports it as a finding only a human may approve, once.
+
+    ``opt_ins`` names opt-in power categories (``"reboot"`` / ``"shutdown"``, from
+    HARDLINE_OPT_IN_CATEGORIES) the operator enabled via the root-owned managed config; their
+    rules are skipped here so an opted-in power command reaches the human-only power gate.
+    Every other rule is unaffected."""
     complete = True
     try:
         with _parser_budget.parser_budget(command):
-            verdict = _detect_hardline_command(command)
+            verdict = _detect_hardline_command(command, opt_ins)
     except RecursionError:
         verdict = (True, _PARSER_LIMIT_DESCRIPTION)
     except _parser_budget.ParserBudgetExceeded:
-        fallback = _hardline_fallback(command)
+        fallback = _hardline_fallback(command, opt_ins)
         verdict, complete = ((True, fallback + _FALLBACK_MATCH_SUFFIX) if fallback else (False, None)), False
     _parser_budget.record_scan(command, complete)
     return verdict
@@ -390,7 +408,7 @@ _FALLBACK_UNQUOTED_START_RE = re.compile(
     r"\$\(|[;&|()`\n]|(?<!\$)\{|\}|(?<![\w./-])(?:if|then|else|elif|do|while|until|!)(?=\s)")
 
 
-def _hardline_fallback(command: str) -> str | None:
+def _hardline_fallback(command: str, opt_ins=frozenset()) -> str | None:
     """The hardline rule a budget-tripped command may hold, from a linear over-approximation.
 
     The full scan finds command positions with a quote-aware walk; when it runs out of budget, a
@@ -407,6 +425,8 @@ def _hardline_fallback(command: str) -> str | None:
         for variant in (lowered, _FALLBACK_COMMAND_START_RE.sub("\n", lowered),
                         unquoted, _FALLBACK_UNQUOTED_START_RE.sub("\n", unquoted)):
             for pattern_re, description, _quote_masked in HARDLINE_PATTERNS_COMPILED:
+                if opt_ins and HARDLINE_OPT_IN_CATEGORIES.get(description) in opt_ins:
+                    continue
                 if pattern_re.search(variant):
                     return description
     return None
@@ -421,7 +441,40 @@ def hardline_scan_incomplete(command: str) -> bool:
     return complete is False
 
 
-def _detect_hardline_command(command: str) -> tuple:
+_POWER_STATE_COMPILED = [
+    (pattern_re, description) for pattern_re, description, _ in HARDLINE_PATTERNS_COMPILED
+    if description in HARDLINE_OPT_IN_CATEGORIES
+]
+
+
+def detect_power_state_command(command: str) -> str | None:
+    """Description of the first host reboot/shutdown rule anywhere in *command* (any chained
+    segment, any de-obfuscated variant), else ``None``. Used after the floor to route an
+    opted-in power command to the human-only gate: such a command is never approved by smart
+    mode, an allowlist, a session approval, yolo/off or an unattended approve-mode."""
+    for command_variant in _command_detection_variants(command):
+        variant_lower = command_variant.lower()
+        for pattern_re, description in _POWER_STATE_COMPILED:
+            if pattern_re.search(variant_lower):
+                return description
+    return None
+
+
+def detect_power_state_categories(command: str) -> frozenset:
+    """EVERY power-state category (``"reboot"`` / ``"shutdown"``) that any rule matches in any
+    chained segment or de-obfuscated variant of *command*. A command can carry both (`reboot -p`,
+    `sync; reboot; poweroff`); the no-approval level applies only when it is enabled for all
+    of them."""
+    found = set()
+    for command_variant in _command_detection_variants(command):
+        variant_lower = command_variant.lower()
+        for pattern_re, description in _POWER_STATE_COMPILED:
+            if pattern_re.search(variant_lower):
+                found.add(HARDLINE_OPT_IN_CATEGORIES[description])
+    return frozenset(found)
+
+
+def _detect_hardline_command(command: str, opt_ins=frozenset()) -> tuple:
     if _command_parser_limit_exceeded(command):
         return (True, _PARSER_LIMIT_DESCRIPTION)
     # The malformed-quoting verdict needs the author's quote state. Normalization strips escapes
@@ -445,6 +498,8 @@ def _detect_hardline_command(command: str) -> tuple:
         variant_lower = command_variant.lower()
         masked_lower: str | None = None
         for pattern_re, description, quote_masked in patterns:
+            if opt_ins and HARDLINE_OPT_IN_CATEGORIES.get(description) in opt_ins:
+                continue
             if quote_masked and masked_lower is None:
                 # Positionless rules see quoted prose as DATA, except under shell carriers
                 # (sh -c, eval, source) whose quoted argument is code — those scan raw. bash -c
@@ -605,6 +660,11 @@ DANGEROUS_PATTERNS = [
     (rf'>\s*{_SYSTEM_CONFIG_PATH}', "overwrite system config"),
     (r'\bsystemctl\s+(-[^\s]+\s+)*(stop|restart|disable|mask)\b', "stop/restart system service"),
     (r'\bkill\s+-9\s+-1\b', "kill all processes"),
+    # Host reboot/shutdown: hardline by default. Once a category is opted out of the floor
+    # (approvals.allow_reboot / allow_shutdown) the guards route it to the human-only power
+    # gate before this layer; listing it here keeps detection and `hermes approvals test`
+    # consistent.
+    *_POWER_STATE_PATTERNS,
     (r'\bpkill\s+-9\b', "force kill processes"),
     # killall with SIGKILL (-9 / -KILL / -s KILL / -SIGKILL) and `killall -r <regex>` broad sweeps
     # that can wipe unrelated processes.
@@ -895,7 +955,11 @@ _CONTENT_RULE_DESCRIPTIONS = frozenset({
 # owns, so an auxiliary-LLM APPROVE is not consent for them: smart mode asks the human instead of
 # consulting the guardian, and the answer covers that one command (no session/always grant).
 # Keep this list to actions that destroy state the agent did not create and cannot recreate.
-SMART_MANUAL_ONLY_DESCRIPTIONS = frozenset({OSASCRIPT_RISKY_DESCRIPTION, OSASCRIPT_OPAQUE_DESCRIPTION})
+# The opted-in host power-state descriptions belong here too: an operator who enabled
+# approvals.allow_reboot/allow_shutdown still approves EVERY reboot/shutdown personally,
+# once per command, at the human-only power gate (approval.gate._power_command_gate).
+SMART_MANUAL_ONLY_DESCRIPTIONS = frozenset(
+    {OSASCRIPT_RISKY_DESCRIPTION, OSASCRIPT_OPAQUE_DESCRIPTION, *HARDLINE_OPT_IN_CATEGORIES})
 
 # Preserve approvals stored under the removed interpreter regex rules.
 _REMOVED_PATTERN_KEY_ALIASES = {

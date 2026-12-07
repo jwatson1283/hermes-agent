@@ -42,17 +42,17 @@ class TestExecutableSubstitutionBodiesStayExecutable:
     substitution body inside double quotes as CODE, or a newline-separated hardline command hides as an
     operand (independent review witness: blocked on main as 'malformed', approved on the first fix)."""
 
-    @pytest.mark.parametrize("cmd", [
-        'echo "$(grep -P \'safe\' /dev/null\nreboot)"',
-        'echo "$(grep x f; reboot)"',
-        'echo "$(grep x f && reboot)"',
-        'echo "$(grep x f | shutdown -h now)"',
-        'echo "$(echo $(grep x f)\nreboot)"',
-        'echo "`grep x f\nreboot`"',
+    @pytest.mark.parametrize("cmd,reason", [
+        ('echo "$(grep -P \'safe\' /dev/null\nreboot)"', "system reboot"),
+        ('echo "$(grep x f; reboot)"', "system reboot"),
+        ('echo "$(grep x f && reboot)"', "system reboot"),
+        ('echo "$(grep x f | shutdown -h now)"', "system shutdown/poweroff/halt"),
+        ('echo "$(echo $(grep x f)\nreboot)"', "system reboot"),
+        ('echo "`grep x f\nreboot`"', "system reboot"),
     ])
-    def test_hardline_command_inside_a_quoted_substitution_blocks_as_itself(self, cmd):
-        blocked, reason = detect_hardline_command(cmd)
-        assert blocked and reason == "system shutdown/reboot"
+    def test_hardline_command_inside_a_quoted_substitution_blocks_as_itself(self, cmd, reason):
+        blocked, description = detect_hardline_command(cmd)
+        assert blocked and description == reason
 
     def test_public_guard_blocks_without_offering_approval(self, tmp_path, monkeypatch):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hh"))
