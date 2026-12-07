@@ -55,6 +55,7 @@ import {
   $currentProvider,
   $currentReasoningEffort,
   $freshDraftKey,
+  $freshDraftReady,
   $messages,
   $messagingSessions,
   $newChatWorkspaceTarget,
@@ -81,6 +82,7 @@ import {
   setCurrentProvider,
   setCurrentReasoningEffort,
   setCurrentServiceTier,
+  setFreshDraftReady,
   setMessages,
   setMessagingSessions,
   setNewChatWorkspaceTarget,
@@ -201,6 +203,7 @@ function Harness({
   getRouteToken: getRouteTokenOverride,
   getRoutedStoredSessionId = () => null,
   navigate = vi.fn(),
+  onFreshDraftRouteIntent,
   onReady,
   requestGateway,
   runtimeIdByStoredSessionIdRef: runtimeIdByStoredSessionIdRefOverride,
@@ -213,6 +216,7 @@ function Harness({
   getRouteToken?: () => string
   getRoutedStoredSessionId?: () => null | string
   navigate?: ReturnType<typeof vi.fn>
+  onFreshDraftRouteIntent?: () => void
   onReady: (handle: HarnessHandle) => void
   requestGateway: <T>(method: string, params?: Record<string, unknown>) => Promise<T>
   runtimeIdByStoredSessionIdRef?: MutableRefObject<Map<string, string>>
@@ -235,6 +239,7 @@ function Harness({
     getRouteToken: getRouteTokenOverride ?? (() => 'token'),
     getRoutedStoredSessionId,
     navigate: navigate as never,
+    onFreshDraftRouteIntent,
     requestGateway,
     resetViewSync: vi.fn(),
     routedSessionId: null,
@@ -1202,6 +1207,76 @@ describe('startFreshSessionDraft', () => {
     expect(navigate).not.toHaveBeenCalled()
     expect($currentCwd.get()).toBe('')
     expect($newChatWorkspaceTarget.get()).toBeNull()
+  })
+
+  it('does not claim fresh-draft-ready when preserveRoute keeps a routed session (#151652)', async () => {
+    // Model wiring.tsx: getRoutedStoredSessionId reads routedSessionIdRef,
+    // which onFreshDraftRouteIntent (clearRoutedSessionIntent) nulls
+    // synchronously inside startFreshSessionDraft — before the flag is set.
+    // The wipe must capture the routed id before that clear; reading the
+    // getter afterwards returns null and the draft claims the surface,
+    // which makes useRouteResume veto the re-attach resume (permanent
+    // spinner over a live /:sid route).
+    let routedId: null | string = 'session-a'
+    const navigate = vi.fn()
+    const requestGateway = vi.fn(async () => ({}) as never)
+    let handle: HarnessHandle | null = null
+
+    render(
+      <Harness
+        getRoutedStoredSessionId={() => routedId}
+        navigate={navigate}
+        onFreshDraftRouteIntent={() => {
+          routedId = null
+        }}
+        onReady={value => (handle = value)}
+        requestGateway={requestGateway}
+      />
+    )
+    await waitFor(() => expect(handle).not.toBeNull())
+
+    setFreshDraftReady(false)
+    act(() => handle!.startFreshSessionDraft({ preserveRoute: true, workspaceTarget: null }))
+
+    expect(navigate).not.toHaveBeenCalled()
+    expect($freshDraftReady.get()).toBe(false)
+  })
+
+  it('still claims fresh-draft-ready for a preserved route that names no session (#151652)', async () => {
+    const navigate = vi.fn()
+    const requestGateway = vi.fn(async () => ({}) as never)
+    let handle: HarnessHandle | null = null
+
+    render(<Harness navigate={navigate} onReady={value => (handle = value)} requestGateway={requestGateway} />)
+    await waitFor(() => expect(handle).not.toBeNull())
+
+    setFreshDraftReady(false)
+    act(() => handle!.startFreshSessionDraft({ preserveRoute: true, workspaceTarget: null }))
+
+    expect(navigate).not.toHaveBeenCalled()
+    expect($freshDraftReady.get()).toBe(true)
+  })
+
+  it('claims fresh-draft-ready when the draft navigates to /new from a routed session (#151652)', async () => {
+    const navigate = vi.fn()
+    const requestGateway = vi.fn(async () => ({}) as never)
+    let handle: HarnessHandle | null = null
+
+    render(
+      <Harness
+        getRoutedStoredSessionId={() => 'session-a'}
+        navigate={navigate}
+        onReady={value => (handle = value)}
+        requestGateway={requestGateway}
+      />
+    )
+    await waitFor(() => expect(handle).not.toBeNull())
+
+    setFreshDraftReady(false)
+    act(() => handle!.startFreshSessionDraft({ workspaceTarget: null }))
+
+    expect(navigate).toHaveBeenCalled()
+    expect($freshDraftReady.get()).toBe(true)
   })
 
   it('fronts the workspace without closing a terminal that is merely behind a tab', async () => {

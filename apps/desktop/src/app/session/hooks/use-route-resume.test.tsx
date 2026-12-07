@@ -39,7 +39,9 @@ interface HarnessProps {
   runtimeIdByStoredSessionIdRef: MutableRefObject<Map<string, string>>
   selectedStoredSessionId: null | string
   selectedStoredSessionIdRef: MutableRefObject<null | string>
-  startFreshSessionDraft: (options: boolean | { replaceRoute?: boolean; rotateFreshDraftKey?: boolean }) => unknown
+  startFreshSessionDraft: (
+    options: boolean | { preserveRoute?: boolean; replaceRoute?: boolean; rotateFreshDraftKey?: boolean }
+  ) => unknown
 }
 
 function RouteResumeHarness({
@@ -706,6 +708,96 @@ describe('useRouteResume', () => {
     // Must NOT resume session-a: the fresh draft transition is active.
     expect(resumeSession).not.toHaveBeenCalled()
   })
+
+  it('re-attaches the routed session after a connection-switch wipe, repeatedly (#151652)', () => {
+    // Post-fix wipe state: startFreshSessionDraft({preserveRoute:true}) at
+    // /:sid no longer claims freshDraftReady (the route still names a live
+    // session), so the gateway reopening must resume it instead of leaving
+    // a permanent spinner over a suppressed thread. Driven twice: the
+    // state must stay coherent after repeated switches, not just once.
+    const activeSessionIdRef: MutableRefObject<null | string> = { current: 'runtime-a' }
+    const selectedStoredSessionIdRef: MutableRefObject<null | string> = { current: 'session-a' }
+    const creatingSessionRef: MutableRefObject<boolean> = { current: false }
+    const runtimeIdByStoredSessionIdRef: MutableRefObject<Map<string, string>> = {
+      current: new Map([['session-a', 'runtime-a']])
+    }
+    // resumeSession sets the selection ref synchronously at entry (real
+    // behavior); model it so later renders don't re-dispatch.
+    const resumeSession = vi.fn(async (sessionId: string) => {
+      selectedStoredSessionIdRef.current = sessionId
+    })
+    const startFreshSessionDraft = vi.fn()
+
+    const base = {
+      creatingSessionRef,
+      currentView: 'chat',
+      freshDraftReady: false,
+      locationPathname: '/session-a',
+      resumeSession,
+      routedSessionId: 'session-a',
+      runtimeIdByStoredSessionIdRef,
+      startFreshSessionDraft
+    }
+
+    const { rerender } = render(
+      <RouteResumeHarness
+        {...base}
+        activeSessionId="runtime-a"
+        activeSessionIdRef={activeSessionIdRef}
+        gatewayState="open"
+        selectedStoredSessionId="session-a"
+        selectedStoredSessionIdRef={selectedStoredSessionIdRef}
+      />
+    )
+    expect(resumeSession).not.toHaveBeenCalled()
+
+    for (let cycle = 0; cycle < 2; cycle += 1) {
+      // Connection switch: wipe nulls selection/runtime, gateway closes...
+      activeSessionIdRef.current = null
+      selectedStoredSessionIdRef.current = null
+      rerender(
+        <RouteResumeHarness
+          {...base}
+          activeSessionId={null}
+          activeSessionIdRef={activeSessionIdRef}
+          gatewayState="closed"
+          selectedStoredSessionId={null}
+          selectedStoredSessionIdRef={selectedStoredSessionIdRef}
+        />
+      )
+      expect(resumeSession).toHaveBeenCalledTimes(cycle)
+
+      // ...and the new gateway opens: the routed transcript re-attaches.
+      rerender(
+        <RouteResumeHarness
+          {...base}
+          activeSessionId={null}
+          activeSessionIdRef={activeSessionIdRef}
+          gatewayState="open"
+          selectedStoredSessionId={null}
+          selectedStoredSessionIdRef={selectedStoredSessionIdRef}
+        />
+      )
+      expect(resumeSession).toHaveBeenCalledTimes(cycle + 1)
+      expect(resumeSession).toHaveBeenLastCalledWith('session-a', true)
+
+      // Resume landed: selection + runtime bound, later renders stay quiet.
+      activeSessionIdRef.current = 'runtime-a'
+      rerender(
+        <RouteResumeHarness
+          {...base}
+          activeSessionId="runtime-a"
+          activeSessionIdRef={activeSessionIdRef}
+          gatewayState="open"
+          selectedStoredSessionId="session-a"
+          selectedStoredSessionIdRef={selectedStoredSessionIdRef}
+        />
+      )
+      expect(resumeSession).toHaveBeenCalledTimes(cycle + 1)
+    }
+
+    expect(startFreshSessionDraft).not.toHaveBeenCalled()
+  })
 })
 
 describe('useRouteResume bounded auto-retry after a failed resume', () => {
@@ -810,6 +902,70 @@ describe('useRouteResume bounded auto-retry after a failed resume', () => {
     // session so the chat view can swap the perpetual loader for an explicit
     // error + manual Retry instead of spinning forever.
     expect($resumeExhaustedSessionId.get()).toBe('session-1')
+  })
+
+  it('moves the route to /new when a post-switch resume never lands (#151652)', () => {
+    vi.useFakeTimers()
+    const activeSessionIdRef: MutableRefObject<null | string> = { current: null }
+    const selectedStoredSessionIdRef: MutableRefObject<null | string> = { current: null }
+    const startFreshSessionDraft = vi.fn()
+    // resumeSession sets the selection ref synchronously at entry (real
+    // behavior); model it so the retry timer's liveness re-check passes.
+    const resumeSession = vi.fn(async (sessionId: string) => {
+      selectedStoredSessionIdRef.current = sessionId
+    })
+
+    const props = {
+      activeSessionId: null,
+      activeSessionIdRef,
+      creatingSessionRef: { current: false } as MutableRefObject<boolean>,
+      currentView: 'chat',
+      freshDraftReady: false,
+      locationPathname: '/session-1',
+      resumeSession,
+      routedSessionId: 'session-1',
+      runtimeIdByStoredSessionIdRef: { current: new Map<string, string>() } as MutableRefObject<
+        Map<string, string>
+      >,
+      selectedStoredSessionId: null,
+      selectedStoredSessionIdRef,
+      startFreshSessionDraft
+    }
+
+    // Connection-switch wipe already happened (selection/runtime nulled,
+    // route unchanged); the old gateway is closed, the new one opens next.
+    const { rerender } = render(<RouteResumeHarness {...props} gatewayState="closed" />)
+    expect(resumeSession).not.toHaveBeenCalled()
+
+    // New backend opens: the re-attach resume dispatches. Selection/runtime
+    // are nulled, so this attempt is tagged switch-originated.
+    rerender(<RouteResumeHarness {...props} gatewayState="open" />)
+    expect(resumeSession).toHaveBeenCalledTimes(1)
+    expect(resumeSession).toHaveBeenLastCalledWith('session-1', true)
+    resumeSession.mockClear()
+
+    // The session does not exist on the new backend: every resume fails and
+    // re-arms resumeFailedSessionId (cleared at entry, re-set on failure).
+    rerender(
+      <RouteResumeHarness {...props} gatewayState="open" resumeFailedSessionId="session-1" selectedStoredSessionId="session-1" />
+    )
+    for (let i = 0; i < 8 && startFreshSessionDraft.mock.calls.length === 0; i += 1) {
+      vi.advanceTimersByTime(8_000)
+      rerender(
+        <RouteResumeHarness {...props} gatewayState="open" resumeFailedSessionId={null} selectedStoredSessionId="session-1" />
+      )
+      rerender(
+        <RouteResumeHarness {...props} gatewayState="open" resumeFailedSessionId="session-1" selectedStoredSessionId="session-1" />
+      )
+    }
+
+    // Bounded retry exhausted (4 attempts): the route converges to /new
+    // instead of arming the exhausted latch for a session this connection
+    // can never serve.
+    expect(resumeSession.mock.calls.length).toBe(4)
+    expect(startFreshSessionDraft).toHaveBeenCalledTimes(1)
+    expect(startFreshSessionDraft).toHaveBeenCalledWith({ preserveRoute: false, replaceRoute: true })
+    expect($resumeExhaustedSessionId.get()).toBeNull()
   })
 
   it('does not arm the exhausted latch while retries remain', () => {
