@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 from types import SimpleNamespace
 from typing import Any
 
@@ -398,6 +399,207 @@ class TestPluginLlmFacade:
         image_parts = [p for p in user_msg["content"] if p.get("type") == "image_url"]
         assert len(image_parts) == 1
         assert image_parts[0]["image_url"]["url"].startswith("data:image/png;base64,")
+
+# ---------------------------------------------------------------------------
+# Per-call extra_body (request-shaping like temperature — no trust flag)
+# ---------------------------------------------------------------------------
+
+class TestExtraBody:
+    """Pins the caller-supplied ``extra_body`` contract (commit 8b209968d8).
+
+    The dict must reach the host ``call_llm`` / ``async_call_llm`` boundary
+    with its keys intact *and at the top level* — that entrypoint merges them
+    into the provider request body. Omitted/``None``/``{}`` must keep the
+    pre-change shape (``extra_body=None``), the caller's dict must never be
+    mutated (nested ``metadata`` included, even when the profile override
+    writes ``auth_profile``), and a structured call must keep the host
+    ``response_format`` authoritative.
+
+    Scope note: this pins the *per-call* channel only. The config-driven
+    ``extra_body`` drop tracked by #151595 lives in the provider-identity
+    matcher (``agent/agent_init.py``) and takes no caller argument, so a test
+    here cannot (and must not claim to) pin it.
+    """
+
+    MSGS = [{"role": "user", "content": "hi"}]
+    EXTRA = {
+        "distinctive_marker": "t-65c3deef",
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+
+    @staticmethod
+    def _llm() -> Any:
+        return make_plugin_llm_for_test(
+            plugin_id="my-plugin", policy=_trusted_policy("my-plugin"),
+        )
+
+    @staticmethod
+    def _capture_host_call(monkeypatch, *, response: Any = None) -> dict[str, Any]:
+        """Patch the lazily-imported host entrypoint, recording its kwargs."""
+        from agent import auxiliary_client
+
+        captured: dict[str, Any] = {}
+
+        def fake_call_llm(**kwargs: Any) -> Any:
+            captured.update(kwargs)
+            return response if response is not None else _fake_response("ok")
+
+        monkeypatch.setattr(auxiliary_client, "call_llm", fake_call_llm)
+        return captured
+
+    @staticmethod
+    def _capture_host_acall(monkeypatch, *, response: Any = None) -> dict[str, Any]:
+        from agent import auxiliary_client
+
+        captured: dict[str, Any] = {}
+
+        async def fake_async_call_llm(**kwargs: Any) -> Any:
+            captured.update(kwargs)
+            return response if response is not None else _fake_response("ok")
+
+        monkeypatch.setattr(auxiliary_client, "async_call_llm", fake_async_call_llm)
+        return captured
+
+    def test_complete_forwards_extra_body_verbatim(self, monkeypatch):
+        captured = self._capture_host_call(monkeypatch)
+
+        result = self._llm().complete(
+            self.MSGS, provider="openrouter", model="openai/gpt-4o",
+            extra_body=self.EXTRA,
+        )
+
+        assert result.text == "ok"
+        # Verbatim at the top level: call_llm merges these keys straight into
+        # the provider request body (no wrapper, no renaming, no reordering
+        # of values).
+        assert captured["extra_body"] == self.EXTRA
+        assert captured["extra_body"]["distinctive_marker"] == "t-65c3deef"
+        assert captured["extra_body"]["chat_template_kwargs"] == {"enable_thinking": False}
+
+    def test_omitted_none_and_empty_extra_body_stay_none(self, monkeypatch):
+        """No regression for callers that don't opt in: the wire shape is the
+        same as before the parameter existed (``extra_body=None``, not ``{}``)."""
+        for extra_kwargs in ({}, {"extra_body": None}, {"extra_body": {}}):
+            captured = self._capture_host_call(monkeypatch)
+            self._llm().complete(
+                self.MSGS, provider="openrouter", model="openai/gpt-4o",
+                **extra_kwargs,
+            )
+            assert "extra_body" in captured
+            assert captured["extra_body"] is None
+
+    def test_complete_structured_keeps_host_response_format(self, monkeypatch):
+        """A caller's ``response_format`` cannot override the structured
+        contract; its other keys still ride along."""
+        captured = self._capture_host_call(monkeypatch, response=_fake_response('{"ok": true}'))
+
+        result = self._llm().complete_structured(
+            instructions="Return ok",
+            input=[PluginLlmTextInput(text="x")],
+            json_mode=True,
+            provider="openrouter",
+            model="openai/gpt-4o",
+            extra_body={"distinctive_marker": "t-65c3deef", "response_format": {"type": "text"}},
+        )
+
+        assert result.parsed == {"ok": True}
+        assert captured["extra_body"] == {
+            "distinctive_marker": "t-65c3deef",
+            "response_format": {"type": "json_object"},
+        }
+
+    def test_complete_structured_preserves_caller_response_format_without_host_fmt(self, monkeypatch):
+        """Without ``json_mode``/``json_schema`` there is no host format to
+        defend, so the caller's ``response_format`` is preserved."""
+        captured = self._capture_host_call(monkeypatch)
+
+        self._llm().complete_structured(
+            instructions="x",
+            input=[PluginLlmTextInput(text="x")],
+            provider="openrouter",
+            model="openai/gpt-4o",
+            extra_body={"response_format": {"type": "text"}, "distinctive_marker": 1},
+        )
+
+        assert captured["extra_body"] == {
+            "response_format": {"type": "text"},
+            "distinctive_marker": 1,
+        }
+
+    def test_profile_metadata_never_mutates_caller_dict(self, monkeypatch):
+        """``auth_profile`` is added to the *request copy* only — including
+        when the caller supplied a nested ``metadata`` dict."""
+        captured = self._capture_host_call(monkeypatch)
+        caller_extra = {
+            "metadata": {"trace_id": "t-65c3deef"},
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        snapshot = copy.deepcopy(caller_extra)
+
+        self._llm().complete(
+            self.MSGS, provider="openrouter", model="openai/gpt-4o",
+            profile="work", extra_body=caller_extra,
+        )
+
+        # The request carries the profile...
+        assert captured["extra_body"]["metadata"] == {
+            "trace_id": "t-65c3deef", "auth_profile": "work",
+        }
+        # ...but the caller's dict is untouched, nested dicts included.
+        assert caller_extra == snapshot
+        assert "auth_profile" not in caller_extra["metadata"]
+        # And the request copy is independent: downstream mutation cannot
+        # reach the caller either.
+        assert captured["extra_body"] is not caller_extra
+        assert captured["extra_body"]["chat_template_kwargs"] is not caller_extra["chat_template_kwargs"]
+        captured["extra_body"]["chat_template_kwargs"]["enable_thinking"] = True
+        assert caller_extra == snapshot
+
+    def test_non_dict_extra_body_is_rejected_before_the_host_call(self, monkeypatch):
+        captured = self._capture_host_call(monkeypatch)
+
+        with pytest.raises(TypeError, match="extra_body must be a dict or None"):
+            self._llm().complete(self.MSGS, extra_body=[("distinctive_marker", "x")])
+        with pytest.raises(TypeError, match="extra_body must be a dict or None"):
+            self._llm().complete_structured(
+                instructions="x", input=[PluginLlmTextInput(text="x")], extra_body="nope",
+            )
+
+        assert captured == {}
+
+    def test_acomplete_forwards_extra_body_verbatim(self, monkeypatch):
+        captured = self._capture_host_acall(monkeypatch)
+        caller_extra = {"distinctive_marker": "t-65c3deef-async"}
+
+        async def _run() -> PluginLlmCompleteResult:
+            return await self._llm().acomplete(
+                self.MSGS, provider="openrouter", model="openai/gpt-4o",
+                extra_body=caller_extra,
+            )
+
+        result = asyncio.run(_run())
+        assert result.text == "ok"
+        assert captured["extra_body"] == caller_extra
+
+    def test_acomplete_structured_keeps_host_response_format(self, monkeypatch):
+        captured = self._capture_host_acall(monkeypatch, response=_fake_response('{"ok": true}'))
+
+        async def _run() -> PluginLlmStructuredResult:
+            return await self._llm().acomplete_structured(
+                instructions="Return ok",
+                input=[PluginLlmTextInput(text="x")],
+                json_mode=True,
+                provider="openrouter",
+                model="openai/gpt-4o",
+                extra_body={"distinctive_marker": "async", "response_format": {"type": "text"}},
+            )
+
+        result = asyncio.run(_run())
+        assert result.parsed == {"ok": True}
+        assert captured["extra_body"] == {
+            "distinctive_marker": "async",
+            "response_format": {"type": "json_object"},
+        }
 
 # ---------------------------------------------------------------------------
 # Async surface
