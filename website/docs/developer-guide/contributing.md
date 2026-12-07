@@ -334,9 +334,13 @@ lefthook-owned hook, and the next `lefthook install` renames such a hook to
   `$(git rev-parse --git-path hooks/pre-commit)` first to install the
   `scripts/check` hook instead, and expect the next `pnpm install` to rename it to
   `pre-commit.old`.
-- **`no bootstrap Python found; run setup-hermes.sh` from a recipe.** The recipe's
-  Python needs the test environment, which `source ./activate` or `just setup`
-  provisions; `scripts/hook-just` can compose that environment but not build it.
+- **`no bootstrap Python found; run setup-hermes.sh` from a recipe.** The recipe
+  runs on the tree's bootstrap Python at `.venv/bin/python` (`scripts/_activation.sh`
+  looks for it at the root of the tree the script is in), and a linked worktree
+  has none of its own even when the main checkout has one. Run `just setup` in
+  the worktree, or create `.venv` with the `pm.build_env` command under *Manual
+  development and test environment* below; `scripts/hook-just` can compose that
+  environment but not build it.
 - **A hook job fails and you want the command.** Every row of the hook table is a
   recipe: run it directly on the files, e.g.
   `just ruff hermes_agent/agent/calls.py`, or `just check --only shims`.
