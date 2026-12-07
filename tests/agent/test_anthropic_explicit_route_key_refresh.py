@@ -76,7 +76,7 @@ def test_bind_route_entry_records_entry_key(monkeypatch):
             patch("agent.chat_completion_helpers._rebind_fallback_credential_pool"), \
             patch("agent.chat_completion_helpers._update_fallback_context_compressor"), \
             patch("agent.chat_completion_helpers._reresolve_fallback_reasoning_config"), \
-            patch("agent.chat_completion_helpers._rescope_fallback_extra_body"), \
+            patch("agent.route_binding._rescope_fallback_extra_body"), \
             patch("agent.client_lifecycle._swap_fallback_clients"), \
             patch("agent.agent_runtime_helpers.sync_credential_pool_entry_id"), \
             patch.object(agent, "_anthropic_prompt_cache_policy", return_value=(False, False)), \
@@ -137,7 +137,7 @@ def test_voice_turn_end_restore_reenables_oauth_refresh(monkeypatch):
             patch("agent.chat_completion_helpers._rebind_fallback_credential_pool"), \
             patch("agent.chat_completion_helpers._update_fallback_context_compressor"), \
             patch("agent.chat_completion_helpers._reresolve_fallback_reasoning_config"), \
-            patch("agent.chat_completion_helpers._rescope_fallback_extra_body"), \
+            patch("agent.route_binding._rescope_fallback_extra_body"), \
             patch("agent.client_lifecycle._swap_fallback_clients", side_effect=swap), \
             patch("agent.agent_runtime_helpers.sync_credential_pool_entry_id"), \
             patch.object(agent, "_anthropic_prompt_cache_policy", return_value=(False, False)), \
