@@ -87,6 +87,26 @@ def open_worker_log(log_path: Path):
     return os.fdopen(fd, "ab")
 
 
+def worker_log_evidence(task_id: str, board: Optional[str] = None) -> dict:
+    """Best-effort worker-log facts for a failure payload: path, presence, size.
+
+    An empty or missing log is itself evidence (the #151943 worker log held one
+    line while the turn was wedged elsewhere), so reclaim paths record it instead
+    of leaving "no output" to inference. Never raises.
+    """
+    try:
+        from hermes_cli import kanban_db as _kb
+
+        log_path = _kb.worker_log_path(task_id, board=board)
+        try:
+            size = log_path.stat().st_size
+        except OSError:
+            return {"path": str(log_path), "exists": False, "size_bytes": None}
+        return {"path": str(log_path), "exists": True, "size_bytes": size}
+    except Exception:
+        return {"path": None, "exists": False, "size_bytes": None}
+
+
 def open_task_worker_log(task, board: Optional[str]):
     """Append-mode per-task log (a re-run on unblock appends, never overwrites),
     rotated first. Anchored at the board root (not the shared kanban root) so

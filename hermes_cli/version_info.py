@@ -11,8 +11,11 @@ Resolution order:
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import subprocess
+import tempfile
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -66,18 +69,55 @@ def _git_unusable(cwd: Path | None = None) -> bool:
     return _git_argv0_unusable(["git"], cwd=cwd)
 
 
-def _run_git(repo_dir: Path, *args: str) -> str | None:
-    if _git_unusable(repo_dir):
-        return None
+_GIT_PROVENANCE_TIMEOUT_SECONDS = 3
+_GIT_OUTPUT_CAP_BYTES = 1024 * 1024
+
+
+def _run_bounded(argv: list[str], cwd: str, *, timeout: float = _GIT_PROVENANCE_TIMEOUT_SECONDS) -> tuple[int, str] | None:
+    """Run ``argv`` with a hard deadline on every platform (#151943 F3).
+
+    ``subprocess.run(capture_output=True, timeout=N)`` is NOT a hard bound on
+    Windows: CPython re-enters ``communicate()`` after ``kill()``, which blocks
+    until every pipe writer closes — a grandchild inheriting stdout (the
+    mingw ``git.exe`` wrapper does) defeats the timeout indefinitely. Redirect
+    stdout to a temp file instead: ``wait()`` then only waits for the direct
+    child, and the reap after kill is bounded. Returns ``(returncode, stdout)``
+    or None on spawn failure/timeout.
+    """
     try:
-        result = subprocess.run(
-            ["git", *args], capture_output=True, stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
-            timeout=3, cwd=str(repo_dir), check=False,
-        )
+        with tempfile.TemporaryFile() as out:
+            proc = subprocess.Popen(
+                argv, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL,
+                cwd=cwd,
+            )
+            try:
+                returncode = proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=2)
+                return None
+            out.seek(0)
+            data = out.read(_GIT_OUTPUT_CAP_BYTES)
     except (OSError, subprocess.SubprocessError):
         return None
-    value = (result.stdout or "").strip()
-    return value if result.returncode == 0 and value else None
+    return returncode, data.decode("utf-8", errors="replace")
+
+
+def _provenance_disabled() -> bool:
+    """Operator opt-out for live-git provenance (hung git shims, AV-scanned trees)."""
+    return os.environ.get("HERMES_DISABLE_GIT_PROVENANCE", "").lower() in ("1", "true", "yes")
+
+
+def _run_git(repo_dir: Path, *args: str) -> str | None:
+    if _provenance_disabled() or _git_unusable(repo_dir):
+        return None
+    ran = _run_bounded(["git", *args], cwd=str(repo_dir))
+    if ran is None:
+        return None
+    returncode, stdout = ran
+    value = stdout.strip()
+    return value if returncode == 0 and value else None
 
 
 def _resolve_repo_dir() -> Path | None:
@@ -236,17 +276,11 @@ def _git_version_info(repo_dir: Path, *, include_untracked: bool = False) -> Ver
         if not include_untracked:
             status_command.append("-uno")
         dirty = False
-        if not _git_unusable(repo_dir):
-            dirty_result = subprocess.run(
-                status_command,
-                capture_output=True,
-                stdin=subprocess.DEVNULL,
-                text=True, encoding="utf-8", errors="replace",
-                timeout=3,
-                cwd=str(repo_dir),
-                check=False,
-            )
-            dirty = dirty_result.returncode == 0 and bool((dirty_result.stdout or "").strip())
+        if not _provenance_disabled() and not _git_unusable(repo_dir):
+            ran = _run_bounded(status_command, cwd=str(repo_dir))
+            if ran is not None:
+                returncode, stdout = ran
+                dirty = returncode == 0 and bool(stdout.strip())
     except (OSError, subprocess.SubprocessError):
         dirty = False
 

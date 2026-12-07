@@ -289,6 +289,77 @@ DEFAULT_CLAIM_TTL_SECONDS = 15 * 60
 # #31752, so any genuinely active worker keeps its heartbeat fresh as a side effect of normal API traffic.
 DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS = 60 * 60
 
+# Progress-beacon window (#151943): the bound interpreter's beacon thread writes a
+# ``heartbeat`` literally every ~30 s (note="progress_beacon"), independent of agent
+# activity, so a heartbeat older than this while a beacon was ever seen for the run
+# means the interpreter that does the work is wedged — reclaim as ``stalled`` with
+# context instead of extending the claim on the client PID for an hour. Runs whose
+# beacon never appeared (pre-beacon binaries) keep the 3600 s heartbeat behaviour.
+DEFAULT_PROGRESS_STALE_SECONDS = 600
+PROGRESS_BEACON_NOTE = "progress_beacon"
+
+
+def _resolve_progress_stale_seconds() -> int:
+    """``HERMES_KANBAN_PROGRESS_STALE_SECONDS`` env > ``kanban.progress_stale_seconds``
+    config > :data:`DEFAULT_PROGRESS_STALE_SECONDS`."""
+    env = _env_int("HERMES_KANBAN_PROGRESS_STALE_SECONDS", 0, minimum=0)
+    if env:
+        return env
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        raw = ((load_config_readonly() or {}).get("kanban") or {}).get("progress_stale_seconds")
+        if raw is not None:
+            value = int(raw)
+            if value > 0:
+                return value
+    except Exception:
+        pass
+    return DEFAULT_PROGRESS_STALE_SECONDS
+
+
+def _bound_worker_info(conn: sqlite3.Connection, task_id: str, run_id: Optional[int]) -> Optional[dict]:
+    """Latest ``worker_bound`` payload for a run: the interpreter that actually runs
+    the turn (``{pid, claim_lock, started_at}`` fingerprint), or None for runs bound
+    before bound-pid recording. ``_worker_alive`` judges this pid, not the spawned
+    client pid in ``worker_pid`` (#151943 F1)."""
+    if run_id is None:
+        return None
+    row = conn.execute(
+        "SELECT payload, created_at FROM task_events WHERE task_id = ? AND run_id = ? "
+        "AND kind = 'worker_bound' ORDER BY id DESC LIMIT 1",
+        (task_id, int(run_id)),
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        payload = json.loads(row[0] or "{}")
+    except (TypeError, ValueError):
+        return None
+    bound = {"pid": payload.get("pid"), "started_at": payload.get("started_at"),
+             "bound_at": _to_epoch(row[1])}
+    return bound if bound["pid"] else None
+
+
+def _progress_beacon_seen(conn: sqlite3.Connection, task_id: str, run_id: Optional[int]) -> bool:
+    """True when the run's beacon thread demonstrably ran (a ``progress_beacon``
+    heartbeat exists). Only then does heartbeat age measure beacon lapse; absence
+    means a pre-beacon binary, where the old 3600 s rule still applies."""
+    if run_id is None:
+        return False
+    rows = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? AND run_id = ? AND kind = 'heartbeat' "
+        "AND payload LIKE ? ORDER BY id DESC LIMIT 5",
+        (task_id, int(run_id), f"%{PROGRESS_BEACON_NOTE}%"),
+    ).fetchall()
+    for row in rows:
+        try:
+            if (json.loads(row[0] or "{}") or {}).get("note") == PROGRESS_BEACON_NOTE:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
 # Grace when a host-local worker survived termination (e.g. parked in D state
 # under memory.high, SIGKILL pending): releasing now would spawn a duplicate.
 RECLAIM_DEFER_GRACE_SECONDS = 120
@@ -2307,12 +2378,14 @@ def release_stale_claims(
     host_prefix = _host_prefix()
     stale = conn.execute(
         "SELECT id, claim_lock, worker_pid, worker_started_at, claim_expires, last_heartbeat_at, "
-        "       assignee "
+        "       assignee, current_run_id "
         "FROM tasks "
         "WHERE status = 'running' AND claim_expires IS NOT NULL "
         "  AND claim_expires < ?", (now,),
     ).fetchall()
     from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked, owner_reclaim_blocked_after_kill, reclaim_error
+    from hermes_cli.kanban_worker_log import worker_log_evidence
+    progress_window = _resolve_progress_stale_seconds()
     for row in stale:
         if owner_reclaim_blocked(conn, row["id"]):
             continue
@@ -2322,10 +2395,31 @@ def release_stale_claims(
         # observable progress — reclaim even if the PID is alive (logic loop).
         heartbeat_stale = hb is not None and (now - hb) > DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS
         started_at = _row_get(row, "worker_started_at")
-        if (host_local and row["worker_pid"] and _worker_alive(row["worker_pid"], started_at)
-                and not heartbeat_stale):
-            _extend_live_stale_claim(conn, row, now)
+        # #151943 F1: the spawned client (worker_pid) only polls the owner; the bound
+        # interpreter does the work. Judge extension on the bound pid, and treat a
+        # lapsed progress beacon (beacon seen, heartbeat older than the progress
+        # window) as a stall — with context — instead of extending on the client.
+        run_id_hint = _row_get(row, "current_run_id")
+        bound = _bound_worker_info(conn, row["id"], run_id_hint) if host_local else None
+        bound_alive = bool(bound) and _worker_alive(bound["pid"], bound["started_at"])
+        beacon_seen = bool(bound) and _progress_beacon_seen(conn, row["id"], run_id_hint)
+        progress_stale = beacon_seen and (hb is None or (now - hb) > progress_window)
+        client_alive = bool(row["worker_pid"]) and _worker_alive(row["worker_pid"], started_at)
+        if (host_local and row["worker_pid"] and client_alive
+                and not heartbeat_stale and not progress_stale
+                and (bound is None or bound_alive)):
+            _extend_live_stale_claim(conn, row, now, extra={
+                "bound_pid": _opt_int(bound["pid"]) if bound else None,
+                "bound_alive": bound_alive if bound else None,
+                "progress_beacon_seen": beacon_seen,
+            })
             continue
+        stall_reason = None
+        if progress_stale:
+            stall_reason = "progress_beacon_lapsed"
+        elif bound is not None and not bound_alive and client_alive:
+            stall_reason = "bound_interpreter_gone"
+        outcome = "stalled" if stall_reason else "reclaimed"
 
         termination = _terminate_reclaimed_worker(
             row["worker_pid"], row["claim_lock"], signal_fn=signal_fn, started_at=started_at,
@@ -2354,9 +2448,22 @@ def release_stale_claims(
             )
             if cur.rowcount != 1:
                 continue
+            if stall_reason:
+                log_ev = worker_log_evidence(row["id"])
+                hb_age = (now - hb) if hb is not None else None
+                error = (
+                    f"worker stalled ({stall_reason}): bound pid "
+                    f"{_opt_int(bound['pid']) if bound else None} "
+                    f"{'alive' if bound_alive else 'not alive'} (client pid "
+                    f"{_opt_int(row['worker_pid'])} "
+                    f"{'alive' if client_alive else 'not alive'}), heartbeat_age_s="
+                    f"{hb_age}, progress_window_s={progress_window}, worker_log="
+                    f"{log_ev['path']} exists={log_ev['exists']} size_bytes={log_ev['size_bytes']}"
+                )
             run_id = _record_reclaim(
                 conn, row["id"], termination,
                 error=error,
+                outcome=outcome,
                 payload={
                     "stale_lock": row["claim_lock"],
                     "worker_pid": _opt_int(row["worker_pid"]),
@@ -2366,6 +2473,14 @@ def release_stale_claims(
                     "host_local": host_local,
                     "heartbeat_stale": bool(heartbeat_stale),
                     "retry_status": retry_status,
+                    "bound_pid": _opt_int(bound["pid"]) if bound else None,
+                    "bound_alive": bound_alive if bound else None,
+                    "client_alive": client_alive,
+                    "progress_beacon_seen": beacon_seen,
+                    "progress_stale": bool(progress_stale),
+                    "progress_window_seconds": progress_window,
+                    "stall_reason": stall_reason,
+                    "worker_log": worker_log_evidence(row["id"]) if stall_reason else None,
                 },
             )
             reclaimed += 1
@@ -2374,9 +2489,10 @@ def release_stale_claims(
         # trip flips the task to ``blocked`` + ``gave_up`` on top of ``reclaimed``.
         _record_task_failure(
             conn, row["id"], error,
-            outcome="reclaimed", failure_limit=failure_limit,
+            outcome=outcome, failure_limit=failure_limit,
             release_claim=False, end_run=False,
-            event_payload_extra={"worker_pid": _opt_int(row["worker_pid"]), "retry_status": retry_status},
+            event_payload_extra={"worker_pid": _opt_int(row["worker_pid"]), "retry_status": retry_status,
+                                 "stall_reason": stall_reason},
         )
         # Post-commit observer; every non-reclaim branch ``continue``d above.
         if _kanban_observer_consumed("on_kanban_worker_stale_claim"):
@@ -2390,18 +2506,20 @@ def release_stale_claims(
 
 def _record_reclaim(
     conn: sqlite3.Connection, task_id: str, termination: dict, *, error: str, payload: dict,
+    outcome: str = "reclaimed",
 ) -> Optional[int]:
-    """Close the active run as ``reclaimed`` and emit the ``reclaimed`` event
-    (payload merged with the termination report). Caller holds the txn."""
+    """Close the active run as ``outcome`` (``reclaimed`` normally, ``stalled`` for a
+    lapsed progress beacon / dead bound interpreter, #151943) and emit the
+    ``reclaimed`` event (payload merged with the termination report). Caller holds the txn."""
     run_id = _end_run(
-        conn, task_id, outcome="reclaimed", status="reclaimed", error=error, metadata=termination,
+        conn, task_id, outcome=outcome, status=outcome, error=error, metadata=termination,
     )
     payload.update(termination)
     _append_event(conn, task_id, "reclaimed", payload, run_id=run_id)
     return run_id
 
 
-def _extend_live_stale_claim(conn: sqlite3.Connection, row: sqlite3.Row, now: int) -> None:
+def _extend_live_stale_claim(conn: sqlite3.Connection, row: sqlite3.Row, now: int, *, extra: Optional[dict] = None) -> None:
     """TTL-expired claim whose host-local worker is alive: extend instead of
     reclaiming (``claim_extended`` event). CAS on the same expired lock so a
     concurrent reclaimer wins cleanly."""
@@ -2417,18 +2535,17 @@ def _extend_live_stale_claim(conn: sqlite3.Connection, row: sqlite3.Row, now: in
         if cur.rowcount != 1:
             return
         run_id = _extend_run_claim(conn, row["id"], new_expires)
-        _append_event(
-            conn, row["id"], "claim_extended",
-            {
-                "reason": "pid_alive",
-                "worker_pid": int(row["worker_pid"]),
-                "claim_lock": row["claim_lock"],
-                "claim_expires_was": _to_epoch(row["claim_expires"]),
-                "claim_expires_now": new_expires,
-                "last_heartbeat_at": _to_epoch(row["last_heartbeat_at"]),
-            },
-            run_id=run_id,
-        )
+        payload = {
+            "reason": "pid_alive",
+            "worker_pid": int(row["worker_pid"]),
+            "claim_lock": row["claim_lock"],
+            "claim_expires_was": _to_epoch(row["claim_expires"]),
+            "claim_expires_now": new_expires,
+            "last_heartbeat_at": _to_epoch(row["last_heartbeat_at"]),
+        }
+        if extra:
+            payload.update(extra)
+        _append_event(conn, row["id"], "claim_extended", payload, run_id=run_id)
 
 
 def reclaim_task(

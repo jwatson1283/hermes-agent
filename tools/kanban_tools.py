@@ -554,6 +554,7 @@ def _goal_gate(tool_name: str, task, tid: str, evidence: str) -> None:
 _AUTO_HEARTBEAT_MIN_INTERVAL_SECONDS = 60.0
 _auto_heartbeat_last_attempt: float = 0.0
 _auto_heartbeat_fence_warned = False
+_auto_heartbeat_error_warned = False
 
 
 def _throttled(last_attempt: float, now: float, interval: float) -> bool:
@@ -587,7 +588,7 @@ def heartbeat_current_worker_from_env() -> bool:
     """Claim extension + board heartbeat for the current worker; True iff both writes
     succeed. ``HERMES_KANBAN_RUN_ID`` pins the run row so a reclaimed stale run is not
     heartbeated; ``HERMES_KANBAN_CLAIM_LOCK`` absent -> default claimer (local workers)."""
-    global _auto_heartbeat_last_attempt, _auto_heartbeat_fence_warned
+    global _auto_heartbeat_last_attempt, _auto_heartbeat_fence_warned, _auto_heartbeat_error_warned
     tid = os.environ.get("HERMES_KANBAN_TASK")
     now = time.monotonic()
     if not tid or _throttled(_auto_heartbeat_last_attempt, now, _AUTO_HEARTBEAT_MIN_INTERVAL_SECONDS):
@@ -627,7 +628,14 @@ def heartbeat_current_worker_from_env() -> bool:
                             "activity. Only the dispatcher's own spawn grants worker scope; do not copy a "
                             "worker's environment into a hand-launched process.", tid, exc)
                 except Exception:
-                    logger.debug("auto-heartbeat: %s failed", op, exc_info=True)
+                    # Warned once (#151943 F2): a swallowed-at-DEBUG sqlite error here is
+                    # indistinguishable from a wedged worker on the board.
+                    if not _auto_heartbeat_error_warned:
+                        _auto_heartbeat_error_warned = True
+                        logger.warning("kanban auto-heartbeat for task %s failing on %s "
+                                         "(further failures at DEBUG)", tid, op, exc_info=True)
+                    else:
+                        logger.debug("auto-heartbeat: %s failed", op, exc_info=True)
                     succeeded = False
         return succeeded
     except Exception:

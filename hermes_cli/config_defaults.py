@@ -1887,6 +1887,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Running tasks with no heartbeat (last_heartbeat_at) for this many seconds are reclaimed to
         # ready on the next tick; a still-running local worker is terminated first. 0 = off.
         "dispatch_stale_timeout_seconds": 14400,
+        # A worker whose progress beacon (written by a thread inside the bound
+        # interpreter every ~30s, #151943) has lapsed for this long is booked
+        # `stalled` with context instead of riding the claim TTL / 4h stale gate.
+        "progress_stale_seconds": 600,
         # Each tick, requeue 'running' cards with broken claim bookkeeping (claim_lock or
         # claim_expires NULL with a dead worker) that TTL/crash/stale recovery can't see. False
         # keeps orphans frozen for manual forensics.

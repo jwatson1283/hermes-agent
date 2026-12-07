@@ -610,6 +610,30 @@ def heartbeat_worker(
     return True
 
 
+def progress_beacon(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    run_id: int,
+    claim_lock: Optional[str] = None,
+) -> bool:
+    """Timer-driven liveness from inside the bound interpreter (#151943 F2).
+
+    Extends the claim and writes a ``progress_beacon`` heartbeat pinned to
+    ``run_id``, independent of agent activity — a turn blocked on a model call or
+    in ``time.sleep`` still beacons, while a GIL-wedged interpreter starves the
+    beacon thread and lapses within one progress window. Returns False once the
+    run/claim is no longer ours (reclaimed or superseded)."""
+    if claim_lock:
+        claimed = _kb.heartbeat_claim(conn, task_id, claimer=claim_lock)
+    else:
+        claimed = _kb.heartbeat_claim(conn, task_id)
+    if not claimed:
+        return False
+    return heartbeat_worker(
+        conn, task_id, note=_kb.PROGRESS_BEACON_NOTE, expected_run_id=int(run_id))
+
+
 def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str]:
     """Terminate workers whose per-task ``max_runtime_seconds`` has elapsed.
 
@@ -741,6 +765,7 @@ def detect_stale_running(
 
     rows = conn.execute(
         "SELECT t.id, t.worker_pid, t.worker_started_at, t.last_heartbeat_at, t.claim_lock, "
+        "       t.current_run_id, "
         "       COALESCE(r.started_at, t.started_at) AS active_started_at "
         "FROM tasks t "
         "LEFT JOIN task_runs r ON r.id = t.current_run_id "
@@ -748,26 +773,47 @@ def detect_stale_running(
     ).fetchall()
 
     from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked, owner_reclaim_blocked_after_kill
+    from hermes_cli.kanban_worker_log import worker_log_evidence
+    progress_window = _kb._resolve_progress_stale_seconds()
     for row in rows:
         if owner_reclaim_blocked(conn, row["id"]):
             continue
-        if row["active_started_at"] is None:
-            continue
-        elapsed = now - (_kb._to_epoch(row["active_started_at"]) or now)  # unreadable clock: never reclaim
-        if elapsed < stale_timeout_seconds:
-            continue
-
-        last_hb = _kb._to_epoch(row["last_heartbeat_at"])
-        hb_age = (now - last_hb) if last_hb is not None else None
-        if hb_age is not None and hb_age < _STALE_HEARTBEAT_GAP_SECONDS:
-            continue
-
-        pid = row["worker_pid"]
         tid = row["id"]
         lock = row["claim_lock"] or ""
+        last_hb = _kb._to_epoch(row["last_heartbeat_at"])
+        hb_age = (now - last_hb) if last_hb is not None else None
+
+        # #151943: a bound interpreter whose progress beacon has lapsed is stalled
+        # long before the 4 h stale gate — reclaim it here with context. The beacon
+        # (written by a thread inside the bound interpreter) makes heartbeat age a
+        # wedge detector instead of an activity detector.
+        run_hint = _kb._row_get(row, "current_run_id")
+        bound = _kb._bound_worker_info(conn, tid, run_hint)
+        beacon_seen = bool(bound) and _kb._progress_beacon_seen(conn, tid, run_hint)
+        progress_stale = beacon_seen and (hb_age is None or hb_age > progress_window)
+        bound_alive = bool(bound) and _worker_alive(bound["pid"], bound["started_at"])
+
+        elapsed = None
+        if not progress_stale:
+            if row["active_started_at"] is None:
+                continue
+            elapsed = now - (_kb._to_epoch(row["active_started_at"]) or now)  # unreadable clock: never reclaim
+            if elapsed < stale_timeout_seconds:
+                continue
+            if hb_age is not None and hb_age < _STALE_HEARTBEAT_GAP_SECONDS:
+                continue
+
+        pid = row["worker_pid"]
 
         termination = _kb._terminate_reclaimed_worker(
             pid, lock, signal_fn=signal_fn, started_at=_kb._row_get(row, "worker_started_at"))
+        bound_termination = None
+        if progress_stale and bound_alive:
+            # Kill the interpreter that does the work too; terminating only the
+            # client relied on its watcher noticing, which a wedged interpreter
+            # may never do.
+            bound_termination = _terminate_reclaimed_worker(
+                bound["pid"], lock, signal_fn=signal_fn, started_at=bound["started_at"])
 
         # Never release a claim while our own worker is still alive: that would
         # spawn a duplicate beside it. Hold the claim and retry next tick.
@@ -795,26 +841,50 @@ def detect_stale_running(
                 continue
 
             payload = {
-                "elapsed_seconds": int(elapsed),
+                "elapsed_seconds": int(elapsed or 0),
                 "last_heartbeat_at": _kb._opt_int(last_hb),
                 "heartbeat_age_seconds": _kb._opt_int(hb_age),
                 "timeout_seconds": stale_timeout_seconds,
                 "pid": int(pid) if pid else None,
                 "retry_status": retry_status,
+                "bound_pid": _kb._opt_int(bound["pid"]) if bound else None,
+                "bound_alive": bound_alive if bound else None,
+                "progress_beacon_seen": beacon_seen,
+                "progress_stale": bool(progress_stale),
+                "progress_window_seconds": progress_window,
+                "worker_log": worker_log_evidence(tid) if progress_stale else None,
             }
             payload.update(termination)
+            if bound_termination is not None:
+                payload["bound_termination"] = bound_termination
 
-            run_id = _kb._end_run(
-                conn, tid,
-                outcome="stale", status="stale",
-                error=(
-                    f"no heartbeat for {int(hb_age)}s "
-                    if hb_age is not None
-                    else "no heartbeat ever"
-                ) + f" after {int(elapsed)}s running",
-                metadata=payload,
-            )
-            _kb._append_event(conn, tid, "stale", payload, run_id=run_id)
+            if progress_stale:
+                log_ev = payload["worker_log"] or {}
+                run_id = _kb._end_run(
+                    conn, tid,
+                    outcome="stalled", status="stalled",
+                    error=(
+                        f"worker stalled (progress_beacon_lapsed): bound pid "
+                        f"{payload['bound_pid']} {'alive' if bound_alive else 'not alive'}, "
+                        f"heartbeat_age_s={_kb._opt_int(hb_age)}, "
+                        f"progress_window_s={progress_window}, worker_log="
+                        f"{log_ev.get('path')} exists={log_ev.get('exists')} size_bytes={log_ev.get('size_bytes')}"
+                    ),
+                    metadata=payload,
+                )
+                _kb._append_event(conn, tid, "stalled", payload, run_id=run_id)
+            else:
+                run_id = _kb._end_run(
+                    conn, tid,
+                    outcome="stale", status="stale",
+                    error=(
+                        f"no heartbeat for {int(hb_age)}s "
+                        if hb_age is not None
+                        else "no heartbeat ever"
+                    ) + f" after {int(elapsed or 0)}s running",
+                    metadata=payload,
+                )
+                _kb._append_event(conn, tid, "stale", payload, run_id=run_id)
             reclaimed.append(tid)
 
     return reclaimed

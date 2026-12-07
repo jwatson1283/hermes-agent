@@ -211,6 +211,7 @@ def bind_worker_context(frame):
     if isinstance(expires, int) and claimed[1]:
         env['HERMES_KANBAN_CLAIM_TTL_SECONDS'] = str(max(1, expires - int(claimed[1])))
     _watch_submitter(Path(context['db']), context['run_id'])
+    _start_progress_beacon(Path(context['db']), context['task_id'], context['run_id'], context['claim_lock'])
     os.environ.update(env)
     os.chdir(context['workspace'])
 
@@ -236,6 +237,45 @@ def _watch_submitter(db, run_id):
                 if row and row[0] and row[0] != os.getpid() and not _worker_alive(row[0], row[1]):
                     os._exit(1)
     threading.Thread(target=watch, name='kanban-submitter-watch', daemon=True).start()
+
+
+_PROGRESS_BEACON_INTERVAL_SECONDS = 30.0
+
+
+def _start_progress_beacon(db, task_id, run_id, claim_lock):
+    """Heartbeat timer inside the bound interpreter (#151943 F2).
+
+    The board heartbeat used to be a side effect of ``_touch_activity``, so an
+    activity-free block produced exactly one heartbeat then silence while the
+    dispatcher extended the claim on the client PID. This daemon thread pins
+    ``run_id`` + ``claim_lock`` and beacons every ~30 s regardless of what the
+    turn thread is blocked on; a GIL-wedged interpreter starves it and the
+    dispatcher books ``stalled`` within one progress window. Stops when the
+    turns end or the claim is no longer ours."""
+    import logging
+
+    def beacon():
+        from hermes_cli.kanban_db_dispatch import progress_beacon
+
+        warned = False
+        with closing(sqlite3.connect(db.resolve().as_uri() + '?mode=rw', uri=True)) as conn:
+            while not _TURNS_DONE.wait(_PROGRESS_BEACON_INTERVAL_SECONDS):
+                try:
+                    if not progress_beacon(conn, task_id, run_id=int(run_id), claim_lock=claim_lock):
+                        return
+                except sqlite3.Error:
+                    if not warned:
+                        warned = True
+                        logging.getLogger(__name__).warning(
+                            'kanban progress beacon for task %s failing (further failures at DEBUG)', task_id,
+                            exc_info=True)
+                    else:
+                        logging.getLogger(__name__).debug(
+                            'kanban progress beacon for task %s failed', task_id, exc_info=True)
+                except Exception:
+                    logging.getLogger(__name__).debug(
+                        'kanban progress beacon for task %s failed', task_id, exc_info=True)
+    threading.Thread(target=beacon, name='kanban-progress-beacon', daemon=True).start()
 
 
 def run_worker_turns(agent, frame, history):
