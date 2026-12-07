@@ -38,7 +38,9 @@ interface RouteResumeOptions {
   runtimeIdByStoredSessionIdRef: MutableRefObject<Map<string, string>>
   selectedStoredSessionId: string | null
   selectedStoredSessionIdRef: MutableRefObject<string | null>
-  startFreshSessionDraft: (options: boolean | { replaceRoute?: boolean; rotateFreshDraftKey?: boolean }) => unknown
+  startFreshSessionDraft: (
+    options: boolean | { preserveRoute?: boolean; replaceRoute?: boolean; rotateFreshDraftKey?: boolean }
+  ) => unknown
 }
 
 // Bounded auto-retry for a stranded session window. A resume can fail terminally
@@ -120,6 +122,16 @@ export function useRouteResume({
   // by the session id we're retrying so switching chats resets the counter.
   const retrySessionIdRef = useRef<string | null>(null)
   const retryAttemptRef = useRef(0)
+  // Session id whose in-flight resume was dispatched right after a connection
+  // switch wiped local state (gateway closed→open with selection/runtime
+  // nulled, route unchanged). Only the outcome of that resume can tell a
+  // same-backend re-attach (SSH reconnect: session exists, resume lands)
+  // from a cross-backend switch (session does not exist there). If the
+  // bounded retry below exhausts for a tagged session, the route must move
+  // to /new instead of arming the exhausted latch for a session this
+  // connection can never serve (#151652). Cleared when the resume lands
+  // (runtime bound + selection on the route) or the route moves away.
+  const switchResumeSessionIdRef = useRef<string | null>(null)
   // Tracks the previous exhausted-latch value so we can detect its armed->cleared
   // edge. resumeSession clears $resumeExhaustedSessionId on a manual Retry /
   // reconnect / reselect; that transition is our cue to reset the attempt counter
@@ -218,6 +230,18 @@ export function useRouteResume({
 
         bootResumeRef.current = false
 
+        // Tag a post-switch re-attach: the gateway just (re)opened onto a
+        // route whose selection/runtime the switch wipe nulled. A preserved
+        // chat (sleep/wake reconnect) still has its runtime bound, and a
+        // cold-start open is not a became-open transition, so neither tags.
+        if (
+          gatewayBecameOpen &&
+          selectedStoredSessionIdRef.current !== routedSessionId &&
+          activeSessionIdRef.current === null
+        ) {
+          switchResumeSessionIdRef.current = routedSessionId
+        }
+
         dispatchRouteResume(resumeSession, routedSessionId, sessionResumeRequest, explicitlyRequested)
       }
 
@@ -298,6 +322,20 @@ export function useRouteResume({
       Boolean(routedSessionId) && resumeFailedSessionId === routedSessionId && !creatingSessionRef.current
 
     if (!stranded) {
+      // Retire a switch tag that no longer applies: the route moved to a
+      // different session, or the tagged resume landed (selection on the
+      // route AND a runtime bound — resumeSession sets the selection at
+      // entry, so selection alone does not prove recovery). A tag left
+      // armed after a successful re-attach would wrongly converge a later,
+      // unrelated failure on this session to /new instead of the Retry UI.
+      if (
+        switchResumeSessionIdRef.current !== null &&
+        (switchResumeSessionIdRef.current !== routedSessionId ||
+          (selectedStoredSessionIdRef.current === routedSessionId && activeSessionIdRef.current !== null))
+      ) {
+        switchResumeSessionIdRef.current = null
+      }
+
       // Route moved off the stranded session (or it recovered) — reset the
       // counter so a future failure on another session starts fresh, and clear
       // any exhausted-latch armed for a session we're no longer viewing (never
@@ -320,6 +358,19 @@ export function useRouteResume({
     }
 
     if (retryAttemptRef.current >= MAX_RESUME_RETRIES) {
+      // A switch-originated resume that never lands means the session does
+      // not exist on the new backend: the route must stop naming it. Move to
+      // a fresh /new draft (replacing the dead route in history) instead of
+      // arming the exhausted latch for a sid this connection cannot serve.
+      // The /new route change then clears any stale latch via the
+      // not-stranded branch above. (#151652)
+      if (switchResumeSessionIdRef.current === routedSessionId) {
+        switchResumeSessionIdRef.current = null
+        startFreshSessionDraft({ preserveRoute: false, replaceRoute: true })
+
+        return
+      }
+
       // Give up auto-retrying a persistently dead backend; the user can still
       // reconnect / reselect (which resets the counter via the branch above).
       // Surface an explicit error + manual Retry in the chat view instead of

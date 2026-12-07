@@ -532,6 +532,13 @@ export function useSessionActions({
       // painting on the pane-hidden marker, which is what actually cleared the
       // chat.
       revealTreePane('workspace')
+      // Capture the routed session BEFORE onFreshDraftRouteIntent clears the
+      // routed-id ref below (clearRoutedSessionIntent nulls it synchronously;
+      // the next render re-derives it from the pathname). With preserveRoute
+      // the navigate is skipped, so the route still names a live session —
+      // setFreshDraftReady at the end of this callback needs the value from
+      // before the clear, or it reads null and claims the draft anyway.
+      const routedStoredSessionIdAtDraftStart = getRoutedStoredSessionId()
       // Clear the durable route intent synchronously, before React Router
       // publishes /new. Submit uses that intent to heal an existing-session
       // rebind race, so leaving the old id here could revive it on a very fast
@@ -579,9 +586,24 @@ export function useSessionActions({
       setWorkspaceCwdOwner(null)
       setCurrentBranch('')
       // Never clear the composer here — ChatBar's per-thread draft swap owns it.
-      setFreshDraftReady(true)
+      // Only claim the fresh-draft surface when we actually navigated to /new
+      // or the route names no session. A preserved /:sid route still names a
+      // session the new gateway must re-attach (the same conclusion submit.ts
+      // reaches); claiming draft-ready there made useRouteResume veto the
+      // resume — freshDraftReady was its heading-to-/new discriminator — and
+      // left a permanent spinner over a suppressed thread at a live route
+      // (#151652).
+      setFreshDraftReady(!preserveRoute || routedStoredSessionIdAtDraftStart === null)
     },
-    [activeSessionIdRef, busyRef, navigate, onFreshDraftRouteIntent, resetViewSync, selectedStoredSessionIdRef]
+    [
+      activeSessionIdRef,
+      busyRef,
+      getRoutedStoredSessionId,
+      navigate,
+      onFreshDraftRouteIntent,
+      resetViewSync,
+      selectedStoredSessionIdRef
+    ]
   )
 
   const createBackendSessionForSend = useCallback(
