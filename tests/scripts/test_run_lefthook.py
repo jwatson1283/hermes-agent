@@ -135,6 +135,68 @@ def test_hook_finds_lefthook_in_the_hoisted_layout(checkout: Path):
     assert received.read_text(encoding="utf-8").split() == ["run", "pre-commit"]
 
 
+@pytest.mark.parametrize("relative", [
+    "node_modules/@evilmartians/lefthook/bin/{pkg}/lefthook",
+    "node_modules/@evilmartians/lefthook-installer/bin/lefthook",
+    "web/node_modules/{pkg}/bin/lefthook",
+    "apps/desktop/node_modules/{pkg}/bin/lefthook",
+])
+def test_hook_finds_lefthook_in_each_remaining_layout(checkout: Path, relative: str):
+    """The other candidates run-lefthook probes: the scoped-package layouts at the
+    root and the hoisted layout under a workspace dir (the loop prefixes each
+    hoisted candidate with every workspace dir)."""
+    received = checkout.parent / "received"
+    _shim(checkout / relative.format(pkg=_package()), f'echo "$@" > "{posix(received)}"')
+
+    run = _run_hook(checkout)
+
+    assert run.returncode == 0, run.stderr
+    assert received.read_text(encoding="utf-8").split() == ["run", "pre-commit"]
+    assert not (checkout.parent / "calls").exists()
+
+
+def test_hook_falls_back_to_lefthook_on_path(checkout: Path):
+    """With no node_modules candidate installed, a `lefthook` on PATH is used."""
+    received = checkout.parent / "received"
+    _shim(checkout.parent / "bin" / "lefthook", f'echo "$@" > "{posix(received)}"')
+
+    run = _run_hook(checkout)
+
+    assert run.returncode == 0, run.stderr
+    assert received.read_text(encoding="utf-8").split() == ["run", "pre-commit"]
+    assert not (checkout.parent / "calls").exists()
+
+
+def test_hook_prefers_the_pnpm_layout_over_the_hoisted_one(checkout: Path):
+    """Both layouts installed: the .pnpm probe runs first and pick() keeps it."""
+    pnpm_received = checkout.parent / "pnpm-received"
+    hoisted_received = checkout.parent / "hoisted-received"
+    _shim(_native_lefthook(checkout), f'echo "$@" > "{posix(pnpm_received)}"')
+    _shim(checkout / "node_modules" / _package() / "bin" / "lefthook",
+          f'echo "$@" > "{posix(hoisted_received)}"')
+
+    run = _run_hook(checkout)
+
+    assert run.returncode == 0, run.stderr
+    assert pnpm_received.read_text(encoding="utf-8").split() == ["run", "pre-commit"]
+    assert not hoisted_received.exists()
+
+
+def test_hook_uses_the_js_entrypoint_only_when_node_is_on_path(checkout: Path):
+    """node_modules/lefthook/bin/index.js needs node: run-lefthook probes `command
+    -v node` before picking it. The `node` shim only satisfies that probe (the
+    selection is what is under test), and the entrypoint shim is a shell script
+    because run-lefthook execs the picked file directly."""
+    _shim(checkout.parent / "bin" / "node", "exit 0")
+    received = checkout.parent / "received"
+    _shim(checkout / "node_modules" / "lefthook" / "bin" / "index.js", f'echo "$@" > "{posix(received)}"')
+
+    run = _run_hook(checkout)
+
+    assert run.returncode == 0, run.stderr
+    assert received.read_text(encoding="utf-8").split() == ["run", "pre-commit"]
+
+
 def test_linked_worktree_runs_the_main_checkouts_lefthook(checkout: Path):
     """Hooks are shared by every worktree; one without its own node_modules uses the main checkout's."""
     received = checkout.parent / "received"
@@ -166,6 +228,23 @@ def test_job_without_just_runs_it_in_the_checkouts_own_env(checkout: Path):
     assert run.returncode == 0, run.stderr
     assert runner.read_text(encoding="utf-8").split() == ["just", "ruff", "a.py"]
     assert not (checkout.parent / "calls").exists()
+
+
+def test_job_with_just_on_path_runs_it_directly(checkout: Path):
+    """The activated-shell branch: `just` on PATH runs as-is, and the checkout's
+    environment setup (scripts/run-in-hermes-env) is never invoked."""
+    received = checkout.parent / "just-received"
+    _shim(checkout.parent / "bin" / "just", f'echo "$@" > "{posix(received)}"')
+    runner = checkout.parent / "runner"
+    _shim(checkout / "scripts" / "run-in-hermes-env", f'echo "$@" > "{posix(runner)}"')
+
+    run = subprocess.run(["sh", str(checkout / "scripts" / "hook-just"), "ruff", "a.py"], cwd=checkout,
+                         env={**os.environ, "PATH": f"{posix(checkout.parent / 'bin')}:/usr/bin:/bin"},
+                         capture_output=True, text=True, timeout=60, check=False)
+
+    assert run.returncode == 0, run.stderr
+    assert received.read_text(encoding="utf-8").split() == ["ruff", "a.py"]
+    assert not runner.exists()
 
 
 def _pinned_lefthook() -> Path | None:
@@ -261,24 +340,65 @@ def test_root_job_in_a_linked_worktree_finds_the_checkouts_hook_just(checkout: P
     assert received.read_text(encoding="utf-8").split() == [posix(linked / "apps" / "desktop"), "oxlint", "./a.ts"]
 
 
+# The exact hook surface lefthook.yml must carry, per stage: {job name: just recipe}.
+# Walking job->recipe alone cannot see a deleted job (measured: removing the whole
+# `lint tests` job left this file green while a workspace stopped being linted), so
+# the set itself is pinned here — adding, removing, or rebinding a job requires
+# editing this map deliberately.
+_EXPECTED_HOOK_JOBS: dict[str, dict[str, str]] = {
+    "pre-commit": {
+        "lint python": "ruff",
+        "move shims": "check",
+        "lint web": "oxlint",
+        "lint bootstrap installer": "oxlint",
+        "lint desktop app": "oxlint",
+        "lint tui": "oxlint",
+        "lint shared": "oxlint",
+        "lint tests": "oxlint",
+    },
+    "pre-push": {
+        "fast changed-files lint, typecheck, and guards": "pre-push",
+    },
+}
+
+
 def test_every_hook_job_calls_a_recipe_that_exists_in_the_justfile():
     """The lefthook <-> justfile tie: every job is `{just} <recipe> ...`, the recipe
     exists, and a recipe that requires arguments (`+files`) is handed the staged
-    files. A rename or typo in either file fails here, not on the next commit."""
+    files. A rename or typo in either file fails here, not on the next commit. The
+    job set itself is also pinned (_EXPECTED_HOOK_JOBS): a deleted or added job
+    fails here too, instead of silently changing what the hooks lint."""
     recipes = _justfile_recipes()
     assert recipes, "parsed no recipes from the justfile"
     for stage in ("pre-commit", "pre-push"):
         jobs = _hook_jobs(stage)
         assert jobs, f"lefthook.yml has no {stage} jobs"
+        expected = _EXPECTED_HOOK_JOBS[stage]
+        actual: dict[str, str] = {}
         for job in jobs:
             run = str(job["run"])
             tokens = run.split()
-            assert tokens[0] == "{just}", f"{stage}/{job['name']}: {run!r} does not call a just recipe"
+            name = str(job["name"])
+            assert tokens[0] == "{just}", f"{stage}/{name}: {run!r} does not call a just recipe"
+            assert name not in actual, f"{stage}: duplicate hook job {name!r} in lefthook.yml"
             recipe = tokens[1]
-            assert recipe in recipes, f"{stage}/{job['name']}: no {recipe!r} recipe in the justfile"
+            actual[name] = recipe
+            if name in expected:
+                assert recipe == expected[name], (
+                    f"{stage}/{name}: calls recipe {recipe!r}, expected {expected[name]!r}; "
+                    "update _EXPECTED_HOOK_JOBS if the rebinding is intended")
+            assert recipe in recipes, f"{stage}/{name}: no {recipe!r} recipe in the justfile"
             if any(param.startswith("+") for param in recipes[recipe]):
                 assert "{staged_files}" in tokens[2:], (
-                    f"{stage}/{job['name']}: {recipe} requires files, but {run!r} supplies none")
+                    f"{stage}/{name}: {recipe} requires files, but {run!r} supplies none")
+        missing = sorted(set(expected) - set(actual))
+        assert not missing, (
+            f"{stage}: hook job(s) {missing!r} disappeared from lefthook.yml; "
+            "update _EXPECTED_HOOK_JOBS if the removal is intended")
+        added = sorted(set(actual) - set(expected))
+        assert not added, (
+            f"{stage}: unexpected hook job(s) {added!r} appeared in lefthook.yml; "
+            "update _EXPECTED_HOOK_JOBS if the addition is intended")
 
 
 def test_failed_just_recipe_blocks_the_commit(checkout: Path, tmp_path: Path):
