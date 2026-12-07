@@ -150,3 +150,51 @@ async def test_discord_buttons_use_the_approvals_own_admin_scope(chat_type, clic
         # The settle's own in-lock check applies the same single scope.
         assert approval_mod.resolve_gateway_approval_card(
             "d", "once", entry.data["request_id"], actor_id=clicker, admin_ids=view.admin_user_ids, extra=extra) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("clicker", "allowed"), [
+    ("44", True),    # group-only admin: in group_allow_admin_from, NOT in allow_admin_from
+    ("22", False),   # DM-only admin: in allow_admin_from, NOT in group_allow_admin_from
+])
+async def test_discord_group_only_admin_answers_group_card_without_require_admin_gate(
+        clicker, allowed, monkeypatch):
+    """#151762 in the default configuration (``require_admin_for_exec_approval`` off): the
+    upstream pin above puts its group admin in BOTH admin lists, so it never isolates a
+    group-only admin through the real view. With no click gate, the approval's own chat
+    scope alone decides: the group admin settles, the DM-only admin is refused."""
+    from gateway.session_context import clear_session_vars, set_session_vars
+    from plugins.platforms.discord.adapter import DiscordAdapter
+    from tests.gateway.test_discord_exec_approval_content import _capture_channel
+    from approval import gate as approval_mod
+    from approval.gateway_wait import _ApprovalEntry
+
+    monkeypatch.setenv("DISCORD_ALLOW_ALL_USERS", "true")
+    write_approvers([])
+    tokens = set_session_vars(platform="discord", chat_type="group", user_id="11",
+                              user_name="Alice", session_key="d2")
+    try:
+        entry = _ApprovalEntry({"command": "rm -rf build"})
+    finally:
+        clear_session_vars(tokens)
+    approval_mod._gateway_queues.setdefault("d2", []).append(entry)
+    extra = {"allow_admin_from": ["22"], "group_allow_admin_from": ["44"]}
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="***", extra=extra))
+    sent = _capture_channel(adapter)
+    await adapter.send_exec_approval(chat_id="555", command="rm -rf build", session_key="d2",
+                                     request_id=entry.data["request_id"])
+    view = sent["view"]
+    assert view.require_admin is False and view.admin_user_ids == set()
+    view._finalize_embed = AsyncMock()
+    interaction = SimpleNamespace(
+        user=SimpleNamespace(id=int(clicker), display_name="X", roles=[]),
+        response=SimpleNamespace(send_message=AsyncMock(), edit_message=AsyncMock(), defer=AsyncMock()),
+        message=SimpleNamespace(embeds=[]), channel_id=555)
+
+    await view._resolve(interaction, "once", None, "platform.discord.approval.resolved_once")
+
+    assert entry.event.is_set() is allowed
+    if not allowed:
+        interaction.response.send_message.assert_awaited_once_with(
+            "Only Alice can answer this approval.", ephemeral=True)
+
