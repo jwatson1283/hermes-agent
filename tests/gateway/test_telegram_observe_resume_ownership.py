@@ -90,6 +90,21 @@ def test_observed_shared_group_session_still_resumes_for_every_member(db):
     assert asyncio.run(runner._resume_target_allowed(_observed_command_source(222), "shared_row")) is True
 
 
+def test_per_user_row_with_null_user_id_column_refuses_a_co_member(db):
+    """Residual of #151756: a per-user row whose ``user_id`` column is NULL but whose stored
+    origin names its owner is still that owner's row. An observe-mode (shared) caller must not
+    be waved through as \"shared\" merely because the column is empty; the owner herself fails
+    closed on the NULL column until a writer stores it."""
+    alice = SessionSource(platform=_observed_command_source(111).platform, chat_id="-100",
+                          chat_type="group", user_id="111", user_name="Alice")
+    seed_session(db, "alice_null_uid_row", "telegram", user_id=None, chat_id="-100",
+                 chat_type="group", session_key="agent:main:telegram:group:-100:111",
+                 origin_json=json.dumps(alice.to_dict()))
+    runner = _runner(db)
+    assert asyncio.run(runner._resume_target_allowed(_observed_command_source(222), "alice_null_uid_row")) is False
+    assert asyncio.run(runner._resume_target_allowed(_observed_command_source(111), "alice_null_uid_row")) is False
+
+
 def test_participant_less_row_still_fails_closed_for_a_per_user_caller(db):
     seed_session(db, "legacy_row", "telegram", user_id=None, chat_id="-100", chat_type="group",
                  session_key="agent:main:telegram:group:-100")

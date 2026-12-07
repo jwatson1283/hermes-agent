@@ -470,6 +470,11 @@ class GatewaySessionCommandsMixin:
             origin = {}
         if isinstance(origin, dict) and origin.get("shared_session"):
             return True
+        # A stored origin that names a participant is that participant's per-user row even when
+        # the user_id column is NULL (#151756 residual): only a participant-less origin is the
+        # legacy shared key, so the shared-caller shortcut below must not fire here.
+        if isinstance(origin, dict) and (origin.get("user_id") or origin.get("user_id_alt")):
+            return False
         return not row.get("user_id") and bool(getattr(source, "shared_session", False))
 
     def _resume_caller_is_admin(self, source: SessionSource) -> bool:
