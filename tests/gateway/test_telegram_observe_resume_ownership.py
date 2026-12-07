@@ -9,19 +9,20 @@ target's own key decides now; the shared group session itself still resumes for 
 import asyncio
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from gateway.config import GatewayConfig
+from gateway.config import GatewayConfig, Platform
+from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
-from gateway.session import SessionSource
+from gateway.session import SessionSource, build_session_key
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 from tests.gateway.test_telegram_group_gating import _bot_command_entity, _group_message, _make_adapter
 
 
-def _observed_command_source(from_user_id, text="/resume@hermes_bot abc"):
+def _observed_command_source(from_user_id, text="/resume@hermes_bot abc", thread_id=None):
     """The source the real adapter gives a ``/resume`` sent in an observed group."""
     adapter = _make_adapter(require_mention=True, allowed_chats=["-100"], group_allowed_chats=["-100"],
                             observe_unmentioned_group_messages=True)
@@ -29,7 +30,7 @@ def _observed_command_source(from_user_id, text="/resume@hermes_bot abc"):
     adapter.handle_message = AsyncMock(side_effect=seen.append)
     adapter._enqueue_text_event = seen.append
     adapter._ensure_forum_commands = AsyncMock()
-    msg = _group_message(text, from_user_id=from_user_id,
+    msg = _group_message(text, from_user_id=from_user_id, thread_id=thread_id,
                          entities=[_bot_command_entity(text, "/resume@hermes_bot")])
     asyncio.run(adapter._handle_command(SimpleNamespace(update_id=1, message=msg, effective_message=None), None))
     (event,) = seen
@@ -37,12 +38,12 @@ def _observed_command_source(from_user_id, text="/resume@hermes_bot abc"):
     return event.source
 
 
-def _runner(db=None):
+def _runner(db=None, *, thread_sessions_per_user=False):
     class _Runner(GatewayRunner):
         persistence = None  # the storage interface handle ``db``, set below
 
     runner = object.__new__(_Runner)
-    runner.config = GatewayConfig()
+    runner.config = GatewayConfig(thread_sessions_per_user=thread_sessions_per_user)
     runner.persistence = db
     runner._gateway_session_origin_for_id = lambda _sid: None
     runner._resume_caller_is_admin = lambda _source: False
@@ -125,3 +126,157 @@ def test_live_observe_session_stored_before_the_shared_flag_still_resumes_for_me
         assert asyncio.run(runner._resume_target_allowed(_observed_command_source(member), "legacy_live")) is True
     per_user = SessionSource(platform=legacy.platform, chat_id="-100", chat_type="group", user_id="222")
     assert asyncio.run(runner._resume_target_allowed(per_user, "legacy_live")) is False
+
+
+# ---------------------------------------------------------------------------
+# Handler-level matrix: the /resume command itself, not just the guard
+# predicate. A denial must leave the caller's active session untouched —
+# ``switch_session`` is the handler's only route mutation, so the mock's
+# call log is the assertion that matters alongside the reply text.
+# ---------------------------------------------------------------------------
+
+_NAMES = {"111": "Alice", "222": "Bob", "333": "Admin"}
+
+
+def _seed_per_user_row(db, sid, title, user_id, *, thread_id="", null_user_id_column=False,
+                       thread_sessions_per_user=False):
+    """A titled per-user group row for ``user_id`` in chat ``-100``; returns its owner source."""
+    owner = SessionSource(platform=Platform.TELEGRAM, chat_id="-100", chat_type="group",
+                          user_id=user_id, user_name=_NAMES.get(user_id, user_id), thread_id=thread_id)
+    fields = {"thread_id": thread_id} if thread_id else {}
+    seed_session(db, sid, "telegram", title=title,
+                 user_id=None if null_user_id_column else user_id, chat_id="-100", chat_type="group",
+                 session_key=build_session_key(owner, thread_sessions_per_user=thread_sessions_per_user),
+                 origin_json=json.dumps(owner.to_dict()), **fields)
+    return owner
+
+
+def _dm_source(user_id):
+    return SessionSource(platform=Platform.TELEGRAM, chat_id=user_id, chat_type="dm",
+                         user_id=user_id, user_name=_NAMES.get(user_id, user_id))
+
+
+def _handler_runner(db, entry_source, *, admin_ids=(), thread_sessions_per_user=False):
+    """A ``GatewayRunner`` wired for ``_handle_resume_command`` against ``db``.
+
+    The session store is a mock whose ``switch_session`` call log proves whether
+    a resume actually switched the active session; ``entry_source`` only seeds
+    the current entry's session key. The admin predicate is stubbed by user id,
+    as in ``test_resume_command`` — real policy resolution is covered by
+    ``test_slash_access_dispatch``."""
+    runner = object.__new__(GatewayRunner)
+    runner.adapters = {}
+    runner.config = SimpleNamespace(platforms={}, group_sessions_per_user=True,
+                                    thread_sessions_per_user=thread_sessions_per_user)
+    runner._voice_mode = {}
+    runner._running_agents = {}
+    runner._is_user_authorized = lambda _source: True
+    entry = MagicMock(session_id="current_session", session_key=build_session_key(entry_source))
+    runner.session_store = MagicMock()
+    runner.session_store.persistence = db  # what ``runner.persistence`` borrows
+    runner._async_session_store = SimpleNamespace(
+        _store=runner.session_store, get_or_create_session=AsyncMock(return_value=entry),
+        load_transcript=AsyncMock(return_value=[]), switch_session=AsyncMock(return_value=entry),
+        set_model_override=AsyncMock())
+    runner._gateway_session_origin_for_id = lambda _sid: None  # seeded rows take the persisted path
+    runner._resume_caller_is_admin = lambda src: getattr(src, "user_id", None) in admin_ids
+    return runner
+
+
+def _resume(runner, source, text):
+    return asyncio.run(runner._handle_resume_command(MessageEvent(text=text, source=source)))
+
+
+def _assert_blocked(runner, reply, title):
+    assert "blocked" in reply and title in reply
+    runner.async_session_store.switch_session.assert_not_awaited()
+
+
+def _assert_switched(runner, reply, title, target_id):
+    assert "Resumed" in reply and title in reply
+    runner.async_session_store.switch_session.assert_awaited_once()
+    assert runner.async_session_store.switch_session.await_args.args[1] == target_id
+    runner.async_session_store.switch_session.reset_mock()
+
+
+def test_observed_group_each_member_resumes_only_their_own_row_through_handler(db):
+    """Two members, two distinct per-user rows in one observed group: each member's
+    ``/resume <title>`` switches only to their own row; the co-member's title is
+    blocked and the active session is never switched."""
+    _seed_per_user_row(db, "alice_row", "Alice Work", "111")
+    _seed_per_user_row(db, "bob_row", "Bob Work", "222")
+    alice, bob = _observed_command_source(111), _observed_command_source(222)
+    runner = _handler_runner(db, bob)
+
+    _assert_blocked(runner, _resume(runner, bob, "/resume Alice Work"), "Alice Work")
+    _assert_switched(runner, _resume(runner, bob, "/resume Bob Work"), "Bob Work", "bob_row")
+    _assert_blocked(runner, _resume(runner, alice, "/resume Bob Work"), "Bob Work")
+    _assert_switched(runner, _resume(runner, alice, "/resume Alice Work"), "Alice Work", "alice_row")
+
+
+def test_observed_group_null_user_id_column_row_refuses_co_member_through_handler(db):
+    """Handler-level pin of the #151756 residual: Alice's row names her in its stored
+    origin but its ``user_id`` column is NULL. Bob's observed command must be blocked
+    without switching (pre-fix, the shared-caller shortcut waved him through)."""
+    _seed_per_user_row(db, "alice_null_row", "Alice Null Work", "111", null_user_id_column=True)
+    runner = _handler_runner(db, _observed_command_source(222))
+    _assert_blocked(runner, _resume(runner, _observed_command_source(222), "/resume Alice Null Work"),
+                    "Alice Null Work")
+
+
+def test_dm_resume_is_scoped_to_the_dm_owner(db):
+    """DM control: Alice resumes her own DM row; Bob, from his own DM, cannot — a
+    title from another DM is another origin, blocked without switching."""
+    alice_dm, bob_dm = _dm_source("111"), _dm_source("222")
+    seed_session(db, "alice_dm_row", "telegram", title="Alice DM Work", user_id="111",
+                 chat_id="111", chat_type="dm", session_key=build_session_key(alice_dm),
+                 origin_json=json.dumps(alice_dm.to_dict()))
+    guard = _runner(db)
+    assert asyncio.run(guard._resume_target_allowed(alice_dm, "alice_dm_row")) is True
+    assert asyncio.run(guard._resume_target_allowed(bob_dm, "alice_dm_row")) is False
+
+    runner = _handler_runner(db, bob_dm)
+    _assert_blocked(runner, _resume(runner, bob_dm, "/resume Alice DM Work"), "Alice DM Work")
+    _assert_switched(runner, _resume(runner, alice_dm, "/resume Alice DM Work"), "Alice DM Work",
+                     "alice_dm_row")
+
+
+def test_thread_scoped_resume_in_observed_group(db):
+    """Thread matrix under ``thread_sessions_per_user``: a forum thread is a different
+    session, so ownership is same-thread AND same-user — for persisted rows and live
+    origins alike. Under the default config threads are shared by design, pinned last."""
+    owner = _seed_per_user_row(db, "alice_thread_row", "Alice Thread Work", "111",
+                               thread_id="42", thread_sessions_per_user=True)
+    alice_42 = _observed_command_source(111, thread_id=42)
+    bob_42 = _observed_command_source(222, thread_id=42)
+    alice_43 = _observed_command_source(111, thread_id=43)
+    alice_root = _observed_command_source(111)
+
+    runner = _runner(db, thread_sessions_per_user=True)
+    assert asyncio.run(runner._resume_target_allowed(alice_42, "alice_thread_row")) is True
+    assert asyncio.run(runner._resume_target_allowed(bob_42, "alice_thread_row")) is False
+    assert asyncio.run(runner._resume_target_allowed(alice_43, "alice_thread_row")) is False
+    assert asyncio.run(runner._resume_target_allowed(alice_root, "alice_thread_row")) is False
+    # Live-origin path agrees with the persisted-row path.
+    runner._gateway_session_origin_for_id = lambda _sid: owner
+    assert asyncio.run(runner._resume_target_allowed(alice_42, "alice_thread_row")) is True
+    assert asyncio.run(runner._resume_target_allowed(bob_42, "alice_thread_row")) is False
+    assert asyncio.run(runner._resume_target_allowed(alice_43, "alice_thread_row")) is False
+
+    # Default config (``thread_sessions_per_user=False``): the thread key is shared,
+    # so a co-member in the SAME thread still proves the row — by design, not by the bug.
+    assert asyncio.run(_runner(db)._resume_target_allowed(bob_42, "alice_thread_row")) is True
+
+
+def test_admin_all_flag_is_what_unlocks_cross_user_resume_in_observed_group(db):
+    """Admin control: ``--all`` is the explicit cross-origin intent. An explicitly
+    configured admin (333) is still blocked on a plain ``/resume`` of Alice's row and
+    a non-admin gains nothing from ``--all``; only admin + ``--all`` switches."""
+    _seed_per_user_row(db, "alice_row", "Alice Work", "111")
+    admin = _observed_command_source(333)
+    runner = _handler_runner(db, admin, admin_ids={"333"})
+
+    _assert_blocked(runner, _resume(runner, admin, "/resume Alice Work"), "Alice Work")
+    _assert_blocked(runner, _resume(runner, _observed_command_source(222), "/resume --all Alice Work"),
+                    "Alice Work")
+    _assert_switched(runner, _resume(runner, admin, "/resume --all Alice Work"), "Alice Work", "alice_row")
