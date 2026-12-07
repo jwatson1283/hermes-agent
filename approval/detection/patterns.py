@@ -506,11 +506,6 @@ DANGEROUS_PATTERNS = [
      # spellings the two patterns above catch — without this rule they run with no approval prompt at all.
      # Port of openai/codex#33464 ("recognize force options when they follow operands").
      "recursive delete (flags after operands)"),
-    # A glob makes the operand set unknowable without expanding it (`rm *.log`, `rm -f !(*.keep)`).
-    # Anchored at command position so `grep -r 'rm *.log' .` stays data; quote-masked in
-    # _QUOTE_MASKED_DANGEROUS_DESCRIPTIONS so quoted prose (`git commit -m "..."`) stays quiet.
-    (_CMDPOS + r'rm(?:\.exe)?\s+(?:(?:-[^\s"\';|&<>]+)\s+)*'
-              r'(?=[^\s"\';|&<>]*[*?\[\]])[^\s"\';|&<>-]', "delete with a glob"),
 
     # Windows cmd/powershell destructive built-ins: gate only when executed through the shell so
     # prose/filenames containing "del"/"rd" do not trip.
@@ -879,7 +874,6 @@ DANGEROUS_PATTERNS_COMPILED = [
 _QUOTE_MASKED_DANGEROUS_DESCRIPTIONS = frozenset({
     "find dynamic shell word may expand to destructive flag",
     "dynamic shell word may expand to arbitrary program execution flag", _DOWNLOAD_THEN_RUN_DESCRIPTION,
-    "delete with a glob",
 })
 # A quoted `| ri -r` is prose (`Write-Host "run gci | ri -r"`), unless an unquoted launcher runs the
 # quoted text as a script: `ssh host "gci | ri -r"`, `cmd /c "..."`, `iex "..."`, `echo "..." | pwsh -`.
@@ -1794,12 +1788,45 @@ def _quoted_text_is_executed(variant: str, pattern_re: "re.Pattern[str] | _PipeR
     return False
 
 
-def _rm_operands(command: str, pos: int) -> list[str]:
+# Same spelling the shared normalizer uses, so `$IFSX` / `${IFSX}` are not mistaken for the
+# separator: a bare `\$IFS` would eat the prefix of an unrelated variable name.
+_IFS_SPELLING_RE = re.compile(r"\$\{IFS\b[^}]*\}|\$IFS\b")
+
+
+def _glob_word_end(command: str, end: int) -> int:
+    """Extend an operand span past a `)` that closed a nested `$((...))`.
+
+    `_read_shell_word` ends a word at the first unquoted `)`, so for `rm $((1+2))*` it returns
+    `$((1+2)` and the trailing `)*` — the part that actually globs — sits outside the span. Walk on
+    until a real word boundary (whitespace, a control operator, a comment) so the glob is seen.
+    Only used for the glob test: `..` and operand counting must keep the reader's own boundaries."""
+    while end < len(command) and command[end] not in " \t\r\n;|&<>#":
+        end += 1
+    return end
+
+
+def _unquoted_glob(command: str, start: int, end: int) -> bool:
+    """Whether one operand word carries a glob metacharacter outside quotes.
+
+    `_read_shell_word` already knows where the word is; this walks its span with the same
+    quote/escape state machine, so `rm "*.log"` (literal filename, one operand) stays quiet while
+    `rm *.log` gates. An escaped glob (`rm \\*.log`) also gates: the shell hands `rm` a literal,
+    but reading a backslash escape as an escape is the fail-safe direction, and the module
+    docstring pins that over-gate rather than trading it for a blind spot."""
+    for kind, i, j, quote in _scan_shell(command, start, end, subst="u", brace=True):
+        char = command[j - 1] if kind == "esc" else command[i]
+        if kind in ("char", "esc") and char in "*?[" and (kind == "esc" or quote is None):
+            return True
+    return False
+
+
+def _rm_operands(command: str, pos: int) -> list[tuple[str, int, int]]:
     """Operands of one simple `rm`, honouring quotes, `\\ `, `--`, flags and redirections.
 
     A regex cannot see any of those: `rm a.txt\\ b.txt` is ONE operand, `rm notes.txt # cleanup`
     has a trailing comment, and `rm out1 out2 >/dev/null 2>&1` has a redirection target that is
-    not an operand. `_read_shell_word` already encodes exactly those boundaries."""
+    not an operand. `_read_shell_word` already encodes exactly those boundaries. Each operand
+    carries its own span so the caller can re-read the word a second time without guessing."""
     operands, flags_done = [], False
     while pos < len(command):
         redirect = _SHELL_REDIRECTION_RE.match(command, _skip_shell_whitespace(command, pos))
@@ -1817,20 +1844,39 @@ def _rm_operands(command: str, pos: int) -> list[str]:
             continue
         if not flags_done and word.startswith("-") and len(word) > 1:
             continue
-        operands.append(word)
+        operands.append((word, start, end))
     return operands
 
 
 def _rm_operand_finding(command: str) -> str | None:
-    """`..` traversal or multiple operands on a non-recursive `rm` — the shapes the regex table
-    cannot count without inventing operands out of escapes, comments and redirections."""
+    """Glob, `..` traversal or multiple operands on an `rm` — the shapes a command-position regex
+    cannot decide without expanding the line or inventing operands out of escapes, comments and
+    redirections.
+
+    Deliberately keyed on the operand walk rather than DANGEROUS_PATTERNS: this walk peels command
+    prefixes (`FOO=1`, `sudo -u root`, `nice -n 10`, `timeout 30`, `command`, `env -i`), which a
+    rule anchored at command position never sees. The caller passes every shell reading of the line
+    (raw, ANSI-C-expanded) because this walk reads source bytes: a `$'..'` spelling only becomes
+    traversal once the shell has decoded it."""
     # Inert heredoc bodies are prose: `cat <<'EOF' rm is documentation EOF` must stay quiet.
     scan = mask_heredoc_bodies_for_shell_scan(command, code_consumers=True)
+    # IFS defaults to whitespace, so `${IFS}` is a word separator: `rm${IFS}../x` is `rm ../x` and
+    # `rm a.txt${IFS}b.txt` is two operands. Blank it before the walk so the spans stay word-true.
+    scan = _IFS_SPELLING_RE.sub(" ", scan)
     for _, end, word in _iter_shell_command_word_spans(scan):
-        if os.path.basename(_deobfuscate_shell_word_for_detection(word)).lower() != "rm":
+        if os.path.basename(_deobfuscate_shell_word_for_detection(word)).lower().removesuffix(".exe") != "rm":
             continue
         operands = _rm_operands(scan, end)
-        if any(seg == ".." for op in operands for seg in re.split(r"[/\\]", op.strip("\"'"))):
+        # Only the FIRST operand: `rm *.log notes.txt` must keep reporting the glob (glob outranks
+        # the multi-operand key), while `rm notes.txt *.log` stays "delete of multiple paths".
+        if any(_unquoted_glob(scan, start, _glob_word_end(scan, stop)) for _, start, stop in operands[:1]):
+            return "delete with a glob"
+        # OR two readings of the same operand: the literal one keeps a Windows separator
+        # (`rm ..\secret.txt` is traversal), the deobfuscated one resolves escapes
+        # (`rm \.\./secret.txt` is too). Substituting one for the other loses a pinned case.
+        if any(seg == ".." for op, _, _ in operands
+               for reading in (op.strip("\"'"), _deobfuscate_shell_word_for_detection(op).strip("\"'"))
+               for seg in re.split(r"[/\\]", reading)):
             return "delete outside the working directory through .."
         if len(operands) > 1:
             return "delete of multiple paths"
@@ -1887,8 +1933,14 @@ def _iter_dangerous_descriptions(command: str, only: frozenset[str] | None = Non
     for description, _ in _execution_flag_findings(normalized):
         yield description
     _parser_budget.charge(len(command))
-    if (found := _rm_operand_finding(command)) is not None:
-        yield found
+    # The operand walk reads source bytes; the shell reads the decoded line. Run it over every
+    # reading a shell would produce before `rm` sees an argv — raw and ANSI-C-expanded — so
+    # `rm $'\x2e\x2e/secret.txt'` cannot hide traversal behind an escape. `${IFS}` is blanked inside
+    # the pass; the regex rules above already see it via _normalize_command_for_detection.
+    for text in dict.fromkeys((command, expand_ansi_c_quotes(command))):
+        if (found := _rm_operand_finding(text)) is not None:
+            yield found
+            break
     if _is_shell_token_spliced_gateway_lifecycle(command):
         yield _GATEWAY_LIFECYCLE_SPLICE_DESCRIPTION
     if _HIDDEN_VARIATION_SELECTOR_RE.search(command):
