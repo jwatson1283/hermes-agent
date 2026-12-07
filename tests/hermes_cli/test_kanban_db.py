@@ -562,6 +562,19 @@ def test_infrastructure_spawn_refusal_never_charges_the_card(
     failure on the same card still counts."""
     from gateway import systemd_scope
 
+    # ``restart_safe_gateway_child_argv`` short-circuits to ``in_process`` off
+    # Linux (``systemd_scope._IS_LINUX``, the FIRST gate, before the supervised
+    # and availability probes below) — #70716. Without patching it, this test
+    # silently exercised that passthrough on macOS/Windows: the boundary call
+    # returned the command unchanged, the stub fell through to its
+    # ``AssertionError("unreachable")``, and the dispatcher charged the card
+    # as an ordinary spawn failure, tripping ``auto_blocked`` at tick 2.
+    # Measured red on Darwin before this patch; the boundary then raises
+    # ``RestartSafeScopeUnavailable`` exactly as on a Linux host (the patch is
+    # a no-op there). This is the same simulation the cron restart-safe tests
+    # gate with ``platforms("linux")``; patching keeps the accounting contract
+    # covered on every host instead of skipped off Linux.
+    monkeypatch.setattr(systemd_scope, "_IS_LINUX", True)
     monkeypatch.setattr(systemd_scope, "_is_supervised_gateway_process", lambda: True)
     monkeypatch.setenv("INVOCATION_ID", "managed-gateway")
     monkeypatch.setattr(systemd_scope, "_systemd_run_user_scope_available", lambda: False)

@@ -56,7 +56,12 @@ def check_respawn_guard(
     ``"rate_limit_cooldown"`` (latest run ``rate_limited`` within the cooldown;
     checked BEFORE ``blocker_auth`` because the run's own recorded error is
     quota-flavored and would otherwise park the task forever — that path never
-    increments ``consecutive_failures``), ``"blocker_auth"`` (the evidence
+    increments ``consecutive_failures``), ``"infrastructure_cooldown"`` again
+    for a latest ``owner_refused`` run (the gateway owner retained the attempt
+    as ``unknown`` after losing its managed worker, #151761 — same cooldown
+    spacing, never counted, and the stamped text never reaches
+    ``blocker_auth``; with the cooldown knob at 0 it respawns immediately),
+    ``"blocker_auth"`` (the evidence
     picked by ``_blocker_evidence`` matches a quota/auth pattern while the
     task's ``last_failure_error`` stamp still stands — ``unblock_task``,
     ``complete_task`` or ``assign_task`` to a different profile NULLs the stamp, and a cleared

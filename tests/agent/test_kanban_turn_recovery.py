@@ -35,7 +35,7 @@ from agent.kanban_turn_recovery import (
     should_recover_turn,
     worker_claim_is_live,
 )
-from hermes_cli.kanban_db import KANBAN_RATE_LIMIT_EXIT_CODE
+from hermes_cli.kanban_db import KANBAN_OWNER_REFUSED_EXIT_CODE, KANBAN_RATE_LIMIT_EXIT_CODE
 
 KANBAN_ENV = (
     "HERMES_KANBAN_TASK",
@@ -621,6 +621,54 @@ def test_worker_client_reports_the_owner_exit_and_reply(owner_worker, monkeypatc
     assert submitted == ["kanban.run"]  # the client never re-enters the model itself
     assert "API call failed" in out
     assert f"{KANBAN_WORKER_EXIT_TRAILER}{KANBAN_RATE_LIMIT_EXIT_CODE}" in err
+
+
+def test_client_main_returns_owner_refused_and_writes_the_trailer(monkeypatch, capsys):
+    """The client -> trailer seam for exit 76 (#151761 follow-up).
+
+    The crash-accounting tests call ``kwc._exit_code`` directly and their
+    end-to-end field test hand-writes the trailer line; neither proves
+    ``main()`` returns 76 *and* leaves ``[kanban-worker-exit] rc=76`` in
+    stderr, which is the only thing the dead-worker sweep reads. This runs
+    the real ``main()`` against a stubbed owner (the 75 analogue above).
+    ``connect_gateway`` is imported inside ``run()``, so it is patched on
+    ``hermes_cli.gateway_client``, not on the client module."""
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from hermes_cli import gateway_client, kanban_worker_client
+    from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
+
+    class _Owner:
+        def __init__(self) -> None:
+            self.events: asyncio.Queue = asyncio.Queue()
+
+        async def rpc(self, method, **params):
+            assert method == "kanban.run", method
+            return {"session_id": "s1", "receipt": {"status": "unknown", "admission_id": "a1"}}
+
+    owner = _Owner()
+
+    @asynccontextmanager
+    async def _connect():
+        yield owner
+
+    monkeypatch.setattr(gateway_client, "connect_gateway", _connect)
+    for key, value in (
+        ("HERMES_KANBAN_BOARD", "default"),
+        ("HERMES_KANBAN_TASK", "t_seam"),
+        ("HERMES_KANBAN_RUN_ID", "7"),
+        ("HERMES_KANBAN_CLAIM_LOCK", "host:owner"),
+        ("HERMES_KANBAN_DB", "/nonexistent/board.db"),
+    ):
+        monkeypatch.setenv(key, value)
+    capsys.readouterr()
+
+    rc = kanban_worker_client.main()
+    out, err = capsys.readouterr()
+
+    assert rc == KANBAN_OWNER_REFUSED_EXIT_CODE == 76, (rc, out, err)
+    assert f"{KANBAN_WORKER_EXIT_TRAILER}{KANBAN_OWNER_REFUSED_EXIT_CODE}" in err, err
 
 
 @pytest.mark.asyncio
