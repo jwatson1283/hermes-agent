@@ -52,6 +52,25 @@ fix:
     scripts/hermes-python -m scripts.code_health.ruff_runner check --config ruff.toml --fix .
     pnpm -r fix
 
+# `just check` runs the same Python guards and accepts narrowing flags (`--only health`); JS lint is per-workspace oxlint
+# Run every lint check CI runs: Python guards and ruff, then oxlint in every JS workspace
+[group('check')]
+lint:
+    scripts/hermes-python scripts/check
+    pnpm -r lint
+
+# The write pass `just fix` already runs; every workspace `fix` is oxlint --fix, plus oxfmt in desktop and ui-tui
+# Apply every autofix and formatter: ruff --fix, then each JS workspace's `fix`
+[group('check')]
+format: fix
+
+# There is no Python typechecker configured, so this is JS/TS only (needs `just docs-install` for the website); tests and lint are `just check-js` / `just test-js`
+# Typecheck every JS/TS workspace and the docs site
+[group('check')]
+typecheck:
+    pnpm -r typecheck
+    npm run typecheck --prefix website
+
 # Run every JS workspace check
 [group('check')]
 check-js:
@@ -134,6 +153,11 @@ desktop:
 [group('dev')]
 desktop-build:
     pnpm --dir apps/desktop run build
+
+# The two builds CI runs as separate recipes, in one command; needs `just js-install` and `just docs-install` first
+# Build the desktop app and the docs site
+[group('dev')]
+build: desktop-build docs-build
 
 # Start the TUI in watch mode
 [group('dev')]
