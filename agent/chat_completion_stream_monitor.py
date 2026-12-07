@@ -22,6 +22,32 @@ logger = logging.getLogger(__name__)
 _STALE_ABANDON_KILLS = 3
 
 
+def resolve_first_byte_timeout(agent) -> float:
+    """Pre-first-byte deadline in seconds (``inf`` = no separate deadline).
+
+    ``HERMES_FIRST_BYTE_TIMEOUT`` (default 300 s; 0 disables). A provider that accepts
+    the request and never sends a body otherwise waits out the whole stale budget —
+    up to the 600 s reasoning floors — while backoff activity touches make the caller
+    look healthy (#151943). This bounds only the wait for the FIRST chunk/event; once
+    bytes flow the stale detector owns the silence budget as before. The model's
+    reasoning floor is the minimum: deep-think models legitimately emit nothing for
+    minutes before the first token. Callers skip this for local endpoints (prefill
+    legitimately takes minutes) and for an explicitly configured stale timeout."""
+    from utils import env_float
+
+    raw = env_float("HERMES_FIRST_BYTE_TIMEOUT", 300.0)
+    if raw <= 0:
+        return float("inf")
+    floor = 0.0
+    try:
+        from agent.reasoning_timeouts import get_reasoning_stale_timeout_floor
+
+        floor = get_reasoning_stale_timeout_floor(getattr(agent, "model", None)) or 0.0
+    except Exception:
+        floor = 0.0
+    return max(float(raw), float(floor))
+
+
 class StreamingWaitMonitor:
     # Stale-kill bookkeeping: consecutive kills of the SAME dispatched attempt, and the error
     # that ends a call whose worker those kills could not unwind.
@@ -267,6 +293,19 @@ class StreamingWaitMonitor:
             wait_notice=wn.WaitNoticeState(),
         )
         _is_local_base = is_local_server(self.agent.base_url, self.agent.provider)
+        # First-byte deadline: before the first chunk the caller may wait at most the
+        # first-byte budget even when the stale budget is longer (#151943). Skipped for
+        # local endpoints (prefill) and when the operator explicitly configured the
+        # stale timeout — that choice already prices the wait.
+        _first_byte = resolve_first_byte_timeout(self.agent)
+        _stale_explicit = False
+        _explicit_fn = getattr(self.agent, "_stale_timeout_is_explicit", None) or getattr(
+            self, "_stream_stale_timeout_is_explicit", None)
+        if callable(_explicit_fn):
+            with contextlib.suppress(Exception):
+                _stale_explicit = bool(_explicit_fn())
+        if _stale_explicit:
+            _first_byte = float("inf")
         # Only a server on this machine sleeps with it; a remote one kept working (or died).
         sleep_watch = (SleepWatch(interval=0.3) if self.agent.base_url
                        and is_loopback_host(urlsplit(self.agent.base_url).hostname) else None)
@@ -291,7 +330,18 @@ class StreamingWaitMonitor:
                 self._mon.last_heartbeat = _hb_now
                 self._heartbeat(int(_hb_now - self.last_chunk_time["t"]))
             _stale_elapsed = time.time() - self.last_chunk_time["t"]
-            if _stale_elapsed > self._stream_stale_timeout:
+            _stale_limit = self._stream_stale_timeout
+            # An infinite stale budget is a deliberate unbounded wait (MoA): the
+            # first-byte default must not silently tighten it, finite budgets only.
+            if (
+                not _is_local_base
+                and _first_byte != float("inf")
+                and _stale_limit != float("inf")
+            ):
+                _diag = getattr(getattr(self, "clients", None), "diag", None)
+                if not (isinstance(_diag, dict) and _diag.get("first_chunk_at")):
+                    _stale_limit = min(_stale_limit, _first_byte)
+            if _stale_elapsed > _stale_limit:
                 self._mon.wait_notice_started_ts = None  # Reconnect status has its own owner.
                 self._mon.wait_notice.reset()
                 self._kill_stale_stream(_stale_elapsed)

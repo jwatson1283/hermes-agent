@@ -180,6 +180,48 @@ def _single_query_exit_code(result, *, credentials_rate_limited: bool = False,
     )
 
 
+def _record_kanban_quota_result(result, exit_code) -> None:
+    """Append the quota window to the board as a ``worker_result`` event (spawned path).
+
+    The managed gateway worker records the same event from ``session_kanban``; a spawned
+    CLI worker otherwise leaves only exit code 75 behind, and the dispatcher would
+    respawn against the same daily window every fixed cooldown instead of holding the
+    card until the declared limit lifts (#151943). Never raises: quota bookkeeping must
+    not become the reason a worker exits wrong."""
+    try:
+        if exit_code != 75 or not isinstance(result, dict):
+            return
+        payload = {}
+        for key in ("failure_reason", "failure_resets_at", "quota_retry_after_seconds"):
+            if result.get(key) is not None:
+                payload[key] = result[key]
+        if result.get("quota_exhausted"):
+            payload["quota_exhausted"] = True
+        if not payload:
+            return
+        from agent.kanban_turn_recovery import kanban_task_id
+        task_id = kanban_task_id()
+        db_path = os.environ.get("HERMES_KANBAN_DB")
+        if not task_id or not db_path:
+            return
+        from pathlib import Path as _Path
+
+        from hermes_cli.kanban_db_connect import connect_closing
+        from hermes_cli import kanban_db as _kb
+
+        payload.update({
+            "pid": os.getpid(),
+            "claim_lock": os.environ.get("HERMES_KANBAN_CLAIM_LOCK", ""),
+            "exit_code": exit_code,
+        })
+        run_id_env = os.environ.get("HERMES_KANBAN_RUN_ID")
+        run_id = int(run_id_env) if run_id_env and run_id_env.isdigit() else None
+        with connect_closing(_Path(db_path)) as conn, _kb.write_txn(conn):
+            _kb._append_event(conn, task_id, "worker_result", payload, run_id=run_id)
+    except Exception:
+        logger.debug("kanban quota result record failed", exc_info=True)
+
+
 def _run_quiet_single_query(cli, effective_query, emitter=None):
     """Quiet (-Q) one-shot turn: run, print the response (stderr for errors/session_id), then sys.exit with the automation exit code.
     With a ``StreamJsonEmitter`` the final answer and the exit line become the terminal ``result`` JSONL record instead.
@@ -302,6 +344,7 @@ def _run_quiet_single_query(cli, effective_query, emitter=None):
     # that reads as a protocol violation. Computed BEFORE goal continuation — the
     # post-recovery disposition must be authoritative for the rest of the driver.
     _exit_code = _single_query_exit_code(result)
+    _record_kanban_quota_result(result, _exit_code)
 
     # Kanban goal_mode: keep working in THIS session until a judge agrees the card is
     # done, the worker terminates it, or the turn budget runs out (sticky block).
@@ -586,9 +629,11 @@ def _run_single_query_mode(cli, query, image, quiet, oneshot, stream_json: bool 
         cli._print_exit_summary(clear_screen=False)
         # Same exit contract as `-Q`: scripts and the Kanban dispatcher read the outcome from
         # the exit code. This path used to fall through to an implicit 0 for every outcome.
-        exit_single_query(_single_query_exit_code(
+        _exit_code = _single_query_exit_code(
             cli._last_turn_result,
             credentials_rate_limited=getattr(cli, "_credentials_rate_limited", False),
-            credentials_terminal=getattr(cli, "_credentials_terminal", False)))
+            credentials_terminal=getattr(cli, "_credentials_terminal", False))
+        _record_kanban_quota_result(cli._last_turn_result, _exit_code)
+        exit_single_query(_exit_code)
     finally:
         _finalize_single_query(cli)

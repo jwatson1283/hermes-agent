@@ -57,6 +57,11 @@ def ladder_eligible(agent: Any, classified: Any) -> bool:
     the user yet (delivered text is never replayed by this path)."""
     if auto_recovery_cycles(agent) <= 0 or classified.reason not in TRANSIENT_REASONS:
         return False
+    # A quota wall is not a transient transport outage: parking it in ladder slices is
+    # the stall a daily-cap 429 must not become — the caller (kanban respawn guard, or
+    # the user) owns that window (#151943).
+    if (getattr(classified, "error_context", None) or {}).get("quota_exhausted"):
+        return False
     streamed = getattr(agent, "_current_streamed_assistant_text", "") or ""
     return not agent._has_content_after_think_block(streamed)
 

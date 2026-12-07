@@ -637,6 +637,10 @@ def progress_beacon(
 def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str]:
     """Terminate workers whose per-task ``max_runtime_seconds`` has elapsed.
 
+    Rows with no explicit ``max_runtime_seconds`` fall back to the
+    ``kanban.dispatch_max_attempt_seconds`` default wall clock (#151943 B2), so no card
+    sits in ``running`` past it; a resolved limit of 0 disables the default.
+
     SIGTERM, short grace, then SIGKILL. Emits ``timed_out`` and restores the
     task's source phase so the next tick re-spawns the same kind of worker —
     unless the circuit breaker already gave up, leaving it blocked. Host-local
@@ -645,6 +649,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
     timed_out: list[str] = []
     now = int(time.time())
     host_prefix = _kb._host_prefix()
+    default_wall_clock = _kb._resolve_dispatch_max_attempt_seconds()
 
     rows = conn.execute(
         "SELECT t.id, t.worker_pid, t.worker_started_at, "
@@ -652,7 +657,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
         "       t.max_runtime_seconds, t.claim_lock "
         "FROM tasks t "
         "LEFT JOIN task_runs r ON r.id = t.current_run_id "
-        "WHERE t.status = 'running' AND t.max_runtime_seconds IS NOT NULL "
+        "WHERE t.status = 'running' "
         "  AND COALESCE(r.started_at, t.started_at) IS NOT NULL "
         "  AND t.worker_pid IS NOT NULL"
     ).fetchall()
@@ -666,8 +671,9 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
         # Runtime is per attempt: ``tasks.started_at`` records the FIRST start,
         # so retries must be measured from the active task_runs row.
         elapsed = now - (_kb._to_epoch(row["active_started_at"]) or now)  # unreadable clock: never kill
-        limit = int(row["max_runtime_seconds"])
-        if elapsed < limit:
+        limit, limit_source = _kb._dispatch_wall_clock_limit(
+            row["max_runtime_seconds"], default=default_wall_clock)
+        if limit <= 0 or elapsed < limit:
             continue
 
         pid = int(row["worker_pid"])
@@ -712,6 +718,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
                     "pid": pid,
                     "elapsed_seconds": int(elapsed),
                     "limit_seconds": limit,
+                    "limit_source": limit_source,
                     "sigkill": killed,
                     "retry_status": retry_status,
                 }
@@ -1233,6 +1240,29 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
             dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board)
             apply_attempt_note(conn, row["id"], pid, dead)
+            if dead.rate_limited:
+                # Carry the worker's declared quota window into the run metadata so the
+                # respawn guard can hold the card until the limit lifts instead of
+                # re-spawning every fixed cooldown (#151943). Advisory only: a missing
+                # or malformed event leaves the fixed cooldown in charge.
+                try:
+                    _wr = conn.execute(
+                        "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'worker_result' "
+                        "ORDER BY id DESC LIMIT 1",
+                        (row["id"],),
+                    ).fetchone()
+                    _wr_payload = _kb._json_dict(_wr[0]) if _wr else {}
+                    for _src, _dst in (
+                        ("quota_retry_after_seconds", "quota_retry_after_seconds"),
+                        ("failure_resets_at", "resets_at"),
+                    ):
+                        _val = _wr_payload.get(_src)
+                        if isinstance(_val, (int, float)) and not isinstance(_val, bool) and _val > 0:
+                            dead.event_payload[_dst] = float(_val)
+                    if _wr_payload.get("quota_exhausted"):
+                        dead.event_payload["quota_exhausted"] = True
+                except Exception:
+                    pass
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             dead.event_payload["retry_status"] = retry_status
             cur = conn.execute(

@@ -1229,6 +1229,21 @@ def _resolve_nonstream_watchdogs(agent, api_kwargs: dict) -> _NonStreamWatchdogs
     idle_explicit = env_float("HERMES_CODEX_EVENT_STALE_TIMEOUT_SECONDS", -1.0) != -1.0
     idle_timeout = env_float("HERMES_CODEX_EVENT_STALE_TIMEOUT_SECONDS", idle_default)
     progress_gated = codex and openai_codex_backend and codex_floor > 0 and not idle_explicit
+    # First-byte deadline (#151943): a non-streaming call has no bytes until the whole
+    # body lands, so the stale budget IS the first-byte wait. Cap it at the separate
+    # first-byte budget unless the operator explicitly configured the stale timeout;
+    # Codex keeps its own TTFB watchdog above, and local endpoints keep their ceiling.
+    # An infinite stale budget is a deliberate unbounded wait (MoA, local-implicit):
+    # the 300 s default must not silently tighten it.
+    if not codex and not local and stale_timeout != float("inf"):
+        _explicit_fn = getattr(agent, "_stale_timeout_is_explicit", None)
+        _stale_explicit = bool(_explicit_fn()) if callable(_explicit_fn) else False
+        if not _stale_explicit:
+            from agent.chat_completion_stream_monitor import resolve_first_byte_timeout
+
+            _fb = resolve_first_byte_timeout(agent)
+            if _fb != float("inf"):
+                stale_timeout = min(stale_timeout, _fb)
     return _NonStreamWatchdogs(stale_timeout=stale_timeout, codex=codex, est_tokens=est_tokens,
         ttfb_enabled=ttfb_enabled, ttfb_timeout=ttfb_timeout, idle_enabled=codex and idle_timeout > 0,
         idle_timeout=idle_timeout, idle_requires_progress=progress_gated,

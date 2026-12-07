@@ -22,7 +22,7 @@ from agent.turn_overflow import recover_from_overflow
 from agent.turn_failure_copy import _NONRETRYABLE_LABELS
 from agent.turn_recovery import (
     abort_turn_on_interrupt, compute_error_backoff, free_tier_cooldown_ends_turn,
-    interruptible_backoff_sleep, log_api_error_attempt,
+    interruptible_backoff_sleep, kanban_quota_cooldown_ends_turn, log_api_error_attempt,
     max_retries_exhausted_result, nonretryable_client_error_result, recover_after_classification,
     recover_before_classification, route_classified_error, settle_delivered_partial,
 )
@@ -383,6 +383,23 @@ def settle_unrecovered_error(
         logger.info("%sFree-tier cooldown outlasts the attended wait — ending retries after attempt %s",
                     agent.log_prefix, retry_count)
         retry_count = max_retries
+    # A kanban worker at a quota wall longer than one backoff slice parks through the
+    # dispatcher's rate-limited cooldown instead of waiting the window out in-turn
+    # (#151943); the declared window rides the terminal result so the respawn guard
+    # can hold the card until the limit actually lifts.
+    _quota_cooldown: Any = None
+    _quota_ends_turn = False
+    if is_rate_limited:
+        _quota_ends_turn, _quota_cooldown = kanban_quota_cooldown_ends_turn(agent, api_error, classified)
+        if retry_count >= max_retries:
+            _quota_ends_turn = False  # already ending; the stamp below still propagates
+    if _quota_ends_turn:
+        logger.info(
+            "%sKanban worker quota cooldown (%ss) outlasts one in-turn slice — ending retries "
+            "after attempt %s for the dispatcher's rate-limited requeue",
+            agent.log_prefix, _quota_cooldown, retry_count,
+        )
+        retry_count = max_retries
     if retry_count >= max_retries:
         # Before fallback, rebuild the primary client once per API call block for
         # transient transport errors (stale pool, TCP reset).
@@ -425,6 +442,7 @@ def settle_unrecovered_error(
             messages=messages, conversation_history=conversation_history,
             api_call_count=api_call_count, approx_tokens=approx_tokens, provider=_provider,
             base_url=_base, model=_model, delivered=_delivered,
+            quota_retry_after_seconds=_quota_cooldown, quota_exhausted=_quota_ends_turn,
         ))
 
     wait_time = compute_error_backoff(

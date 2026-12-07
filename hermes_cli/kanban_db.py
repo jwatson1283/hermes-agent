@@ -318,6 +318,43 @@ def _resolve_progress_stale_seconds() -> int:
     return DEFAULT_PROGRESS_STALE_SECONDS
 
 
+# Default wall clock per attempt (#151943 B2): a task with no explicit
+# ``max_runtime_seconds`` still gets a hard bound, so no card can sit in ``running``
+# forever behind a worker that beacons happily but never finishes. 0 disables the
+# default (explicit per-task limits still apply).
+DEFAULT_DISPATCH_MAX_ATTEMPT_SECONDS = 3600
+
+
+def _resolve_dispatch_max_attempt_seconds() -> int:
+    """``HERMES_KANBAN_DISPATCH_MAX_ATTEMPT_SECONDS`` env >
+    ``kanban.dispatch_max_attempt_seconds`` config >
+    :data:`DEFAULT_DISPATCH_MAX_ATTEMPT_SECONDS`. An explicit 0 disables the default."""
+    env = _env_int("HERMES_KANBAN_DISPATCH_MAX_ATTEMPT_SECONDS", -1, minimum=0)
+    if env >= 0:
+        return env
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        raw = ((load_config_readonly() or {}).get("kanban") or {}).get("dispatch_max_attempt_seconds")
+        if raw is not None:
+            return max(0, int(raw))
+    except Exception:
+        pass
+    return DEFAULT_DISPATCH_MAX_ATTEMPT_SECONDS
+
+
+def _dispatch_wall_clock_limit(row_max_runtime, default: Optional[int] = None) -> tuple[int, str]:
+    """Effective per-attempt wall clock: the task's explicit ``max_runtime_seconds``
+    when set, else the ``kanban.dispatch_max_attempt_seconds`` default (#151943 B2).
+    Returns ``(limit_seconds, source)``; 0 disables the default. ``default`` lets the
+    caller resolve the config once per sweep instead of per row."""
+    if row_max_runtime is not None:
+        return int(row_max_runtime), "task"
+    if default is not None:
+        return default, "dispatch_default"
+    return _resolve_dispatch_max_attempt_seconds(), "dispatch_default"
+
+
 def _bound_worker_info(conn: sqlite3.Connection, task_id: str, run_id: Optional[int]) -> Optional[dict]:
     """Latest ``worker_bound`` payload for a run: the interpreter that actually runs
     the turn (``{pid, claim_lock, started_at}`` fingerprint), or None for runs bound

@@ -329,6 +329,7 @@ def _run_worker_turns(agent, frame, history):
                                           **({'turn_author': author} if author is not None else {}))
     from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
     code, last_output = 1, ''
+    quota_payload: dict = {}
     try:
         result = _run_task_turns(agent, frame, history, context)
         code = turn_exit_code(result, kanban_worker=True)
@@ -337,12 +338,20 @@ def _run_worker_turns(agent, frame, history):
             # leaves a body the redactor no longer recognises.
             from hermes_cli import kanban_db as kb
             last_output = kb.redact_review_value(str(result.get('final_response') or ''))[-500:]
+            # The dispatcher's respawn guard reads the declared quota window from this
+            # event: without it the card re-spawns every fixed cooldown against the
+            # same daily wall (#151943).
+            for _key in ('failure_reason', 'failure_resets_at', 'quota_retry_after_seconds'):
+                if result.get(_key) is not None:
+                    quota_payload[_key] = result[_key]
+            if result.get('quota_exhausted'):
+                quota_payload['quota_exhausted'] = True
         return result
     except Exception as exc:
         code = turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc))
         raise
     finally:
-        _record_worker_result(context, code, last_output)
+        _record_worker_result(context, code, last_output, quota_payload)
 
 
 def record_start_failure(frame, exc):
@@ -355,18 +364,21 @@ def record_start_failure(frame, exc):
     _record_worker_result(context, turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc)), '')
 
 
-def _record_worker_result(context, code, last_output):
+def _record_worker_result(context, code, last_output, quota_payload=None):
     _TURNS_DONE.set()
     import os
     from hermes_cli.kanban_db_connect import connect_closing
     from hermes_cli import kanban_db as kb
+    payload = {'pid': os.getpid(), 'claim_lock': context['claim_lock'], 'exit_code': code,
+               'last_output': last_output}
+    if quota_payload:
+        payload.update(quota_payload)
     with connect_closing(Path(context['db'])) as conn, kb.write_txn(conn):
         if _bound_worker_matches(conn, context):
             # Closing a run clears its claim/PID and replaces metadata; keep the
             # result in the immutable attempt event stream instead.
             kb._append_event(conn, context['task_id'], 'worker_result',
-                {'pid': os.getpid(), 'claim_lock': context['claim_lock'], 'exit_code': code,
-                 'last_output': last_output}, run_id=context['run_id'])
+                payload, run_id=context['run_id'])
 
 
 def record_worker_loss(policy, reason, *, pid=None, bound=False):

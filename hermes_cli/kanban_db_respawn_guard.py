@@ -101,7 +101,19 @@ def check_respawn_guard(
             # the stamped rate-limit text doesn't re-trap the task.
             return None
         ended_at = _kb._to_epoch(latest_run["ended_at"])
-        if ended_at is not None and (now - ended_at) < rl_cooldown:
+        # A worker-recorded quota window outlasts the fixed cooldown: hold the card
+        # until the provider's declared limit lifts (capped at 7 days against a bogus
+        # header) instead of re-spawning into the same daily wall (#151943).
+        _meta = _kb._json_dict(latest_run["metadata"]) if latest_run["metadata"] else {}
+        _effective = float(rl_cooldown)
+        _quota_cap = 7 * 86400.0
+        _resets_at = _meta.get("resets_at")
+        if isinstance(_resets_at, (int, float)) and not isinstance(_resets_at, bool) and ended_at is not None:
+            _effective = max(_effective, min(float(_resets_at) - ended_at, _quota_cap))
+        _retry_after = _meta.get("quota_retry_after_seconds")
+        if isinstance(_retry_after, (int, float)) and not isinstance(_retry_after, bool):
+            _effective = max(_effective, min(float(_retry_after), _quota_cap))
+        if ended_at is not None and (now - ended_at) < _effective:
             return "rate_limit_cooldown"
         # Cooldown elapsed — return early so blocker_auth doesn't catch the
         # stamped rate-limit text; this path intentionally retries forever

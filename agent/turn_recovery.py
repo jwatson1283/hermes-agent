@@ -1152,6 +1152,11 @@ def nonretryable_client_error_result(
     if _keep_partial:
         result["partial"] = True
     _stamp_limit_reset(result, agent, api_error, classified)
+    if classified.reason in _LIMIT_REASONS:
+        if (cooldown := quota_cooldown_seconds(agent, api_error, classified)) is not None:
+            result["quota_retry_after_seconds"] = float(cooldown)
+        if (classified.error_context or {}).get("quota_exhausted"):
+            result["quota_exhausted"] = True
     if _welcome_hint and (_kind := _welcome_surface_kind(classified)):
         # The card form: the desktop renders the sign-in as a button, so no "To sign in" tail.
         _stamp_free_tier(result, _kind,
@@ -1170,6 +1175,7 @@ def max_retries_exhausted_result(
     error_msg: str, api_kwargs: Any, api_messages: Any, messages: list[dict[str, Any]],
     conversation_history: Any, api_call_count: int, approx_tokens: int, provider: Any,
     base_url: Any, model: Any, delivered: str = "",
+    quota_retry_after_seconds: Optional[float] = None, quota_exhausted: bool = False,
 ) -> dict[str, Any]:
     """Terminal path once retries, transport recovery and fallback all failed: flush the
     trace, emit the billing / rate-limit / generic status, print stream-drop or thinking-timeout
@@ -1302,6 +1308,13 @@ def max_retries_exhausted_result(
         result["final_response"] = _final_response
         result["partial"] = True
     _stamp_limit_reset(result, agent, api_error, classified)
+    # Quota-wall accounting for authority-owned workers: the dispatcher turns
+    # ``quota_retry_after_seconds`` into the run's requeue cooldown instead of
+    # respawning against the same daily window every fixed cooldown (#151943).
+    if quota_retry_after_seconds is not None:
+        result["quota_retry_after_seconds"] = float(quota_retry_after_seconds)
+    if quota_exhausted or (classified.error_context or {}).get("quota_exhausted"):
+        result["quota_exhausted"] = True
     if _free_tier_kind:
         _stamp_free_tier(result, _free_tier_kind, (
             _welcome_tier_guidance(classified, model=model, in_chat=True, door=False)
@@ -1528,6 +1541,57 @@ def free_tier_cooldown_ends_turn(agent: Any, api_error: Exception, base_url: Any
         return False
     cooldown = provider_retry_after_seconds(api_error)
     return cooldown is not None and cooldown > LIVE_RETRY_WAIT_CAP_S
+
+
+def quota_cooldown_seconds(
+    agent: Any, api_error: Exception, classified: Any = None,
+) -> Optional[float]:
+    """Seconds until the provider's declared limit lifts, from the strongest evidence
+    available: the ``Retry-After`` header / body field, then the classifier's absolute
+    ``reset_at``. ``None`` when the provider declared no window (never guessed)."""
+    from agent.retry_utils import provider_retry_after_seconds
+
+    declared = provider_retry_after_seconds(api_error)
+    if declared is not None:
+        return float(declared)
+    resets_at = limit_reset_epoch(agent, api_error)
+    if resets_at is not None:
+        return max(0.0, float(resets_at) - time.time())
+    return None
+
+
+def kanban_quota_cooldown_ends_turn(
+    agent: Any, api_error: Exception, classified: Any,
+) -> tuple[bool, Optional[float]]:
+    """(ends_turn, cooldown_seconds) for a kanban worker turn at a quota wall.
+
+    A worker is not a person sitting through a wait: the dispatcher already owns the
+    requeue + cooldown for a rate-limited exit, so a window longer than one in-turn
+    backoff slice (``RETRY_AFTER_CAP_S``) must end the turn now — fallback first, then
+    the existing exit-75 path — instead of re-hitting the wall in 600 s slices while
+    activity touches keep the claim looking healthy (#151943). A classifier
+    ``quota_exhausted`` verdict with NO declared window also ends the turn: daily caps
+    are exactly the responses that omit ``Retry-After``, and the dispatcher's fixed
+    cooldown is the floor the respawn guard then extends. Short declared windows keep
+    the normal in-turn retry (a per-minute throttle clears inside the turn)."""
+    from agent.retry_utils import RETRY_AFTER_CAP_S
+
+    if classified is None or classified.reason not in _LIMIT_REASONS:
+        return False, None
+    try:
+        from agent.kanban_turn_recovery import kanban_task_id
+
+        if not kanban_task_id():
+            return False, None
+    except Exception:
+        return False, None
+    cooldown = quota_cooldown_seconds(agent, api_error, classified)
+    if cooldown is not None:
+        return cooldown > RETRY_AFTER_CAP_S, cooldown
+    error_context = getattr(classified, "error_context", None) or {}
+    if error_context.get("quota_exhausted"):
+        return True, None
+    return False, None
 
 
 def validate_response_shape(agent: Any, response: Any) -> tuple[bool, list[str]]:
