@@ -340,10 +340,21 @@ def _get_approval_config() -> dict:
 
 _POWER_KEYS = ("allow_reboot", "allow_shutdown", "reboot_without_approval", "shutdown_without_approval")
 _warned_ignored_power_keys = False
+# (path, uid, mode) already warned about for a non-conforming managed config: the reader runs on
+# every guard pass, so warning per read floods the log two lines per terminal command.
+_warned_nonconforming_power_paths: set = set()
 # Fixed path, deliberately NOT managed_scope.get_managed_dir(): that honours HERMES_MANAGED_DIR, which
 # a user-owned .env (loaded into os.environ at start and on reload) can set. Module-level for tests.
 _POWER_MANAGED_CONFIG = "/etc/hermes/config.yaml"
 _POWER_MANAGED_OWNER_UID = 0
+
+
+def _warn_nonconforming_power_path(path: str, st, kind: str) -> None:
+    """Warn once per (path, uid, mode) that the managed path is not root-owned/non-writable."""
+    key = (path, st.st_uid, st.st_mode)
+    if key not in _warned_nonconforming_power_paths:
+        _warned_nonconforming_power_paths.add(key)
+        logger.warning("Ignoring %s for host power keys: not a root-owned, non-writable %s", path, kind)
 
 
 def _root_owned_power_approvals() -> dict:
@@ -354,19 +365,38 @@ def _root_owned_power_approvals() -> dict:
     if not hasattr(os, "getuid"):
         return {}  # no POSIX ownership model to check: fail closed
     path = _POWER_MANAGED_CONFIG
+    file_st = None
     for p in (os.path.dirname(path), path):
         try:
             st = os.lstat(p)
         except FileNotFoundError:
             return {}
+        if p == path:
+            file_st = st
         if (stat.S_ISLNK(st.st_mode) or st.st_uid != _POWER_MANAGED_OWNER_UID
                 or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
-            logger.warning("Ignoring %s for host power keys: not a root-owned, non-writable %s",
-                           p, "file" if p == path else "directory")
+            _warn_nonconforming_power_path(p, st, "file" if p == path else "directory")
             return {}
     from utils import fast_safe_load
-    with open(path, encoding="utf-8-sig") as f:
-        data = fast_safe_load(f.read()) or {}
+    # Open the path we just lstat'd without following a swapped-in symlink, then re-check the
+    # descriptor itself: a regular root-owned non-writable file, same dev/ino as the lstat. The
+    # lstat/open gap is a TOCTOU window (root-only to exploit, but closed here), and O_NONBLOCK
+    # keeps a FIFO planted at the path from hanging every guard pass in open().
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != _POWER_MANAGED_OWNER_UID
+                or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+                or file_st is None
+                or (st.st_dev, st.st_ino) != (file_st.st_dev, file_st.st_ino)):
+            _warn_nonconforming_power_path(path, st, "file")
+            return {}  # the finally below closes the descriptor
+        with os.fdopen(fd, encoding="utf-8-sig") as f:
+            fd = None  # owned by the file object now
+            data = fast_safe_load(f.read()) or {}
+    finally:
+        if fd is not None:
+            os.close(fd)
     approvals = data.get("approvals") if isinstance(data, dict) else None
     return approvals if isinstance(approvals, dict) else {}
 

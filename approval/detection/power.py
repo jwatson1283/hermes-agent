@@ -78,7 +78,7 @@ def build_power_state_patterns(cmdpos: str) -> list:
         # reboot category
         (cmdpos + _verb(r'reboot'), _REBOOT_DESC),
         (cmdpos + _verb(r'shutdown') + _SHUTDOWN_REBOOT_FLAG, _REBOOT_DESC),
-        (cmdpos + _verb(r'(?:halt|poweroff)') + r'[^\n]*\s--reboot\b', _REBOOT_DESC),
+        (cmdpos + _verb(r'(?:halt|poweroff)') + _SHUTDOWN_REBOOT_FLAG, _REBOOT_DESC),
         (cmdpos + r'(?:tel)?init\s+6\b', _REBOOT_INIT_DESC),
         (systemctl_prefix + r'(?:reboot|kexec)\b', _REBOOT_SYSTEMCTL_DESC),
         # shutdown / poweroff / halt category

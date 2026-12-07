@@ -442,22 +442,44 @@ def hardline_scan_incomplete(command: str) -> bool:
 
 
 _POWER_STATE_COMPILED = [
-    (pattern_re, description) for pattern_re, description, _ in HARDLINE_PATTERNS_COMPILED
+    (pattern_re, description, quote_masked)
+    for pattern_re, description, quote_masked in HARDLINE_PATTERNS_COMPILED
     if description in HARDLINE_OPT_IN_CATEGORIES
 ]
 
 
+def _power_state_descriptions(command: str):
+    """Yield every host power-state rule description matching *command*, in the order the
+    hardline walk finds them (duplicates across variants included; callers deduplicate).
+
+    This is the SAME walk ``_detect_hardline_command`` runs — ``hardline_detection_variants``
+    (wrapper-peeled: nice/timeout/command/doas/env/xargs/nohup/stdbuf/busybox, plus carried
+    payloads) against the power entries of ``HARDLINE_PATTERNS_COMPILED``, with the same
+    quote-masking rule — so "the floor skipped this power rule under an opt-in" and "the gate
+    that must ask a human about it" are one fact, not two detectors that can drift apart."""
+    from approval.detection.wrappers import hardline_detection_variants
+
+    for command_variant in hardline_detection_variants(command):
+        variant_lower = command_variant.lower()
+        masked_lower = variant_lower
+        masked_computed = False
+        for pattern_re, description, quote_masked in _POWER_STATE_COMPILED:
+            if quote_masked and not masked_computed:
+                masked_computed = True
+                masked_lower = (
+                    variant_lower if _contains_shell_carrier(command_variant)
+                    else _mask_quoted_prose(command_variant).lower()
+                )
+            if pattern_re.search(masked_lower if quote_masked else variant_lower):
+                yield description
+
+
 def detect_power_state_command(command: str) -> str | None:
     """Description of the first host reboot/shutdown rule anywhere in *command* (any chained
-    segment, any de-obfuscated variant), else ``None``. Used after the floor to route an
-    opted-in power command to the human-only gate: such a command is never approved by smart
-    mode, an allowlist, a session approval, yolo/off or an unattended approve-mode."""
-    for command_variant in _command_detection_variants(command):
-        variant_lower = command_variant.lower()
-        for pattern_re, description in _POWER_STATE_COMPILED:
-            if pattern_re.search(variant_lower):
-                return description
-    return None
+    segment, any de-obfuscated or wrapper-peeled variant), else ``None``. Used after the floor to
+    route an opted-in power command to the human-only gate: such a command is never approved by
+    smart mode, an allowlist, a session approval, yolo/off or an unattended approve-mode."""
+    return next(_power_state_descriptions(command), None)
 
 
 def detect_power_state_categories(command: str) -> frozenset:
@@ -465,13 +487,24 @@ def detect_power_state_categories(command: str) -> frozenset:
     chained segment or de-obfuscated variant of *command*. A command can carry both (`reboot -p`,
     `sync; reboot; poweroff`); the no-approval level applies only when it is enabled for all
     of them."""
-    found = set()
-    for command_variant in _command_detection_variants(command):
-        variant_lower = command_variant.lower()
-        for pattern_re, description in _POWER_STATE_COMPILED:
-            if pattern_re.search(variant_lower):
-                found.add(HARDLINE_OPT_IN_CATEGORIES[description])
-    return frozenset(found)
+    return frozenset(
+        HARDLINE_OPT_IN_CATEGORIES[description]
+        for description in _power_state_descriptions(command))
+
+
+def detect_skipped_power_categories(command: str, opt_ins) -> tuple:
+    """``(description, categories)`` for the power rules the hardline floor SKIPPED for
+    *command* because their category is in *opt_ins*: the first skipped rule's description in
+    hardline-walk order and every skipped category, else ``(None, frozenset())``. The human-only
+    power gate asks about exactly what the floor lifted — same variants, same patterns."""
+    description = None
+    categories = set()
+    for skipped_desc in _power_state_descriptions(command):
+        if HARDLINE_OPT_IN_CATEGORIES[skipped_desc] in opt_ins:
+            if description is None:
+                description = skipped_desc
+            categories.add(HARDLINE_OPT_IN_CATEGORIES[skipped_desc])
+    return description, frozenset(categories)
 
 
 def _detect_hardline_command(command: str, opt_ins=frozenset()) -> tuple:

@@ -31,8 +31,8 @@ from approval.context import (
 )
 from approval.detection.patterns import (
     _SCAN_INCOMPLETE_DESCRIPTION, _approval_key_aliases, _check_sudo_stdin_guard, detect_content_rule_keys,
-    detect_dangerous_command, detect_hardline_command, detect_power_state_categories,
-    detect_power_state_command, hardline_scan_incomplete, SMART_MANUAL_ONLY_DESCRIPTIONS,
+    detect_dangerous_command, detect_hardline_command, detect_skipped_power_categories,
+    hardline_scan_incomplete, SMART_MANUAL_ONLY_DESCRIPTIONS,
 )
 from approval.detection.power import HARDLINE_NO_APPROVAL_SETTINGS
 from approval.detection.remote_vcs import detect_remote_writes
@@ -1377,7 +1377,7 @@ def _user_deny_block(command: str) -> dict | None:
     return _user_deny_block_result(deny_pattern)
 
 
-def _floor_block(command: str, *, sudo_guard: bool = False) -> dict | None:
+def _floor_block(command: str, *, sudo_guard: bool = False, opt_ins=None) -> dict | None:
     """Unconditional floors, BEFORE yolo / mode=off / cron approve-mode so no
     session-level setting can bypass them: hardline catastrophic commands,
     password-piping to ``sudo -S`` with no SUDO_PASSWORD configured (full guard
@@ -1389,8 +1389,12 @@ def _floor_block(command: str, *, sudo_guard: bool = False) -> dict | None:
 
     # approvals.allow_reboot / allow_shutdown lift ONLY those categories off the floor; the command
     # then meets the human-only gate (_power_command_gate), never an automatic approval.
-    is_hardline, hardline_desc = detect_hardline_command(
-        command, opt_ins=approval_context._get_hardline_opt_ins())
+    # *opt_ins* is the caller's snapshot (``None`` = read here): the gate reuses the SAME snapshot
+    # to ask about exactly the rules this floor skipped, then re-reads once to fail closed if the
+    # managed config shrank in between.
+    if opt_ins is None:
+        opt_ins = approval_context._get_hardline_opt_ins()
+    is_hardline, hardline_desc = detect_hardline_command(command, opt_ins=opt_ins)
     if is_hardline:
         logger.warning("Hardline block: %s (command: %s)", hardline_desc, command[:200])
         return _hardline_block_result(hardline_desc, command)
@@ -1429,21 +1433,26 @@ _HUMAN_ONLY_NO_SURFACE = (
 )
 
 
-def _power_command_gate(command: str, approval_callback=None) -> dict | None:
+def _power_command_gate(command: str, approval_callback=None, *, opt_ins=None) -> dict | None:
     """Decision for a host reboot/shutdown command that passed the floor (its category is opted in),
     else ``None``. With nobody present (cron, -q, unattended platforms, headless runs) it is DENIED,
     whatever the settings. In an interactive session it runs WITHOUT a prompt only when every category
     it touches has ``approvals.<cat>_without_approval`` (plus ``allow_<cat>``) on; otherwise a live human
     is asked every time: smart mode, allowlists, session/"always" approvals, yolo / mode=off and
-    unattended approve-modes cannot approve it."""
-    opt_ins = approval_context._get_hardline_opt_ins()
+    unattended approve-modes cannot approve it.
+
+    *opt_ins* is the floor's snapshot: the gate asks about exactly the power rules that snapshot
+    skipped off the floor (same hardline walk), then re-reads the managed config once — if a
+    skipped category is no longer opted in, the config changed between the reads and the command
+    fails closed at the floor instead of prompting."""
+    if opt_ins is None:
+        opt_ins = approval_context._get_hardline_opt_ins()
     if not opt_ins:
         return None  # no category opted in: any power command was already hard-blocked by the floor
-    description = detect_power_state_command(command)
+    description, categories = detect_skipped_power_categories(command, opt_ins)
     if description is None:
         return None
-    categories = detect_power_state_categories(command)
-    if not categories <= opt_ins:
+    if not categories <= approval_context._get_hardline_opt_ins():
         # The floor is the authority and ran moments ago; a mismatch here means the managed config
         # changed between the two reads. Fail closed at the floor, never fall through to a prompt.
         return _hardline_block_result(description, command)
@@ -1489,10 +1498,11 @@ def check_dangerous_command(command: str, env_type: str,
     Returns ``{"approved": True/False, "message": str or None, ...}``."""
     if _should_skip_container_guards(env_type, has_host_access=has_host_access):
         return _user_deny_block(command) or _approved()
-    blocked = _floor_block(command)
+    opt_ins = approval_context._get_hardline_opt_ins()
+    blocked = _floor_block(command, opt_ins=opt_ins)
     if blocked is not None:
         return blocked
-    power = _power_command_gate(command, approval_callback)
+    power = _power_command_gate(command, approval_callback, opt_ins=opt_ins)
     if power is not None:
         return power
     unread = hardline_scan_incomplete(command)
@@ -1561,13 +1571,13 @@ def request_tool_approval(tool_name: str, reason: str, *, rule_key: str = "", ap
 
 # --- Combined pre-exec guard (floors + dangerous command detection) ------------------------------------------------
 
-def _floor_verdict(command: str, env_type: str, has_host_access: bool) -> dict | None:
+def _floor_verdict(command: str, env_type: str, has_host_access: bool, *, opt_ins=None) -> dict | None:
     """The final verdict no approval setting can change, or None to go on to the approval layers.
     An isolated container gets only the operator's deny rules (its isolation stands in for the
     floor); everywhere else the full floor runs."""
     if _should_skip_container_guards(env_type, has_host_access=has_host_access):
         return _user_deny_block(command) or _approved()
-    return _floor_block(command, sudo_guard=True)
+    return _floor_block(command, sudo_guard=True, opt_ins=opt_ins)
 
 
 def check_preconfirmed_command_guards(command: str, env_type: str, has_host_access: bool = False) -> dict:
@@ -1575,7 +1585,10 @@ def check_preconfirmed_command_guards(command: str, env_type: str, has_host_acce
     confirmation cannot outrank what YOLO and ``approvals.mode: off`` cannot, so the floor still
     applies, and so does the refusal of a command the hardline scan could not read to the end —
     the caller vouched for the command, not for what the guard could not see (#157918)."""
-    if (floor := _floor_verdict(command, env_type, has_host_access)) is not None:
+    # The unconditional floor, deliberately NOT the opt-in-aware one: this lane has no human gate
+    # behind it, so lifting a power category here would approve a host power-cycle with no prompt
+    # at all. An opted-in category is for the live gate, never for a preconfirmed lane.
+    if (floor := _floor_verdict(command, env_type, has_host_access, opt_ins=frozenset())) is not None:
         return floor
     if hardline_scan_incomplete(command):
         return _scan_incomplete_block(_NO_REVIEWER_PRECONFIRMED)
@@ -1588,13 +1601,14 @@ def check_all_command_guards(command: str, env_type: str,
     """Run all pre-exec security checks and return a single approval decision. Plugins that
     want to veto or escalate a command do it from ``pre_tool_call``.
     ``has_host_access``: a Docker sandbox with bind-mounted host paths takes the normal flow."""
-    if (floor := _floor_verdict(command, env_type, has_host_access)) is not None:
+    opt_ins = approval_context._get_hardline_opt_ins()
+    if (floor := _floor_verdict(command, env_type, has_host_access, opt_ins=opt_ins)) is not None:
         return floor
 
     # Opted-in host power commands meet the human-only gate BEFORE any prepared/batched guard can
     # vouch for them: a prepared approval was confirmed for the dangerous layer, never as consent
     # to power-cycle the host.
-    power = _power_command_gate(command, approval_callback)
+    power = _power_command_gate(command, approval_callback, opt_ins=opt_ins)
     if power is not None:
         return power
 
