@@ -8,7 +8,7 @@ description: "How to contribute to Hermes Agent — dev setup, code style, PR pr
 
 Thank you for contributing to Hermes Agent! This guide covers setting up your dev environment, understanding the codebase, and getting your PR merged.
 
-This page condenses the repository's [`CONTRIBUTING.md`](https://github.com/NousResearch/hermes-agent/blob/main/CONTRIBUTING.md). That file is normative: where the two differ, the repository copy is right, and the detail this page leaves out lives there.
+This page overlaps with — but is not a copy of — the repository's [`CONTRIBUTING.md`](https://github.com/NousResearch/hermes-agent/blob/main/CONTRIBUTING.md): the docs site adds the contribution rubric and the review checklists, while `CONTRIBUTING.md` carries the full developer detail. Where the two disagree on a fact, the repository copy is right.
 
 ## Contribution Priorities
 
