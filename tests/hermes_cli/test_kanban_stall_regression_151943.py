@@ -70,6 +70,19 @@ def _events(conn, tid: str, kind: str) -> list[dict]:
     ]
 
 
+def _bound_termination(conn, tid: str) -> dict:
+    """Kill evidence for the bound interpreter, from its own event.
+
+    Bound termination runs *after* the reclaim commits — the in-transaction owner
+    gate is the only check that can see an interpreter bound between the SELECT and
+    the CAS, and SIGTERM plus grace must not run under the write lock — so it can
+    never be a field on the reclaim record itself.
+    """
+    events = _events(conn, tid, "bound_interpreter_terminated")
+    assert events, "bound interpreter evidence was never recorded"
+    return events[-1]
+
+
 def _seed_running(
     conn,
     *,
@@ -80,14 +93,27 @@ def _seed_running(
     hb_age: int = 100,
     run_age: int = 7200,
     max_retries: int = 5,
+    claim_expires_in: int = -10,
+    max_runtime_seconds: int | None = None,
 ) -> tuple[str, int, str]:
-    """Claim a task and rewind its clock: expired claim, heartbeat ``hb_age`` old.
+    """Claim a task and rewind its clock: heartbeat ``hb_age`` old.
+
+    ``claim_expires_in`` is relative to now: negative = already expired (default,
+    so the release path sees the row), positive = a live claim the wall-clock
+    sweeper must judge on its own. ``max_runtime_seconds`` NULL keeps the
+    dispatcher's default wall clock in play (#151943 review H1).
 
     ``bound_pid``/``bound_started_at`` model the ``worker_bound`` event the bound
     interpreter writes at admission; ``beacon`` writes one progress-beacon
     heartbeat before the timestamps are rewound.
     """
     tid = kb.create_task(conn, title="stall", assignee="w", max_retries=max_retries)
+    if max_runtime_seconds is not None:
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET max_runtime_seconds=? WHERE id=?",
+                (max_runtime_seconds, tid),
+            )
     claimed = kb.claim_task(conn, tid)
     run_id = kb.get_task(conn, tid).current_run_id
     kbd._set_worker_pid(conn, tid, client_pid)
@@ -105,7 +131,7 @@ def _seed_running(
     with kb.write_txn(conn):
         conn.execute(
             "UPDATE tasks SET last_heartbeat_at=?, claim_expires=?, started_at=? WHERE id=?",
-            (now - hb_age, now - 10, now - run_age, tid),
+            (now - hb_age, now + claim_expires_in, now - run_age, tid),
         )
         conn.execute(
             "UPDATE task_runs SET started_at=? WHERE id=?", (now - run_age, run_id))
@@ -177,7 +203,7 @@ class TestBoundPidStallBooking:
         assert extended[-1]["progress_beacon_seen"] is True
         assert bound.poll() is None and client.poll() is None
 
-    def test_lapsed_beacon_books_stalled_with_context(self, board, sleeper):
+    def test_lapsed_beacon_stalls_without_booking(self, board, sleeper):
         conn = board
         client, bound = sleeper(), sleeper()
         tid, run_id, _ = _seed_running(
@@ -203,15 +229,27 @@ class TestBoundPidStallBooking:
         assert payload["bound_pid"] == bound.pid
         assert payload["bound_alive"] is True
         assert payload["client_alive"] is True
+        assert payload["charges_failure"] is False
         assert payload["worker_log"]["exists"] is True
         assert payload["worker_log"]["size_bytes"] == len(b"Session: wedged\n")
+        # The interpreter that does the work is really terminated, not leaked
+        # (#151943 review H2: only ``detect_stale_running`` used to kill it).
+        killed = _bound_termination(conn, tid)
+        assert killed["terminated"] is True
+        assert killed["alive_after"] is False
+        bound.wait(timeout=10)
+        assert bound.returncode is not None
 
         task = kb.get_task(conn, tid)
         assert task.status == "ready"
-        assert task.consecutive_failures == 1
-        assert "progress_beacon_lapsed" in (task.last_failure_error or "")
+        # A beacon-verified wedge is a supervisor failure, not a card failure, so it
+        # requeues with the counter untouched and can never trip the breaker into
+        # ``blocked`` + ``gave_up`` on the fixed code (#151943 review H2).
+        assert task.consecutive_failures == 0
+        assert task.last_failure_error is None
+        assert _events(conn, tid, "gave_up") == []
 
-    def test_bound_interpreter_gone_under_live_client_books_stalled(self, board, sleeper):
+    def test_bound_interpreter_gone_under_live_client_stalls_without_booking(self, board, sleeper):
         conn = board
         client, bound = sleeper(), sleeper()
         # Bound pid exists but under a foreign fingerprint (recycled / wrong
@@ -227,6 +265,11 @@ class TestBoundPidStallBooking:
         assert payload["bound_alive"] is False
         assert payload["client_alive"] is True
         assert payload["progress_stale"] is False
+        assert payload["charges_failure"] is False
+        # A pid we cannot prove is ours is reported, never signalled.
+        assert _bound_termination(conn, tid)["already_gone"] is True
+        assert bound.poll() is None
+        assert kb.get_task(conn, tid).consecutive_failures == 0
 
 
 class TestDetectStaleRunning:
@@ -253,7 +296,7 @@ class TestDetectStaleRunning:
         assert payload["progress_stale"] is True
         assert payload["bound_pid"] == bound.pid
         assert payload["bound_alive"] is True
-        assert payload["bound_termination"]["terminated"] is True
+        assert _bound_termination(conn, tid)["terminated"] is True
         bound.wait(timeout=10)
         assert bound.returncode is not None
 
@@ -338,3 +381,182 @@ def test_worker_alive_false_for_dead_spawned_pid(board, sleeper):
     proc.wait(timeout=10)
     assert kbd._worker_alive(proc.pid, fingerprint) is False
     assert kbd._worker_alive(proc.pid, None) is False
+
+
+class TestWallClockDefaultIsAWedgeDeadline:
+    """#151943 review H1: the 3600 s dispatcher default must not kill a working card.
+
+    Before the fix the fallback never consulted the beacon, so a productive
+    61-minute card died exactly like a wedged one, booked a failure and left its
+    bound interpreter running.
+    """
+
+    def test_fresh_beacon_survives_the_default_wall_clock(self, board, sleeper, monkeypatch):
+        monkeypatch.setenv("HERMES_KANBAN_DISPATCH_MAX_ATTEMPT_SECONDS", "3600")
+        conn = board
+        client, bound = sleeper(), sleeper()
+        # 3700 s elapsed with NULL max_runtime_seconds: past the default, working.
+        tid, run_id, _ = _seed_running(
+            conn, client_pid=client.pid, bound_pid=bound.pid,
+            bound_started_at=kbd._process_fingerprint(bound.pid),
+            beacon=True, hb_age=30, run_age=3700, claim_expires_in=600)
+
+        assert kbd.enforce_max_runtime(conn) == []
+
+        task = kb.get_task(conn, tid)
+        assert task.status == "running"
+        assert task.consecutive_failures == 0
+        assert _run_row(conn, run_id)["status"] == "running"
+        assert _events(conn, tid, "timed_out") == []
+        assert client.poll() is None and bound.poll() is None
+
+    def test_default_wall_clock_requeues_a_wedge_without_booking(self, board, sleeper, monkeypatch):
+        monkeypatch.setenv("HERMES_KANBAN_DISPATCH_MAX_ATTEMPT_SECONDS", "3600")
+        conn = board
+        client, bound = sleeper(), sleeper()
+        tid, run_id, _ = _seed_running(
+            conn, client_pid=client.pid, bound_pid=bound.pid,
+            bound_started_at=kbd._process_fingerprint(bound.pid),
+            beacon=True, hb_age=PROGRESS_WINDOW + 100, run_age=3700,
+            claim_expires_in=600)
+
+        assert kbd.enforce_max_runtime(conn) == [tid]
+
+        run = _run_row(conn, run_id)
+        assert run["outcome"] == "timed_out"
+        payload = _events(conn, tid, "timed_out")[-1]
+        assert payload["limit_source"] == "dispatch_default"
+        assert payload["stall_reason"] == "progress_beacon_lapsed"
+        assert payload["charges_failure"] is False
+        assert payload["bound_alive"] is True
+        assert _bound_termination(conn, tid)["alive_after"] is False
+        client.wait(timeout=10)
+        bound.wait(timeout=10)
+
+        task = kb.get_task(conn, tid)
+        assert task.status == "ready"
+        assert task.consecutive_failures == 0
+        assert _events(conn, tid, "gave_up") == []
+
+    def test_explicit_ceiling_books_even_with_a_fresh_beacon(self, board, sleeper, monkeypatch):
+        """An author-declared ``max_runtime_seconds`` is a hard ceiling: it books.
+
+        Otherwise a card that cannot finish inside its own budget would requeue for
+        ever instead of surfacing as ``blocked``.
+        """
+        monkeypatch.setenv("HERMES_KANBAN_DISPATCH_MAX_ATTEMPT_SECONDS", "3600")
+        conn = board
+        client, bound = sleeper(), sleeper()
+        tid, run_id, _ = _seed_running(
+            conn, client_pid=client.pid, bound_pid=bound.pid,
+            bound_started_at=kbd._process_fingerprint(bound.pid),
+            beacon=True, hb_age=30, run_age=3700, claim_expires_in=600,
+            max_runtime_seconds=1800)
+
+        assert kbd.enforce_max_runtime(conn) == [tid]
+
+        payload = _events(conn, tid, "timed_out")[-1]
+        assert payload["limit_source"] == "task"
+        assert payload["charges_failure"] is True
+        assert _bound_termination(conn, tid)["alive_after"] is False
+        task = kb.get_task(conn, tid)
+        assert task.consecutive_failures == 1
+        assert "elapsed" in (task.last_failure_error or "")
+
+
+class TestOneRetryContractAcrossReapers:
+    """#151943 review H2: the same wedge books the same way on every reaper.
+
+    ``_run_reclaim_phase`` runs ``release_stale_claims`` before
+    ``detect_stale_running``, so before the fix the expired claim was charged first
+    and the reporter's ``reclaimed`` -> ``gave_up`` pair reproduced at max-retries: 1.
+    """
+
+    @pytest.mark.parametrize("reaper", ["release_stale_claims", "detect_stale_running"])
+    def test_beacon_lapsed_wedge_is_one_outcome_on_both_reapers(self, board, sleeper, reaper):
+        conn = board
+        client, bound = sleeper(), sleeper()
+        tid, run_id, _ = _seed_running(
+            conn, client_pid=client.pid, bound_pid=bound.pid,
+            bound_started_at=kbd._process_fingerprint(bound.pid),
+            beacon=True, hb_age=PROGRESS_WINDOW + 100, max_retries=1)
+
+        if reaper == "release_stale_claims":
+            assert kb.release_stale_claims(conn) == 1
+        else:
+            assert kbd.detect_stale_running(conn, stale_timeout_seconds=14400) == [tid]
+
+        run = _run_row(conn, run_id)
+        assert run["outcome"] == "stalled"
+        assert "progress_beacon_lapsed" in run["error"]
+        # ``_record_reclaim`` names the event after its own outcome; the stale
+        # detector books the same record under the ``stalled`` kind.
+        payload = (_events(conn, tid, "reclaimed") or _events(conn, tid, "stalled"))[-1]
+        assert payload["stall_reason"] == "progress_beacon_lapsed"
+        assert payload["bound_alive"] is True
+        assert payload["charges_failure"] is False
+        client.wait(timeout=10)
+        bound.wait(timeout=10)
+
+        task = kb.get_task(conn, tid)
+        assert task.status == "ready"
+        assert task.consecutive_failures == 0
+        assert _events(conn, tid, "gave_up") == []
+
+    def test_expired_claim_without_liveness_evidence_still_books(self, board, sleeper):
+        """The other direction: a dead worker with no beacon/bound pid is a failure."""
+        conn = board
+        client = sleeper()
+        tid, run_id, _ = _seed_running(conn, client_pid=client.pid, hb_age=100)
+        client.kill()
+        client.wait(timeout=10)
+
+        assert kb.release_stale_claims(conn) == 1
+
+        assert _run_row(conn, run_id)["outcome"] == "reclaimed"
+        assert _events(conn, tid, "reclaimed")[-1]["charges_failure"] is True
+        assert kb.get_task(conn, tid).consecutive_failures == 1
+
+
+class TestReleaseOrdering:
+    """A live interpreter bound between the SELECT and the CAS is not ours to kill.
+
+    Binding writes only a ``worker_bound`` event, so it changes neither ``claim_lock``
+    nor ``worker_pid``: the first look cannot see it, and only the re-check inside the
+    reclaim transaction can. Terminating on the strength of the first look SIGKILLs an
+    interpreter that just resumed — pytest itself when a test binds ``os.getpid()``
+    (``test_kanban_owner_receipt_reclaim.py`` pins that shape end-to-end).
+    """
+
+    def test_interpreter_bound_between_select_and_cas_is_kept_and_not_killed(
+            self, board, sleeper, monkeypatch):
+        from hermes_cli import kanban_owner_recovery
+
+        conn = board
+        client = sleeper()
+        bound = sleeper()
+        client.kill()
+        client.wait(timeout=10)
+        tid, run_id, _ = _seed_running(conn, client_pid=client.pid, beacon=True, hb_age=30)
+
+        looks = []
+
+        def gate(conn_, task_id, **kwargs):
+            looks.append(task_id)
+            # Free on the first look (before the claim is touched), blocked from the
+            # re-check onward — the owner recovered in between.
+            return len(looks) > 1
+
+        monkeypatch.setattr(kanban_owner_recovery, "owner_reclaim_blocked", gate)
+        monkeypatch.setattr(
+            kanban_owner_recovery, "owner_reclaim_blocked_after_kill",
+            lambda conn_, task_id, **kw: True)
+
+        assert kb.release_stale_claims(conn) == 0
+        assert len(looks) == 1  # the first look is not the one that decides
+
+        task = kb.get_task(conn, tid)
+        assert (task.status, task.current_run_id) == ("running", run_id)
+        # Nothing is signalled on the strength of a look that predates the bind.
+        assert bound.poll() is None
+        assert _events(conn, tid, "bound_interpreter_terminated") == []

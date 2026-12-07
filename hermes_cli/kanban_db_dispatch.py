@@ -634,6 +634,214 @@ def progress_beacon(
         conn, task_id, note=_kb.PROGRESS_BEACON_NOTE, expected_run_id=int(run_id))
 
 
+# ---------------------------------------------------------------------------
+# One liveness + retry-accounting contract for every reaper (#151943 review H1/H2)
+# ---------------------------------------------------------------------------
+# Three reapers can close a ``running`` run whose worker stopped making progress:
+# ``release_stale_claims`` (claim TTL, in kanban_db), ``enforce_max_runtime`` (wall
+# clock) and ``detect_stale_running`` (heartbeat gate). ``_run_reclaim_phase`` runs
+# them in that order, so one tick can judge the same row twice. Each used to answer
+# two questions on its own — "is this a wedge?" and "does it book a failure?" — and
+# answered differently: the release path charged a beacon-verified wedge that
+# ``detect_stale_running`` deliberately refuses to charge, and only the stale path
+# terminated the bound interpreter, so a wedged interpreter outlived its own card.
+# Both answers now come from here:
+#
+# * ``liveness_verdict`` classifies. A *wedge* is evidence about the harness: the
+#   progress beacon lapsed (``progress_beacon_lapsed``) or the interpreter that was
+#   doing the work is gone while its client still polls
+#   (``bound_interpreter_gone``). A claim that expired with no liveness evidence at
+#   all is *not* a wedge — that is the claim -> reclaim -> claim loop the breaker
+#   exists for (#111306).
+# * ``books_failure`` is the accounting policy: a wedge never books a task failure,
+#   because the card did not fail, the supervisor did. An author-declared
+#   ``max_runtime_seconds`` always books (finite retries, then ``blocked``); the
+#   dispatcher's default wall clock never does.
+# * ``terminate_bound_interpreter`` kills the interpreter that runs the turn
+#   (kill + fingerprint re-check + payload evidence) and is called by all three
+#   reapers, so no reaper can leave a wedged interpreter writing beside a requeued
+#   card. The client in ``tasks.worker_pid`` only polls the owner; it is not the
+#   process that does the work (#151943 F1).
+
+STALL_BEACON_LAPSED = "progress_beacon_lapsed"
+STALL_BOUND_GONE = "bound_interpreter_gone"
+
+
+@dataclass(frozen=True)
+class LivenessVerdict:
+    """What the evidence says about one ``running`` run (#151943).
+
+    ``bound_alive``/``client_alive`` are ``None`` when this host did not judge the
+    pid at all (a claim owned by another host: its pid numbers are meaningless
+    here), and ``None`` rather than ``False`` so no caller reads "not judged" as
+    "dead" and reclaims a healthy remote card.
+    """
+
+    bound_pid: Optional[int]
+    bound_fingerprint: Optional[str]
+    bound_alive: Optional[bool]
+    client_alive: Optional[bool]
+    beacon_seen: bool
+    progress_stale: bool
+    heartbeat_age_seconds: Optional[int]
+    progress_window_seconds: int
+    stall_reason: Optional[str]
+
+    @property
+    def is_wedge(self) -> bool:
+        """True when the harness, not the card, stopped making progress."""
+        return self.stall_reason is not None
+
+    def payload(self) -> dict[str, Any]:
+        """Diagnosis fields every reaper records (same keys, same meaning)."""
+        return {
+            "bound_pid": self.bound_pid,
+            "bound_alive": self.bound_alive,
+            "client_alive": self.client_alive,
+            "progress_beacon_seen": self.beacon_seen,
+            "progress_stale": self.progress_stale,
+            "progress_window_seconds": self.progress_window_seconds,
+            "stall_reason": self.stall_reason,
+        }
+
+
+def liveness_verdict(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    run_id: Optional[int],
+    heartbeat_age_seconds: Optional[int],
+    client_pid=None,
+    client_fingerprint=None,
+    progress_window_seconds: Optional[int] = None,
+    read_bound: bool = True,
+    judge_processes: bool = True,
+) -> LivenessVerdict:
+    """Classify one ``running`` run from evidence the reapers already hold.
+
+    ``read_bound`` reads the run's ``worker_bound`` event (skipped for a claim owned
+    by another host, which cannot act on our pids); ``judge_processes`` compares pid
+    fingerprints on this host. Both default True so a caller that forgets them gets
+    the strict answer rather than a silent "unknown".
+    """
+    window = (
+        progress_window_seconds
+        if progress_window_seconds is not None
+        else _kb._resolve_progress_stale_seconds()
+    )
+    bound = _kb._bound_worker_info(conn, task_id, run_id) if read_bound else None
+    bound_fingerprint = bound.get("started_at") if bound else None
+    bound_alive: Optional[bool] = None
+    if bound is not None and judge_processes:
+        bound_alive = bool(_worker_alive(bound["pid"], bound_fingerprint))
+    client_alive: Optional[bool] = None
+    if judge_processes and client_pid:
+        client_alive = bool(_worker_alive(client_pid, client_fingerprint))
+    beacon_seen = bool(bound) and _kb._progress_beacon_seen(conn, task_id, run_id)
+    # A beacon makes heartbeat age a wedge detector: only a run that demonstrably
+    # beaconed can be judged *by its beacon*. Pre-beacon runs keep the old rule.
+    progress_stale = beacon_seen and (
+        heartbeat_age_seconds is None or heartbeat_age_seconds > window
+    )
+    stall_reason = None
+    if progress_stale:
+        stall_reason = STALL_BEACON_LAPSED
+    elif bound_alive is False and client_alive is True:
+        # The interpreter that does the work exited while its client still polls:
+        # the client will never finish the turn, so the run is over regardless of
+        # how recently the (client-written) claim was touched.
+        stall_reason = STALL_BOUND_GONE
+    return LivenessVerdict(
+        bound_pid=_kb._opt_int(bound["pid"]) if bound else None,
+        bound_fingerprint=bound_fingerprint,
+        bound_alive=bound_alive,
+        client_alive=client_alive,
+        beacon_seen=beacon_seen,
+        progress_stale=progress_stale,
+        heartbeat_age_seconds=heartbeat_age_seconds,
+        progress_window_seconds=window,
+        stall_reason=stall_reason,
+    )
+
+
+def books_failure(
+    verdict: LivenessVerdict, *, explicit_deadline: bool = False, otherwise: bool = True,
+) -> bool:
+    """Does this reclaim book a task failure? One answer for all three reapers.
+
+    A wedge never books — the card returns to ``ready`` with ``consecutive_failures``
+    unchanged, because nothing about the card failed. An author-declared
+    ``max_runtime_seconds`` always books, wedge or not: it is a hard ceiling on
+    retries, so a card that cannot finish inside it must surface as ``blocked``
+    instead of looping forever. Otherwise the caller's own contract decides (an
+    expired claim with no liveness evidence still books, #111306).
+    """
+    if explicit_deadline:
+        return True
+    return otherwise and not verdict.is_wedge
+
+
+def terminate_bound_interpreter(
+    verdict: LivenessVerdict, *, claim_lock: Optional[str], signal_fn=None,
+) -> Optional[dict[str, Any]]:
+    """Terminate the interpreter that runs the turn; returns payload evidence.
+
+    ``None`` when there is nothing this host may act on: the run never recorded a
+    ``worker_bound`` pid, or the pid was not judged here (remote claim). A bound pid
+    that is already gone is *reported*, not signalled, so a recycled number is never
+    hit; the fingerprint re-check inside ``_terminate_reclaimed_worker`` covers the
+    process that dies between the check and the signal.
+    """
+    if verdict.bound_pid is None or verdict.bound_alive is None:
+        return None
+    if not verdict.bound_alive:
+        return {
+            "prev_pid": verdict.bound_pid,
+            "host_local": True,
+            "termination_attempted": False,
+            "terminated": True,
+            "already_gone": True,
+            "alive_after": False,
+        }
+    termination = _terminate_reclaimed_worker(
+        verdict.bound_pid, claim_lock, signal_fn=signal_fn,
+        started_at=verdict.bound_fingerprint,
+    )
+    # Ground truth after the kill: a SIGKILL that landed is not proof of exit.
+    termination["alive_after"] = bool(
+        _worker_alive(verdict.bound_pid, verdict.bound_fingerprint))
+    return termination
+
+
+def terminate_bound_after_release(
+    conn: sqlite3.Connection,
+    verdict: LivenessVerdict,
+    *,
+    task_id: str,
+    claim_lock: Optional[str],
+    run_id: Optional[int] = None,
+    signal_fn=None,
+) -> Optional[dict[str, Any]]:
+    """Terminate the bound interpreter *after* the reclaim commits; returns evidence.
+
+    Ordering is the contract, not an implementation detail. The only check that can
+    see an owner who bound a live interpreter between the SELECT and the CAS is
+    ``owner_reclaim_blocked_after_kill`` *inside* the reclaim transaction — killing
+    before it signals an interpreter whose card was just kept (pinned by
+    ``test_an_interpreter_bound_after_the_gate_keeps_its_claim``) — and a SIGTERM
+    plus grace poll must not run under the write lock. The evidence goes on its own
+    event so a committed run record is never rewritten.
+    """
+    termination = terminate_bound_interpreter(
+        verdict, claim_lock=claim_lock, signal_fn=signal_fn)
+    if termination is None:
+        return None
+    with _kb.write_txn(conn):
+        _kb._append_event(
+            conn, task_id, "bound_interpreter_terminated", termination, run_id=run_id)
+    return termination
+
+
 def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str]:
     """Terminate workers whose per-task ``max_runtime_seconds`` has elapsed.
 
@@ -641,10 +849,18 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
     ``kanban.dispatch_max_attempt_seconds`` default wall clock (#151943 B2), so no card
     sits in ``running`` past it; a resolved limit of 0 disables the default.
 
-    SIGTERM, short grace, then SIGKILL. Emits ``timed_out`` and restores the
+    The default is a *wedge* deadline, not a productivity deadline (#151943 review
+    H1): a card whose in-interpreter progress beacon is fresh is working, so it keeps
+    running past the default and is left to its own ``max_runtime_seconds``. A card
+    that declares ``max_runtime_seconds`` opted into a hard ceiling and is killed at it.
+
+    SIGTERM, short grace, then SIGKILL — on the client *and* on the bound interpreter
+    (``terminate_bound_interpreter``). Emits ``timed_out`` and restores the
     task's source phase so the next tick re-spawns the same kind of worker —
-    unless the circuit breaker already gave up, leaving it blocked. Host-local
-    only (same reasoning as ``detect_crashed_workers``). ``signal_fn`` is a test hook.
+    unless the circuit breaker already gave up, leaving it blocked. An author-declared
+    ceiling books a failure (finite retries, then ``blocked``); the default never does.
+    Host-local only (same reasoning as ``detect_crashed_workers``). ``signal_fn`` is a
+    test hook.
     """
     timed_out: list[str] = []
     now = int(time.time())
@@ -654,7 +870,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
     rows = conn.execute(
         "SELECT t.id, t.worker_pid, t.worker_started_at, "
         "       COALESCE(r.started_at, t.started_at) AS active_started_at, "
-        "       t.max_runtime_seconds, t.claim_lock "
+        "       t.max_runtime_seconds, t.claim_lock, t.last_heartbeat_at, t.current_run_id "
         "FROM tasks t "
         "LEFT JOIN task_runs r ON r.id = t.current_run_id "
         "WHERE t.status = 'running' "
@@ -679,6 +895,19 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
         pid = int(row["worker_pid"])
         tid = row["id"]
         started_at = _kb._row_get(row, "worker_started_at")
+        hb = _kb._to_epoch(row["last_heartbeat_at"])
+        hb_age = (now - hb) if hb is not None else None
+        verdict = liveness_verdict(
+            conn, tid, run_id=_kb._row_get(row, "current_run_id"),
+            heartbeat_age_seconds=hb_age,
+            client_pid=pid, client_fingerprint=started_at,
+        )
+        if limit_source == "dispatch_default" and verdict.beacon_seen and not verdict.progress_stale:
+            # #151943 review H1: the default wall clock is a wedge deadline, not a
+            # productivity deadline. A fresh in-interpreter beacon means the card is
+            # working, so it keeps running; a card that wants a hard ceiling declares
+            # ``max_runtime_seconds``.
+            continue
         if started_at == UNVERIFIED_WORKER_FINGERPRINT and _kb._pid_alive(pid):
             # Fingerprint capture failed at spawn: we cannot prove this live PID is our worker, so
             # it is neither signalled nor released beside (duplicate). It is reclaimed once it exits.
@@ -697,6 +926,16 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
             _poll_worker_exit(pid, started_at)
             if _worker_alive(pid, started_at):
                 killed = _sigkill(kill, pid)
+
+        # Same rule as the other two reapers (#151943 review H2): the client only
+        # polls the owner, so the interpreter that was doing the work is terminated
+        # too — otherwise it keeps writing beside the requeued card. Deferred to
+        # ``terminate_bound_after_release`` because only the in-transaction gate
+        # below can see an interpreter that bound after this SELECT.
+        # An author-declared ceiling books a failure; the default wall clock is a
+        # wedge deadline and never does (#151943 review H1).
+        charged = books_failure(
+            verdict, explicit_deadline=limit_source == "task", otherwise=False)
 
         error = f"elapsed {int(elapsed)}s > limit {limit}s"
         with _kb.write_txn(conn):
@@ -721,6 +960,9 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
                     "limit_source": limit_source,
                     "sigkill": killed,
                     "retry_status": retry_status,
+                    "heartbeat_age_seconds": _kb._opt_int(hb_age),
+                    "charges_failure": charged,
+                    **verdict.payload(),
                 }
                 run_id = _kb._end_run(
                     conn, tid, outcome="timed_out", status="timed_out",
@@ -730,8 +972,13 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
                 timed_out.append(tid)
         # Outside the write_txn above because ``_record_task_failure`` opens its
         # own. If the breaker trips this flips the task to ``blocked`` and emits
-        # ``gave_up`` on top of the ``timed_out`` already emitted.
+        # ``gave_up`` on top of the ``timed_out`` already emitted. Only an
+        # author-declared ceiling charges; the default wall clock requeues free.
         if cur.rowcount == 1:
+            terminate_bound_after_release(
+                conn, verdict, task_id=tid, claim_lock=row["claim_lock"],
+                run_id=run_id, signal_fn=signal_fn)
+        if cur.rowcount == 1 and charged:
             _record_task_failure(
                 conn, tid,
                 error=error,
@@ -782,6 +1029,7 @@ def detect_stale_running(
     from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked, owner_reclaim_blocked_after_kill
     from hermes_cli.kanban_worker_log import worker_log_evidence
     progress_window = _kb._resolve_progress_stale_seconds()
+    host_prefix = _kb._host_prefix()
     for row in rows:
         if owner_reclaim_blocked(conn, row["id"]):
             continue
@@ -793,15 +1041,21 @@ def detect_stale_running(
         # #151943: a bound interpreter whose progress beacon has lapsed is stalled
         # long before the 4 h stale gate — reclaim it here with context. The beacon
         # (written by a thread inside the bound interpreter) makes heartbeat age a
-        # wedge detector instead of an activity detector.
+        # wedge detector instead of an activity detector. The verdict, and whether it
+        # books a failure, come from the shared contract so this reaper cannot drift
+        # from ``release_stale_claims`` / ``enforce_max_runtime`` (#151943 review H2).
         run_hint = _kb._row_get(row, "current_run_id")
-        bound = _kb._bound_worker_info(conn, tid, run_hint)
-        beacon_seen = bool(bound) and _kb._progress_beacon_seen(conn, tid, run_hint)
-        progress_stale = beacon_seen and (hb_age is None or hb_age > progress_window)
-        bound_alive = bool(bound) and _worker_alive(bound["pid"], bound["started_at"])
+        verdict = liveness_verdict(
+            conn, tid, run_id=run_hint,
+            heartbeat_age_seconds=hb_age,
+            client_pid=row["worker_pid"],
+            client_fingerprint=_kb._row_get(row, "worker_started_at"),
+            progress_window_seconds=progress_window,
+            judge_processes=lock.startswith(host_prefix),
+        )
 
         elapsed = None
-        if not progress_stale:
+        if not verdict.is_wedge:
             if row["active_started_at"] is None:
                 continue
             elapsed = now - (_kb._to_epoch(row["active_started_at"]) or now)  # unreadable clock: never reclaim
@@ -812,15 +1066,13 @@ def detect_stale_running(
 
         pid = row["worker_pid"]
 
+        # Bound first, then client (both reapers follow this order so the evidence
+        # names the interpreter that was doing the work even when the client dies
+        # first). The *bound* kill is deferred to ``terminate_bound_after_release``:
+        # only the in-transaction gate below can see an interpreter that bound after
+        # this SELECT, and SIGTERM + grace must not run under the write lock.
         termination = _kb._terminate_reclaimed_worker(
             pid, lock, signal_fn=signal_fn, started_at=_kb._row_get(row, "worker_started_at"))
-        bound_termination = None
-        if progress_stale and bound_alive:
-            # Kill the interpreter that does the work too; terminating only the
-            # client relied on its watcher noticing, which a wedged interpreter
-            # may never do.
-            bound_termination = _terminate_reclaimed_worker(
-                bound["pid"], lock, signal_fn=signal_fn, started_at=bound["started_at"])
 
         # Never release a claim while our own worker is still alive: that would
         # spawn a duplicate beside it. Hold the claim and retry next tick.
@@ -854,25 +1106,23 @@ def detect_stale_running(
                 "timeout_seconds": stale_timeout_seconds,
                 "pid": int(pid) if pid else None,
                 "retry_status": retry_status,
-                "bound_pid": _kb._opt_int(bound["pid"]) if bound else None,
-                "bound_alive": bound_alive if bound else None,
-                "progress_beacon_seen": beacon_seen,
-                "progress_stale": bool(progress_stale),
-                "progress_window_seconds": progress_window,
-                "worker_log": worker_log_evidence(tid) if progress_stale else None,
+                "worker_log": worker_log_evidence(tid) if verdict.is_wedge else None,
+                **verdict.payload(),
+                # This reaper never books a failure: its #151943 contract is that an
+                # absent heartbeat is a supervisor symptom, not a card fault, and the
+                # other two reapers now declare the same field on their own records.
+                "charges_failure": False,
             }
             payload.update(termination)
-            if bound_termination is not None:
-                payload["bound_termination"] = bound_termination
 
-            if progress_stale:
+            if verdict.stall_reason is not None:
                 log_ev = payload["worker_log"] or {}
                 run_id = _kb._end_run(
                     conn, tid,
                     outcome="stalled", status="stalled",
                     error=(
-                        f"worker stalled (progress_beacon_lapsed): bound pid "
-                        f"{payload['bound_pid']} {'alive' if bound_alive else 'not alive'}, "
+                        f"worker stalled ({verdict.stall_reason}): bound pid "
+                        f"{payload['bound_pid']} {'alive' if verdict.bound_alive else 'not alive'}, "
                         f"heartbeat_age_s={_kb._opt_int(hb_age)}, "
                         f"progress_window_s={progress_window}, worker_log="
                         f"{log_ev.get('path')} exists={log_ev.get('exists')} size_bytes={log_ev.get('size_bytes')}"
@@ -893,6 +1143,12 @@ def detect_stale_running(
                 )
                 _kb._append_event(conn, tid, "stale", payload, run_id=run_id)
             reclaimed.append(tid)
+
+        # Committed: the claim is provably released, so the interpreter bound to it
+        # is ours to terminate (outside the write lock).
+        terminate_bound_after_release(
+            conn, verdict, task_id=tid, claim_lock=lock, run_id=run_id,
+            signal_fn=signal_fn)
 
     return reclaimed
 

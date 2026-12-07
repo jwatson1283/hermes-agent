@@ -2432,31 +2432,35 @@ def release_stale_claims(
         # observable progress — reclaim even if the PID is alive (logic loop).
         heartbeat_stale = hb is not None and (now - hb) > DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS
         started_at = _row_get(row, "worker_started_at")
-        # #151943 F1: the spawned client (worker_pid) only polls the owner; the bound
-        # interpreter does the work. Judge extension on the bound pid, and treat a
-        # lapsed progress beacon (beacon seen, heartbeat older than the progress
-        # window) as a stall — with context — instead of extending on the client.
-        run_id_hint = _row_get(row, "current_run_id")
-        bound = _bound_worker_info(conn, row["id"], run_id_hint) if host_local else None
-        bound_alive = bool(bound) and _worker_alive(bound["pid"], bound["started_at"])
-        beacon_seen = bool(bound) and _progress_beacon_seen(conn, row["id"], run_id_hint)
-        progress_stale = beacon_seen and (hb is None or (now - hb) > progress_window)
-        client_alive = bool(row["worker_pid"]) and _worker_alive(row["worker_pid"], started_at)
-        if (host_local and row["worker_pid"] and client_alive
-                and not heartbeat_stale and not progress_stale
-                and (bound is None or bound_alive)):
+        hb_age = (now - hb) if hb is not None else None
+        # #151943 F1 + review H2: one verdict shared with ``enforce_max_runtime`` and
+        # ``detect_stale_running``. The spawned client (worker_pid) only polls the
+        # owner; the bound interpreter does the work, so extension is judged on it,
+        # and a lapsed progress beacon (beacon seen, heartbeat older than the progress
+        # window) is a stall — with context — instead of an extension on the client.
+        verdict = liveness_verdict(
+            conn, row["id"], run_id=_row_get(row, "current_run_id"),
+            heartbeat_age_seconds=hb_age,
+            client_pid=row["worker_pid"], client_fingerprint=started_at,
+            progress_window_seconds=progress_window,
+            judge_processes=host_local,
+        )
+        if (host_local and row["worker_pid"] and verdict.client_alive
+                and not heartbeat_stale and not verdict.is_wedge
+                and verdict.bound_alive is not False):
             _extend_live_stale_claim(conn, row, now, extra={
-                "bound_pid": _opt_int(bound["pid"]) if bound else None,
-                "bound_alive": bound_alive if bound else None,
-                "progress_beacon_seen": beacon_seen,
+                "bound_pid": verdict.bound_pid,
+                "bound_alive": verdict.bound_alive,
+                "progress_beacon_seen": verdict.beacon_seen,
+                "client_alive": verdict.client_alive,
             })
             continue
-        stall_reason = None
-        if progress_stale:
-            stall_reason = "progress_beacon_lapsed"
-        elif bound is not None and not bound_alive and client_alive:
-            stall_reason = "bound_interpreter_gone"
+        stall_reason = verdict.stall_reason
         outcome = "stalled" if stall_reason else "reclaimed"
+        # #151943 review H1/H2: a wedge (lapsed beacon / interpreter gone) never books
+        # a task failure — the card returns to ``ready`` with the counter untouched.
+        # An expired claim with no liveness evidence still books (#111306).
+        charged = books_failure(verdict)
 
         termination = _terminate_reclaimed_worker(
             row["worker_pid"], row["claim_lock"], signal_fn=signal_fn, started_at=started_at,
@@ -2487,50 +2491,55 @@ def release_stale_claims(
                 continue
             if stall_reason:
                 log_ev = worker_log_evidence(row["id"])
-                hb_age = (now - hb) if hb is not None else None
                 error = (
                     f"worker stalled ({stall_reason}): bound pid "
-                    f"{_opt_int(bound['pid']) if bound else None} "
-                    f"{'alive' if bound_alive else 'not alive'} (client pid "
+                    f"{verdict.bound_pid} "
+                    f"{'alive' if verdict.bound_alive else 'not alive'} (client pid "
                     f"{_opt_int(row['worker_pid'])} "
-                    f"{'alive' if client_alive else 'not alive'}), heartbeat_age_s="
+                    f"{'alive' if verdict.client_alive else 'not alive'}), heartbeat_age_s="
                     f"{hb_age}, progress_window_s={progress_window}, worker_log="
                     f"{log_ev['path']} exists={log_ev['exists']} size_bytes={log_ev['size_bytes']}"
                 )
+            payload = {
+                "stale_lock": row["claim_lock"],
+                "worker_pid": _opt_int(row["worker_pid"]),
+                "claim_expires": _to_epoch(row["claim_expires"]),
+                "last_heartbeat_at": hb,
+                "now": now,
+                "host_local": host_local,
+                "heartbeat_stale": bool(heartbeat_stale),
+                "retry_status": retry_status,
+                "charges_failure": charged,
+                "worker_log": worker_log_evidence(row["id"]) if stall_reason else None,
+                **verdict.payload(),
+            }
             run_id = _record_reclaim(
                 conn, row["id"], termination,
                 error=error,
                 outcome=outcome,
-                payload={
-                    "stale_lock": row["claim_lock"],
-                    "worker_pid": _opt_int(row["worker_pid"]),
-                    "claim_expires": _to_epoch(row["claim_expires"]),
-                    "last_heartbeat_at": hb,
-                    "now": now,
-                    "host_local": host_local,
-                    "heartbeat_stale": bool(heartbeat_stale),
-                    "retry_status": retry_status,
-                    "bound_pid": _opt_int(bound["pid"]) if bound else None,
-                    "bound_alive": bound_alive if bound else None,
-                    "client_alive": client_alive,
-                    "progress_beacon_seen": beacon_seen,
-                    "progress_stale": bool(progress_stale),
-                    "progress_window_seconds": progress_window,
-                    "stall_reason": stall_reason,
-                    "worker_log": worker_log_evidence(row["id"]) if stall_reason else None,
-                },
+                payload=payload,
             )
             reclaimed += 1
+        # Committed: the claim is provably released, so the interpreter that was
+        # bound to it is ours to terminate — after the txn, never inside it (a
+        # SIGTERM plus grace poll must not run under the write lock), and never
+        # before it (the in-txn owner gate is what sees an interpreter that bound
+        # between the SELECT and the CAS).
+        terminate_bound_after_release(
+            conn, verdict, task_id=row["id"], claim_lock=row["claim_lock"],
+            run_id=run_id, signal_fn=signal_fn)
         # Own txn, after the reclaim commit (same shape as ``enforce_max_runtime``):
-        # the run ended without a verdict, so it counts toward the breaker and a
-        # trip flips the task to ``blocked`` + ``gave_up`` on top of ``reclaimed``.
-        _record_task_failure(
-            conn, row["id"], error,
-            outcome=outcome, failure_limit=failure_limit,
-            release_claim=False, end_run=False,
-            event_payload_extra={"worker_pid": _opt_int(row["worker_pid"]), "retry_status": retry_status,
-                                 "stall_reason": stall_reason},
-        )
+        # an expired claim with no liveness evidence ended without a verdict, so it
+        # counts toward the breaker and a trip flips the task to ``blocked`` +
+        # ``gave_up`` on top of ``reclaimed``. A wedge does not book (#151943 H2).
+        if charged:
+            _record_task_failure(
+                conn, row["id"], error,
+                outcome=outcome, failure_limit=failure_limit,
+                release_claim=False, end_run=False,
+                event_payload_extra={"worker_pid": _opt_int(row["worker_pid"]), "retry_status": retry_status,
+                                     "stall_reason": stall_reason},
+            )
         # Post-commit observer; every non-reclaim branch ``continue``d above.
         if _kanban_observer_consumed("on_kanban_worker_stale_claim"):
             _fire_kanban_lifecycle_hook(
@@ -4341,4 +4350,7 @@ from hermes_cli.kanban_db_dispatch import (
     _worker_alive,
     _worker_survived_termination,
     _worker_terminal_timeout_env,
+    books_failure,
+    liveness_verdict,
+    terminate_bound_after_release,
 )
