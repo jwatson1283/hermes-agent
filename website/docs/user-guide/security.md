@@ -151,7 +151,7 @@ Some commands are so catastrophic — irreversible filesystem wipes, fork bombs,
 - User explicitly clicking "allow always"
 - An internal caller's pre-confirmed command (`terminal(force=True)`, used by the TUI's remote path completion)
 
-The blocklist is the floor below `--yolo`. It trips **before** the approval layer even sees the command, and there's no override flag. Patterns currently covered (not exhaustive; kept in sync with `approval/detection/patterns.py::HARDLINE_PATTERNS`):
+The blocklist is the floor below `--yolo`. It trips **before** the approval layer even sees the command, and there's no override flag. (One deliberate exception: an operator can release host reboot/shutdown from the floor in the root-owned managed config — see [Host power commands](#host-power-commands-opt-in-reboot-and-shutdown).) Patterns currently covered (not exhaustive; kept in sync with `approval/detection/patterns.py::HARDLINE_PATTERNS`):
 
 | Pattern | Why it's hardline |
 |---|---|
@@ -160,6 +160,7 @@ The blocklist is the floor below `--yolo`. It trips **before** the approval laye
 | `:(){ :\|:& };:` (bash fork bomb) | Pegs the host until reboot |
 | `mkfs.*` on a mounted root device | Formats the live system |
 | `dd if=/dev/zero of=/dev/sd*` | Zeroes a physical disk |
+| `reboot`, `shutdown`, `poweroff`, `halt`, `systemctl reboot`, `systemctl poweroff`, `systemctl halt`, `systemctl kexec`, `init 6`, `telinit 0` | Power-cycles the host out from under everything running on it. The only floor category an operator can release — see [Host power commands](#host-power-commands-opt-in-reboot-and-shutdown) |
 | `format C:`, `Format-Volume`, `Clear-Disk`, `rd /s /q C:\`, `Remove-Item -Recurse C:\` (a literal `-Include *.tmp` filter and a plain `Clear-Disk -WhatIf` preview stay approvable) | Windows analogues: format/wipe a volume or recursively delete a drive root |
 | `Restart-Computer` / `Stop-Computer` (a plain `-WhatIf` preview stays approvable) | Windows analogue of `shutdown`/`reboot` |
 | Piping untrusted URLs to `sh` at the rootfs top level | Remote-code-execution attack vector too broad to approve |
@@ -167,6 +168,128 @@ The blocklist is the floor below `--yolo`. It trips **before** the approval laye
 If you hit the blocklist, the tool call returns an explanatory error to the agent and nothing runs. If a legitimate workflow needs one of these commands (you're the operator of a wipe-and-reinstall pipeline, for example), run it outside the agent.
 
 The floor also fails closed on a command whose shell quoting cannot be parsed (`grep 'unterminated`): the error says `malformed executable payload`. Quoting is judged on the command exactly as written, so shell-valid escapes inside a quoted pattern (`grep -o "[^\"]*" file`) are not malformed, and an escaped quote before a separator (`echo "a\"b"; reboot`) does not hide the command that follows it.
+
+### Host Power Commands: Opt-In Reboot and Shutdown
+
+`reboot`, `shutdown`, `poweroff`, `halt`, the `systemctl` power verbs and `init`/`telinit 6|0` are on the floor by default. An agent has no routine reason to power-cycle the machine it runs on, and there is no undo for whatever the host was doing. Unlike the rest of the blocklist these are not permanently sealed: an operator can release **one category at a time** for the whole machine from the root-owned managed config, and even then the command still needs a human.
+
+| Category | Commands it releases from the floor |
+|---|---|
+| `reboot` | `reboot` (bare, `sudo`, or by path), `shutdown -r` / `--reboot`, `systemctl reboot`, `systemctl kexec`, `init 6`, `telinit 6` |
+| `shutdown` | `shutdown` with `-h` / `-H` / `-P` / `--halt` / `--poweroff` (or no flag at all), `poweroff`, `halt`, `systemctl poweroff`, `systemctl halt`, `init 0`, `telinit 0` |
+
+A command carrying flags from both sides belongs to both categories — see [Ambiguous commands need both categories](#ambiguous-commands-need-both-categories). Mentioning a power word is not a power command: `echo reboot`, `grep -r reboot /var/log`, `systemctl status reboot.service` and `man shutdown` are untouched.
+
+These are host-access rules. An isolated container backend (Docker without host mounts, Modal, Daytona, Vercel Sandbox) skips the floor like every other pattern, so a `reboot` there only restarts the sandbox. A Docker sandbox with host paths bind-mounted takes the normal path.
+
+#### The four keys
+
+```yaml
+# /etc/hermes/config.yaml  — root:root, mode 0644; /etc/hermes root:root, mode 0755
+approvals:
+  allow_reboot: true               # release `reboot` from the floor            (default: false)
+  allow_shutdown: false            # release `shutdown` from the floor          (default: false)
+  reboot_without_approval: false   # also drop the prompt for `reboot`          (default: false)
+  shutdown_without_approval: false # also drop the prompt for `shutdown`        (default: false)
+```
+
+| Key | Default | What it does |
+|---|---|---|
+| `approvals.allow_reboot` | `false` | Releases the `reboot` category from the hardline floor. Every `reboot` command then needs a live human approval. |
+| `approvals.allow_shutdown` | `false` | The same for the `shutdown` category. |
+| `approvals.reboot_without_approval` | `false` | Second level on top of `allow_reboot`: in a session where a person is present, `reboot` runs with **no prompt**. Alone it does nothing. |
+| `approvals.shutdown_without_approval` | `false` | The same for `shutdown` on top of `allow_shutdown`. |
+
+Use a YAML boolean (`true`); the truthy strings `true`, `yes`, `on` and `1` are accepted too. The two flags are independent — releasing `reboot` does not release `shutdown`, and a command that needs both stays blocked until both are on.
+
+#### Read only from the root-owned managed config
+
+These four keys are the one approval setting Hermes does **not** read from `~/.hermes/config.yaml`. The agent's terminal runs as the same user that owns `~/.hermes/config.yaml` and `~/.hermes/.env`, so a value kept there is a value the agent could have written itself, by more routes than a command filter can enumerate. The keys come from the fixed path `/etc/hermes/config.yaml`, and every check fails closed:
+
+- the file **and** the `/etc/hermes` directory must be owned by root (`uid 0`);
+- neither may be a symlink (checked with `os.lstat`, not `os.stat`);
+- neither may be group- or world-writable — `0644` for the file, `0755` for the directory; a `0664` file or a `0775` directory turns all four keys off;
+- a missing or unreadable file, malformed YAML, or a platform with no POSIX ownership model (Windows: no `os.getuid`) leaves all four keys `false`.
+
+An ignored value is not silent. The first time a truthy power key is seen in the user config, Hermes logs:
+
+```text
+approvals.allow_reboot in the user config.yaml is ignored: host reboot/shutdown keys are read only
+from the managed config (/etc/hermes/config.yaml; keep it root-owned).
+```
+
+:::warning
+`HERMES_MANAGED_DIR` does **not** relocate these keys — they are read from the literal `/etc/hermes/config.yaml` (see [Managed Scope](./managed-scope.md#the-host-power-keys-are-not-relocatable)). `hermes config set approvals.allow_reboot true` writes the *user* config and has no effect on host power; the operator edits `/etc/hermes/config.yaml` as root. An agent-initiated write to any of these keys is itself hardline-blocked (`agent edit of host power approval settings`), so the agent cannot grant itself this capability.
+:::
+
+#### Opting in is not auto-run
+
+`allow_reboot` / `allow_shutdown` lift a command off the floor into a **human-only gate**. When a person is present the prompt offers `once` / `deny` only, is never sent to the smart-approval guardian LLM, and persists nothing — no "allow always", no session approval, no allowlist entry. Nothing else in the approval stack can approve a power command:
+
+- `--yolo` / `/yolo`, and `approvals.mode: off`
+- `approvals.command_allowlist` and earlier session approvals
+- `approvals.mode: smart` — no guardian verdict, no auto-approve
+- cron `approve` mode and every other unattended approve-mode
+- a prepared/batched approval confirmed for the dangerous-command layer
+
+One exception worth knowing: a pre-confirmed internal caller (`terminal(force=True)`, used by the TUI's remote path completion) gets only the floor check, so once a category is opted in it runs that power command without the human gate. The floor still blocks it while the category is not opted in.
+
+#### Verify the opt-in took effect
+
+`hermes approvals test` dry-runs the real guards (it never executes or prompts) and uses this same
+root-owned reader, so it reports the operator's actual state:
+
+```bash
+hermes approvals test -- reboot
+```
+
+| Verdict | Exit | Meaning |
+|---|---|---|
+| `hardline-deny` | 3 | Not opted in, or the managed file failed an ownership check. The `detail` line names the key to set. |
+| `ask-approval` | 2 | `allow_<category>` is in force: the command would ask a human. |
+| `allow` | 0 | `allow_<category>` **and** `<category>_without_approval` are both in force, and a session with a person present would run it unprompted. |
+
+```
+$ hermes approvals test -- reboot
+command : reboot
+env-type: local
+verdict : hardline-deny  (exit 3)
+rule    : system reboot
+detail  : matches the hardline blocklist (never bypassable, blocked even under --yolo / approvals.mode=off); opt in with approvals.allow_reboot: true in the root-owned /etc/hermes/config.yaml
+```
+
+The `--env-type` flag matters here: `--env-type docker` (an isolated backend) reports `allow` for
+every command, because the runtime skips the guards there.
+
+#### When nobody can answer, it is denied
+
+A power command always fails when there is no person to ask, even with both levels on:
+
+- cron / scheduled runs;
+- `hermes chat -q` (single-query) runs;
+- unattended platforms (webhook, `msgraph_webhook`) and unattended turns;
+- background / detached forks, and any headless run with no approval surface.
+
+There is deliberately no third "unattended" setting. A scheduled job or a webhook payload can never power-cycle a host on its own. `*_without_approval` removes the prompt only where a person is already there — an interactive CLI session, or a chat that can render the approval card.
+
+#### Ambiguous commands need both categories
+
+Flag combinations that could reboot *or* shut down match both categories and stay on the floor unless **both** `allow_reboot` and `allow_shutdown` are set:
+
+```text
+shutdown -r -h now
+shutdown --reboot --halt now
+reboot -p
+poweroff --reboot
+```
+
+With both categories released they need a human approval like any other power command, and run prompt-free only when both `reboot_without_approval` and `shutdown_without_approval` are set. An opted-in category never widens the other one: enabling `reboot` alone leaves `reboot -p` blocked.
+
+#### Re-read on every command
+
+The managed file is re-read for each command, so an edit takes effect immediately — no restart. If the file changes between the floor check and the gate, the gate sees a category that is no longer opted in and blocks at the floor instead of falling through to a prompt.
+
+The default posture is unchanged: a one-off reboot belongs in a shell outside the agent. This opt-in exists for hosts whose whole job is to be rebooted (test runners, image builders, kiosk recovery), and even there a person still has to answer the prompt unless `*_without_approval` is set as well.
 
 ### User-Defined Deny Rules (`approvals.deny`)
 

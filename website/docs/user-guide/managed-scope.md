@@ -76,6 +76,23 @@ left user-settable. `hermes doctor` reports the *resolved* managed directory so
 a redirect is visible.
 :::
 
+### The host power keys are not relocatable
+
+One group of keys ignores `HERMES_MANAGED_DIR` on purpose: `approvals.allow_reboot`,
+`approvals.allow_shutdown`, `approvals.reboot_without_approval` and
+`approvals.shutdown_without_approval` (see [Security — Host power
+commands](./security.md#host-power-commands-opt-in-reboot-and-shutdown)). They decide whether the
+agent can run a host reboot/shutdown at all, so they are read from the literal
+`/etc/hermes/config.yaml` — a directory this page's `HERMES_MANAGED_DIR` knob exists to move, and one
+a user-owned `.env` can therefore set. Relocation is not honoured for these four keys even when the
+rest of managed scope is relocated.
+
+They also carry a stricter, independent ownership check, evaluated per command against the fixed path
+(directory and file both `uid 0`, neither a symlink, neither group- or world-writable). A managed
+directory that is fine for ordinary pins — say `0775` — still leaves every power key `false`. That is
+deliberate: it is the difference between "the org pinned a preference" and "this machine may
+power-cycle itself".
+
 ## Precedence
 
 For the keys a managed layer specifies, the order is (highest wins):
@@ -165,6 +182,14 @@ loudly and ignored — it never blocks startup, but the admin should check
   agent from setting a different value inside its own subprocess shell. v1 is a
   management-convenience boundary against a normal user, not an un-escapable
   sandbox.
+- **The host power keys are stricter than the rest of managed scope.** They are
+  read only from the fixed `/etc/hermes/config.yaml` (never the user config,
+  never a relocated directory), the ownership/mode check runs per command against
+  that fixed path, and an agent edit naming any of the four keys is itself
+  hardline-blocked. A user-writable managed directory therefore *disables* them
+  rather than making them advisory. Even enabled, they only open a
+  human-approval path — see [Security — Host power
+  commands](./security.md#host-power-commands-opt-in-reboot-and-shutdown).
 
 The following are intentionally **out of scope for v1** and may come later:
 

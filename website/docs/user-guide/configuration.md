@@ -3300,6 +3300,38 @@ approvals:
 
 Patterns are case-insensitive fnmatch globs and must be quoted in YAML (a bare leading `*` is a parse error). See [Security — User-Defined Deny Rules](./security.md#user-defined-deny-rules-approvalsdeny) for details.
 
+### Host reboot/shutdown opt-in
+
+`reboot`, `shutdown`, `poweroff`, `halt`, `systemctl reboot` / `poweroff` / `halt` / `kexec` and `init`/`telinit 6|0` sit on the [hardline blocklist](./security.md#hardline-blocklist-always-on-floor) — blocked outright, not prompted. An operator can release one category at a time, and only from the root-owned managed config:
+
+```yaml
+# /etc/hermes/config.yaml  (root-owned, 0644 — NOT ~/.hermes/config.yaml)
+approvals:
+  allow_reboot: true               # release `reboot` from the floor            (default: false)
+  allow_shutdown: false            # release `shutdown` from the floor          (default: false)
+  reboot_without_approval: false   # also drop the prompt for `reboot`          (default: false)
+  shutdown_without_approval: false # also drop the prompt for `shutdown`        (default: false)
+```
+
+| Key | Default | Effect |
+|---|---|---|
+| `approvals.allow_reboot` | `false` | `reboot` leaves the hardline floor; a live human approval is still required every time |
+| `approvals.allow_shutdown` | `false` | Same for `shutdown`, `poweroff` and `halt` |
+| `approvals.reboot_without_approval` | `false` | With `allow_reboot`: runs `reboot` with no prompt in a session where a person is present |
+| `approvals.shutdown_without_approval` | `false` | With `allow_shutdown`: same for the shutdown category |
+
+Details that matter:
+
+- These four keys are read **only** from `/etc/hermes/config.yaml`, and only when that file *and* its directory are root-owned, non-symlink and not group/world-writable. Any deviation — including a `0664` file — leaves every key `false`.
+- Setting a key in `~/.hermes/config.yaml` has no effect; Hermes logs a one-time warning naming the ignored key. `hermes config set approvals.allow_reboot true` writes that user file, so it changes nothing about host power.
+- `<category>_without_approval` alone does nothing: it needs its `allow_<category>` partner, and only removes the prompt where a person is present.
+- Cron, `hermes chat -q`, unattended platforms and headless runs are denied regardless of these keys.
+- Ambiguous commands (`shutdown -r -h`, `reboot -p`, `poweroff --reboot`) match both categories and need both `allow_*` keys.
+- The agent cannot turn these on: editing any of the four keys is itself on the hardline blocklist.
+- Confirm what the operator's file actually does with `hermes approvals test -- reboot`: exit `3` = still blocked (not opted in, or a failed ownership check), `2` = would prompt a human, `0` = would run unprompted.
+
+See [Security — Host power commands](./security.md#host-power-commands-opt-in-reboot-and-shutdown) for the full command list, the human-only gate and the ownership checklist.
+
 ### Custom smart-approval policy
 
 `approvals.smart_policy` lets you append your own rules to the smart-approval reviewer's instructions. When set, the text is added to the guardian LLM's system prompt (the trusted channel — never alongside the untrusted command text), so you can tighten or relax its judgment for your environment without editing code:
