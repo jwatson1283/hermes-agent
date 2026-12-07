@@ -23,6 +23,9 @@ framing is kept (that is how session ids and SHAs legitimately enter a
 summary — see the pattern comment at ``_PROSE_CREDENTIAL_RES``).
 """
 
+import copy
+import json
+from contextlib import nullcontext
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -357,3 +360,139 @@ def test_compress_force_summary_contains_no_prose_credentials():
     summary_text = "\n".join(str(m.get("content") or "") for m in compressed)
     assert any(m.get("_compressed_summary") for m in compressed)
     _assert_clean(summary_text, PW, API_KEY)
+
+
+# ---------------------------------------------------------------------------
+# Review rework (#151656, t_14ed3c29): gate drift, micro output, in-place
+# mutation, short passwords, timestamp corruption. Every case below was
+# measured against dc3b25f2e7 first — P1/P3/P4/P5 fail there, P2 leaks there.
+# ---------------------------------------------------------------------------
+
+# P1 — every credential-noun form the patterns are built from must pass the
+# gate prefilter. passphrase/passcode/mot-de-passe were missing from the
+# hand-written gate copy and silently inert (review P1, blocking).
+NOUN_FORMS = [
+    "password", "passwd", "passphrase", "passcode", "pwd",
+    "credential", "credentials", "secret", "secret key",
+    "api key", "access key", "private key",
+    "auth token", "authentication token", "access token", "bearer token",
+    "token", "key", "senha", "contraseña", "contrasena", "passwort",
+    "mot de passe",
+]
+
+
+@pytest.mark.parametrize("alt", NOUN_FORMS)
+def test_gate_covers_every_credential_noun(alt):
+    assert _redact_compaction_text(f"the {alt} is {PW}") == f"the {alt} is ***"
+
+
+def test_french_mot_de_passe_est_redacted():
+    # The FR case from t_ab93692c: same gate-drift root cause as P1.
+    assert _redact_compaction_text(f"le mot de passe est {PW}") == "le mot de passe est ***"
+
+
+def test_noun_forms_match_noun_vocabulary():
+    # Guards the parametrize list against the source vocabulary going stale.
+    import re
+
+    from agent.context_compressor import _PROSE_CREDENTIAL_NOUN
+
+    for alt in NOUN_FORMS:
+        assert re.search(_PROSE_CREDENTIAL_NOUN, alt, re.IGNORECASE), alt
+
+
+def test_gate_regex_derived_from_noun_vocabulary():
+    # Anti-drift lock: the gate must be built from _PROSE_CREDENTIAL_NOUN,
+    # not a second hand-maintained copy (the P1 bug).
+    from agent.context_compressor import (
+        _PROSE_CREDENTIAL_GATE_RE,
+        _PROSE_CREDENTIAL_NOUN,
+    )
+
+    assert _PROSE_CREDENTIAL_NOUN in _PROSE_CREDENTIAL_GATE_RE.pattern
+    for alt in NOUN_FORMS:
+        assert _PROSE_CREDENTIAL_GATE_RE.search(alt), alt
+
+
+# P2 — micro-compaction LLM output crosses the same persistence boundary as
+# batch output and must be redacted before it is stored/rendered (review P2).
+def test_micro_summarize_one_redacts_llm_output():
+    c = _compressor()
+    echoed = f"## Summary\nThe user's staging database password is {PW}"
+    with (
+        patch("agent.auxiliary_client.call_llm", return_value=_response(echoed)),
+        patch("agent.auxiliary_client.aux_interrupt_protection", return_value=nullcontext()),
+    ):
+        out = c._micro_summarize_one("an absorbed exchange")
+    assert out is not None
+    # Storage site is `self._micro_compact_rolling_summary = updated_summary`
+    # (micro_compaction.py) and the marker renders from it — assert both clean.
+    c._micro_compact_rolling_summary = out
+    marker = c._render_micro_marker_content(c._micro_compact_rolling_summary)
+    _assert_clean(out, PW)
+    _assert_clean(marker, PW)
+    assert "***" in out
+
+
+# P3 — the standalone replay must not mutate the caller's live in-flight row:
+# _fresh_compaction_message_copy is shallow, so part dicts and the
+# display_metadata dict are shared until copied (review P3).
+def test_reappend_inflight_does_not_mutate_source_row():
+    cc = _compressor()
+    carrier = _carrier()
+    tail = {"role": "assistant", "content": "working"}
+    inflight = {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": f"Bearer {BEARER} use this"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+        ],
+        "display_metadata": {"typed_ask": f"the password is {PW}", "other": 3},
+    }
+    before = json.dumps(inflight, sort_keys=True, default=str)
+    snapshot = copy.deepcopy(inflight)
+
+    out = cc._reappend_inflight_user_task([carrier, tail], inflight)
+
+    # Byte-identical after the call...
+    assert inflight == snapshot
+    assert json.dumps(inflight, sort_keys=True, default=str) == before
+    # ...while the replay row itself is still redacted.
+    replay = out[-1]
+    _assert_clean(str(replay.get("content")), BEARER)
+    _assert_clean(str(replay.get("display_metadata")), PW)
+    assert "***" in str(replay.get("display_metadata"))
+
+
+# P4 — 8-11 char human passwords with digit+upper+symbol must redact;
+# the 12-char floor remains for two-class values (review P4).
+@pytest.mark.parametrize("value", ["P@ssw0rd99", "Tr0ub4dor&3", "Abc123!x"])
+def test_short_three_class_passwords_redacted(value):
+    assert _redact_compaction_text(f"the password is {value}") == "the password is ***"
+
+
+def test_lowercase_only_passphrase_documented_residual():
+    # Deliberate residual (P4 decision): lowercase-only, no digit — kept.
+    text = "the password is correcthorsebatterystaple"
+    assert _redact_compaction_text(text) == text
+
+
+def test_seven_char_value_below_floor_kept():
+    # Below the 8-char three-class floor: ordinary short prose stays intact.
+    text = "the password is Abc12!x"
+    assert _redact_compaction_text(text) == text
+
+
+# P5 — copula/separator handling must never corrupt timestamps (review P5):
+# "expires" must not donate its "es" tail as a copula, and a date value
+# followed by ":" must never be partially masked.
+@pytest.mark.parametrize(
+    "text",
+    [
+        "the token expires 2026-12-06T20:00:00Z and must be renewed",
+        "the key metric was 2026-12-06T20:00 latency",
+        "the password policy is 2026-12-06T20:00 enforced",
+    ],
+)
+def test_timestamps_after_copulas_unchanged(text):
+    assert _redact_compaction_text(text) == text
