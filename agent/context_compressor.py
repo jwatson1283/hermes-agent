@@ -1086,12 +1086,114 @@ _PATH_MENTION_RE = re.compile(r"(?:/|~/?|[A-Za-z]:\\)[^\s`'\")\]}<>]+")
 # model may re-emit it as an active directive on the next turn, triggering bogus attachment sends (#14665).
 _MEDIA_DIRECTIVE_RE = re.compile(r"MEDIA:\S+")
 
+# Prose credential phrasings carry no syntax for agent.redact's assignment/prefix passes:
+# "The staging database password is <v>" survived _redact_compaction_text verbatim while
+# "password: <v>" was masked (measured on issue #151656's 18-char reproducer value), and the
+# code-built compaction sections (verbatim user quotes, task snapshot, auto-focus, in-flight
+# restatement) quote user turns directly, so the full value reached the persisted summary
+# and state.db. These patterns run only at this boundary, require a credential noun (or an
+# explicit handoff/login phrase), and require the value to look token-like, so ordinary prose
+# ("the password is required") is untouched. Prose-detected values are replaced wholesale
+# with "***": agent.redact's head/tail mask policy for syntax-keyed shapes is unchanged.
+# Bare token-like strings with no credential framing are deliberately kept: they are how
+# session ids, SHAs and handles legitimately enter a summary.
+_PROSE_CREDENTIAL_NOUN = (
+    r"(?:password|passwd|passphrase|passcode|pwd|credentials?|secret(?:\s+key)?|"
+    r"api[-\s]?key|access[-\s]?key|private[-\s]?key|auth(?:entication)?[-\s]?token|"
+    r"access[-\s]?token|bearer[-\s]?token|token|key|senha|contrase(?:ñ|n)a|passwort|"
+    r"mot\s*de\s*passe)"
+)
+_PROSE_CREDENTIAL_TOKEN = r"[A-Za-z0-9][A-Za-z0-9_\-./+~%!@#$^*=]{11,}"
+_PROSE_CREDENTIAL_RES = (
+    re.compile(
+        r"(?P<prefix>(?<![A-Za-z0-9_])" + _PROSE_CREDENTIAL_NOUN
+        + r"(?:\s+\w+){0,3}?\s*(?:is|was|are|equals?|ist|est|é|es|e|:|:=|=|/)\s*[\"'`(\[]?\s*)"
+        + r"(?P<value>" + _PROSE_CREDENTIAL_TOKEN + r")",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?P<prefix>(?<![A-Za-z0-9_])(?:here\s+it\s+is|here(?:'s|\s+is)\s+(?:it|(?:the\s+)?"
+        + _PROSE_CREDENTIAL_NOUN
+        + r"))\s*[:\-—–]?\s*[\"'`(\[]?\s*)"
+        + r"(?P<value>" + _PROSE_CREDENTIAL_TOKEN + r")",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?P<prefix>(?<![A-Za-z0-9_])(?:login|log[-\s]?in|credentials?|user(?:name)?)\b"
+        r"[^/\n<>\"'`]{0,40}/[\"'`(\[]?\s*)"
+        + r"(?P<value>" + _PROSE_CREDENTIAL_TOKEN + r")",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?P<prefix>(?<![A-Za-z0-9_])Bearer\s+[\"'`(\[]?\s*)"
+        + r"(?P<value>" + _PROSE_CREDENTIAL_TOKEN + r")",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?P<prefix>(?<![A-Za-z0-9_])(?:passwd|pwd|senha)\s+[\"'`(\[]?\s*)"
+        + r"(?P<value>" + _PROSE_CREDENTIAL_TOKEN + r")",
+        re.IGNORECASE,
+    ),
+)
+_PROSE_CREDENTIAL_GATE_RE = re.compile(
+    r"password|passwd|pwd|senha|contras|passwort|credential|secret|token|\bkey\b|"
+    r"api[-\s]?key|bearer|here\s+(?:is|it)|login",
+    re.IGNORECASE,
+)
+_PROSE_CREDENTIAL_PLACEHOLDERS = frozenset({
+    "changeme", "example", "placeholder", "redacted", "masked", "your-password",
+    "your_password", "password-here", "password_here",
+})
+
+
+def _looks_like_prose_credential(value: str) -> bool:
+    """Token-like shape check for prose-detected values (see the pattern comment above).
+
+    Requires mixed character classes (digit+upper/symbol, or 20+ chars with a digit) so
+    ordinary words after "is" never match; a lowercase-only passphrase after a credential
+    noun is indistinguishable from prose here and stays covered only by the syntax-keyed
+    passes in agent.redact.
+    """
+    token = value.strip("\"'`")
+    if not 12 <= len(token) <= 512 or "..." in token:
+        return False  # too short to judge, or already head/tail-masked by agent.redact
+    lowered = token.lower()
+    if lowered in _PROSE_CREDENTIAL_PLACEHOLDERS or lowered.startswith(
+        ("changeme", "example", "placeholder", "your-", "your_", "redacted", "masked", "xxxx")
+    ):
+        return False
+    if token[0] in "$/<~\\" or "://" in token or len(set(token)) < 4:
+        return False
+    if "/" in token and (token.count("/") >= 2 or "." in token):
+        return False  # path-like, not a credential
+    has_digit = any(c.isdigit() for c in token)
+    has_upper = any(c.isupper() for c in token)
+    has_lower = any(c.islower() for c in token)
+    has_symbol = any(not c.isalnum() for c in token)
+    if has_digit and (has_upper or has_symbol):
+        return True
+    if has_upper and has_lower and has_symbol:
+        return True
+    return len(token) >= 20 and has_digit and (has_lower or has_upper)
+
+
+def _mask_prose_credential(match: re.Match[str]) -> str:
+    value = match.group("value")
+    stripped = value.rstrip(".")
+    if not _looks_like_prose_credential(stripped):
+        return match.group(0)
+    return match.group("prefix") + "***" + value[len(stripped):]
+
 
 def _redact_compaction_text(text: Any) -> str:
     """Redact text that crosses a compaction summary boundary (strict mode).
     ``force=True`` overrides ``security.redact_secrets: false``; URL credentials are redacted too, since
     summaries persist and re-enter every later prompt."""
-    return redact_derived_text(text)
+    redacted = redact_derived_text(text)
+    if redacted and _PROSE_CREDENTIAL_GATE_RE.search(redacted):
+        for pattern in _PROSE_CREDENTIAL_RES:
+            redacted = pattern.sub(_mask_prose_credential, redacted)
+    return redacted
 
 
 def _dedupe_append(items: list[str], value: str, *, limit: int) -> None:
@@ -4361,7 +4463,7 @@ Write only the summary body. Do not include any preamble or prefix."""
         # Keep any reply pointer: the restated task still needs its disambiguation.
         if not _restated_request_text(inflight.get("content")):
             return compressed
-        task_text = _request_text_as_typed(inflight.get("content"))
+        task_text = _redact_compaction_text(_request_text_as_typed(inflight.get("content")))
 
         if not self.quiet_mode:
             logger.info(
@@ -4394,6 +4496,19 @@ Write only the summary body. Do not include any preamble or prefix."""
                 _INFLIGHT_TASK_REPLAY_HEADER + "\n",
                 prepend=True,
             )
+        # The restated row crosses the same persistence boundary as the summary sections:
+        # redact prose credentials in multimodal text parts and in typed-ask metadata copied
+        # from the in-flight turn, which task_text above does not cover (#151656).
+        replay_content = replay.get("content")
+        if isinstance(replay_content, list):
+            for part in replay_content:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    part["text"] = _redact_compaction_text(part["text"])
+        ask_metadata = replay.get("display_metadata")
+        if isinstance(ask_metadata, dict):
+            for field, field_value in ask_metadata.items():
+                if isinstance(field_value, str):
+                    ask_metadata[field] = _redact_compaction_text(field_value)
         drop_stale_api_content(replay)
 
         # The replay is a replacement for the in-flight row, not an additional
