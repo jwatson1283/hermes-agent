@@ -15,6 +15,7 @@ import contextlib
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import tomllib
 from dataclasses import dataclass
@@ -73,6 +74,22 @@ _GIT_PROVENANCE_TIMEOUT_SECONDS = 3
 _GIT_OUTPUT_CAP_BYTES = 1024 * 1024
 
 
+def _tree_kill(proc: subprocess.Popen) -> None:
+    """Best-effort tree-kill through the shared helper (``kill_and_drain``'s), else the direct child.
+
+    ``_subprocess_compat.kill_process_tree`` swallows its own failures by contract, so the only
+    thing that can fail here is the import itself (partial install / import cycle) — and then a
+    plain ``proc.kill()`` keeps the cleanup at least as good as it was before.
+    """
+    try:
+        from hermes_cli._subprocess_compat import kill_process_tree
+    except ImportError:
+        with contextlib.suppress(OSError):
+            proc.kill()
+        return
+    kill_process_tree(proc)
+
+
 def _run_bounded(argv: list[str], cwd: str, *, timeout: float = _GIT_PROVENANCE_TIMEOUT_SECONDS) -> tuple[int, str] | None:
     """Run ``argv`` with a hard deadline on every platform (#151943 F3).
 
@@ -83,17 +100,36 @@ def _run_bounded(argv: list[str], cwd: str, *, timeout: float = _GIT_PROVENANCE_
     stdout to a temp file instead: ``wait()`` then only waits for the direct
     child, and the reap after kill is bounded. Returns ``(returncode, stdout)``
     or None on spawn failure/timeout.
+
+    Two layers, deliberately separate:
+
+    * the temp file makes the *deadline* hard — nothing has to be read back, so
+      a descendant that survives the kill cannot hold this call open;
+    * ``_subprocess_compat.kill_process_tree`` on the timeout path is
+      best-effort *cleanup* of the child's tree, not the bound. ``proc.kill()``
+      alone would orphan what git starts (``git-remote-https``, credential
+      helpers, ``core.fsmonitor``, hook children) with the repo's lock files
+      still held; the shared helper is the same one
+      :func:`hermes_cli._subprocess_compat.bounded_probe_run` uses, so the two
+      runners cannot drift on kill semantics.
+
+    POSIX children get their own process group (``process_group=0``, Python
+    ≥3.11) so that cleanup can signal the whole group when the child leads it —
+    the same spawn contract as ``bounded_git_probe``. Stdin is DEVNULL and
+    stdout is a file, so a new group never changes what the probe can read.
     """
+    # Skip the job/group plumbing on Windows, where a new process group cannot be requested this way.
+    spawn_kwargs: dict = {} if sys.platform == "win32" else {"process_group": 0}
     try:
         with tempfile.TemporaryFile() as out:
             proc = subprocess.Popen(
                 argv, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL,
-                cwd=cwd,
+                cwd=cwd, **spawn_kwargs,
             )
             try:
                 returncode = proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                _tree_kill(proc)
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     proc.wait(timeout=2)
                 return None

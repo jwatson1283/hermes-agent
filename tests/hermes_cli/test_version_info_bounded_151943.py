@@ -15,8 +15,10 @@ win32 with a documented skip; a green POSIX run would prove nothing about it.
 
 from __future__ import annotations
 
+import os
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -30,9 +32,68 @@ time.sleep(20)
 
 _SLEEP_SCRIPT = "import time; time.sleep(20)"
 
+# A tracked tree: the grandchild records its own pid and keeps appending to a tick
+# file, so "is it still running?" is answered by behaviour instead of by a pid check
+# (no PID-reuse window, no zombie ambiguity).
+_TRACKED_GRANDCHILD = """
+import os, sys, time
+pidfile, tick = sys.argv[1], sys.argv[2]
+with open(pidfile, "w") as fh:
+    fh.write(str(os.getpid()))
+while True:
+    with open(tick, "a") as fh:
+        fh.write("x")
+    time.sleep(0.05)
+"""
+
+_TRACKED_PARENT = """
+import os, sys, subprocess, time
+pidfile, tick = sys.argv[1], sys.argv[2]
+here = os.path.dirname(os.path.abspath(__file__))
+subprocess.Popen([sys.executable, os.path.join(here, "grand_tick.py"), pidfile, tick])
+time.sleep(20)
+"""
+
 
 def _py(code: str) -> list[str]:
     return [sys.executable, "-c", code]
+
+
+def _write_tracked_tree(tmp_path: Path) -> tuple[str, Path, Path]:
+    (tmp_path / "grand_tick.py").write_text(_TRACKED_GRANDCHILD, encoding="utf-8")
+    parent = tmp_path / "parent.py"
+    parent.write_text(_TRACKED_PARENT, encoding="utf-8")
+    return str(parent), tmp_path / "grand.pid", tmp_path / "grand.tick"
+
+
+def _wait_for_pid(pidfile: Path, timeout: float = 5.0) -> int | None:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        text = pidfile.read_text().strip() if pidfile.exists() else ""
+        if text:
+            return int(text)
+        time.sleep(0.02)
+    return None
+
+
+def _size(path: Path) -> int:
+    return path.stat().st_size if path.exists() else 0
+
+
+def _pid_running(pid: int) -> bool:
+    """True when *pid* is a live process; a zombie counts as dead."""
+    try:
+        import psutil
+    except ImportError:  # pragma: no cover - psutil is a hard dependency of this repo
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return False
+        return True
+    try:
+        return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return False
 
 
 class TestRunBounded:
@@ -74,6 +135,29 @@ class TestRunBounded:
         elapsed = time.monotonic() - started
         assert ran is None
         assert elapsed < 6.0
+
+    def test_timeout_kills_the_child_tree(self, tmp_path):
+        """Cleanup is a separate guarantee from the deadline (#151943 M1).
+
+        ``proc.kill()`` bounded the wait but leaked the tree: what git starts
+        (``git-remote-https``, credential helpers, hook children) kept running with
+        the repo's lock files still held. The grandchild here inherits stdout and
+        keeps appending to a tick file, so "still running" is answered by behaviour
+        rather than by a pid lookup.
+        """
+        parent, pidfile, tick = _write_tracked_tree(tmp_path)
+        started = time.monotonic()
+        ran = version_info._run_bounded(
+            [sys.executable, parent, str(pidfile), str(tick)], cwd=str(tmp_path), timeout=1.5)
+        assert ran is None
+        assert time.monotonic() - started < 6.0, "the deadline must not wait on the tree"
+        pid = _wait_for_pid(pidfile)
+        assert pid is not None, "the grandchild never started: the harness raced the timeout"
+        time.sleep(0.3)  # give a survivor time to write one more tick after the reap
+        before = _size(tick)
+        time.sleep(0.6)
+        assert _size(tick) == before, "the grandchild is still running: its tick file keeps growing"
+        assert not _pid_running(pid), f"grandchild pid {pid} survived the timeout"
 
     def test_output_is_capped(self, tmp_path):
         ran = version_info._run_bounded(

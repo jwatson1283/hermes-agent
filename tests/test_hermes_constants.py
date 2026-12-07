@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -163,12 +164,74 @@ class TestGetProcessHermesHome:
 
 
 
+def _grandchild_running(marker: str) -> bool:
+    """True when a live (non-zombie) process still carries *marker* in its cmdline."""
+    try:
+        import psutil
+    except ImportError:  # pragma: no cover - psutil is a hard dependency of this repo
+        return False
+    for proc in psutil.process_iter(["cmdline"]):
+        try:
+            if any(marker in part for part in (proc.info["cmdline"] or ())):
+                if proc.status() != psutil.STATUS_ZOMBIE:
+                    return True
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return False
+
+
 class TestNodeToolRunnable:
-    """Empty executable paths cannot be probed."""
+    """A version probe is bounded, and empty executable paths are never probed."""
 
     def test_none_and_empty_rejected(self):
         assert node_tool_runnable(None) is False
         assert node_tool_runnable("") is False
+
+    def test_probe_returns_stdout_and_exit_code(self):
+        """The wrapper keeps ``run()``'s result shape: callers read ``returncode``/``stdout``."""
+        ran = hermes_constants._run_version_probe([sys.executable, "--version"])
+        assert ran is not None
+        assert ran.returncode == 0
+        assert ran.stdout.strip()
+
+    def test_real_binary_is_probed_and_passes(self):
+        """A working binary answers ``--version`` with exit 0 (the interpreter stands in for node)."""
+        assert node_tool_runnable(sys.executable) is True
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="the stand-in binary is a POSIX shebang script")
+    def test_binary_that_fails_its_probe_is_not_runnable(self, tmp_path):
+        fake = tmp_path / "node"
+        fake.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        fake.chmod(0o755)
+        assert node_tool_runnable(str(fake)) is False
+
+    def test_hung_probe_returns_none_within_its_deadline(self):
+        """A wedged ``--version`` must not wedge the caller (#151943 F3)."""
+        started = time.monotonic()
+        ran = hermes_constants._run_version_probe(
+            [sys.executable, "-c", "import time; time.sleep(30)"], timeout=0.5)
+        assert ran is None
+        assert time.monotonic() - started < 6.0
+
+    def test_probe_deadline_survives_a_pipe_holding_grandchild(self):
+        """The Windows shape behind #151943: ``npm.cmd`` -> ``cmd.exe`` -> ``node.exe``.
+
+        Killing the shim leaves ``node.exe`` holding duplicates of the captured stdout handle,
+        and ``subprocess.run``'s post-kill ``communicate()`` waits on those handles forever. The
+        shared runner bounds ``communicate``, tree-kills and drains instead — so the grandchild
+        must be gone when the probe returns, not merely abandoned.
+        """
+        marker = f"hermes-probe-grandchild-{os.getpid()}-{time.monotonic_ns()}"
+        script = (
+            "import subprocess, sys, time; "
+            f"subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)  # {marker}']); "
+            "time.sleep(20)"
+        )
+        started = time.monotonic()
+        ran = hermes_constants._run_version_probe([sys.executable, "-c", script], timeout=1.0)
+        assert ran is None
+        assert time.monotonic() - started < 6.0
+        assert not _grandchild_running(marker), "the probe timed out but its grandchild survived"
 
 
 class TestIsContainer:

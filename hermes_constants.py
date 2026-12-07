@@ -587,16 +587,30 @@ def _candidate_node_command_names(command: str) -> list[str]:
     # Prefer npm.cmd: PowerShell may block npm.ps1 by policy; CreateProcess cannot launch a bare .ps1.
     return _WINDOWS_NODE_SHIMS.get(base.lower(), [f"{base}.cmd", f"{base}.exe", base])
 
-def _run_version_probe(argv: list[str], **kwargs):
-    """Run a hidden ``--version`` probe; ``None`` when it cannot run."""
-    import subprocess
+
+# A `--version` probe answers in milliseconds; anything near this is a wedged shim, not a slow one.
+_VERSION_PROBE_TIMEOUT_SECONDS = 10
+
+
+def _run_version_probe(argv: list[str], *, timeout: float = _VERSION_PROBE_TIMEOUT_SECONDS,
+                       env: Mapping[str, str] | None = None, cwd: str | None = None):
+    """Run a hidden ``--version`` probe; ``None`` when it cannot run or overruns *timeout*.
+
+    Bounded through the one shared runner
+    (:func:`hermes_cli._subprocess_compat.bounded_probe_run`), never
+    ``subprocess.run(capture_output=True, timeout=...)`` — #151943 F3. A Node/npm shim is exactly
+    the grandchild pattern that defeats a ``run()`` deadline on Windows: ``npm.cmd`` is a batch file
+    read by ``cmd.exe``, so the tree is ``npm`` -> ``cmd.exe`` -> ``node.exe``, and killing the
+    ``cmd.exe`` leaves ``node.exe`` holding duplicates of the captured stdout handle. ``run()``'s
+    post-kill ``communicate()`` then waits on that handle, so the "10 second" probe never returns.
+    The shared runner bounds ``communicate``, tree-kills (Job Object on Windows, process group on
+    POSIX) and abandons the pipes inside a bounded drain.
+    """
     try:
-        from hermes_cli._subprocess_compat import windows_hide_flags
-        return subprocess.run(  # noqa: PLW1510 -- forwarding wrapper: callers pass subprocess kwargs via **kwargs (check may arrive through it); an explicit check=False would raise TypeError
-            argv, capture_output=True, timeout=10, creationflags=windows_hide_flags(), **kwargs,
-        
-        )
-    except (OSError, subprocess.TimeoutExpired, ValueError):
+        from hermes_cli._subprocess_compat import bounded_probe_run
+
+        return bounded_probe_run(argv, timeout=timeout, env=env, cwd=cwd)
+    except (OSError, ValueError):
         return None
 
 
