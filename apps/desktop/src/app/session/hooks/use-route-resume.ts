@@ -415,7 +415,8 @@ export function useRouteResume({
     resumeFailedSessionId,
     resumeExhaustedSessionId,
     routedSessionId,
-    selectedStoredSessionIdRef
+    selectedStoredSessionIdRef,
+    startFreshSessionDraft
   ])
 
   useResumeReattach({
