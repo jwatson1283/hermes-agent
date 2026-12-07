@@ -996,11 +996,8 @@ class GatewaySlashCommandsMixin(
         enough to review inline, so the full flow works on every platform."""
         from hermes_cli.write_approval_commands import handle_pending_subcommand
         from approval import write_approval as wa
-        from tools.memory_tool import load_on_disk_store
-        # Apply approved writes against a fresh on-disk store (the gateway has no long-lived agent;
-        # the store persists to the same MEMORY/USER.md and honors the configured char limits).
         out = handle_pending_subcommand(
-            wa.MEMORY, event.get_command_args().strip().split(), memory_store=load_on_disk_store(),
+            wa.MEMORY, event.get_command_args().strip().split(),
             set_mode_fn=self._write_approval_setter("memory", event))
         return out if out is not None else t("gateway.memory.unknown_subcommand")
 

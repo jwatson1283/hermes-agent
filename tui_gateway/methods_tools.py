@@ -920,21 +920,6 @@ _SKILLS_USAGE = ("Unknown /skills subcommand here. "
                  "(Search/install/browse are terminal-side.)")
 
 
-def _pending_subcommand_store(session):
-    """Memory store for the session's own profile: the live agent's store when there is one, else a
-    freshly loaded on-disk store — mirroring cli.py's /memory handler and the gateway's (Desktop/TUI
-    sessions have no long-lived agent store). ``None`` when even that fails, which the shared handler
-    reports as "memory store unavailable" instead of claiming the write was applied."""
-    if session:
-        with contextlib.suppress(Exception):
-            store = getattr(session.get("agent"), "_memory_store", None)
-            if store is not None:
-                return store
-    with contextlib.suppress(Exception):
-        return _tools_mod("tools.memory_tool").load_on_disk_store()
-    return None
-
-
 def _write_approval_mode_setter(subsystem: str):
     """Persist ``<subsystem>.write_approval`` into the SESSION's profile config (this runs inside
     ``_session_home_scope``, so ``_write_config_key`` writes the right profile's config.yaml)."""
@@ -943,10 +928,8 @@ def _write_approval_mode_setter(subsystem: str):
 
 def _run_pending_review(rid, subsystem: str, arg: str, session, *, unknown: str):
     from hermes_cli.write_approval_commands import handle_pending_subcommand
-    from approval import write_approval as wa
     out = handle_pending_subcommand(
         subsystem, (arg or "").split(),
-        memory_store=_pending_subcommand_store(session) if subsystem == wa.MEMORY else None,
         set_mode_fn=_write_approval_mode_setter(subsystem))
     return _exec_out(rid, out if out is not None else unknown)
 

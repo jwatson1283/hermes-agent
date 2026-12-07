@@ -44,18 +44,31 @@ from tools.memory_tool_store import (
     ENTRY_DELIMITER, FAILURE_CLASS, MEMORY_BLOCK_HEADERS, PATCH_DROP_HINT, MemoryStore, _scan_memory_content)
 
 
-def load_on_disk_store() -> MemoryStore:
+class MemoryConfigUnavailable(RuntimeError):
+    """Current memory policy cannot be resolved; an approval must not guess a cap."""
+
+
+def load_on_disk_store(*, strict: bool = False) -> MemoryStore:
     """Fresh on-disk MemoryStore with configured limits/flags for contexts with no live
     agent (gateway, Desktop, ``/memory``) so approvals enforce the SAME caps as
-    ``agent_init``. Falls back to defaults if config can't load; never raises."""
+    ``agent_init``. Falls back to defaults if config can't load; never raises unless
+    *strict*, where a degraded read must stop an approval rather than guess its cap."""
     try:
         from hermes_cli.config import load_config
-        config = load_config() or {}
+        from hermes_cli.config_read_errors import FailedConfigRead
+        config = load_config()
+        if strict and isinstance(config, FailedConfigRead):
+            raise MemoryConfigUnavailable(f"config could not be read ({config.read_error})")
+        config = config or {}
         mem_cfg = get_builtin_memory_config(config)
         memory_enabled, user_profile_enabled = get_builtin_memory_store_flags(config)
         store = MemoryStore(int(mem_cfg.get("memory_char_limit", 2200)), int(mem_cfg.get("user_char_limit", 1375)),
                             memory_enabled=memory_enabled, user_profile_enabled=user_profile_enabled)
-    except Exception:
+    except MemoryConfigUnavailable:
+        raise
+    except Exception as exc:
+        if strict:
+            raise MemoryConfigUnavailable(f"config could not be loaded ({exc})") from exc
         store = MemoryStore()  # config optional — fall back to defaults rather than break /memory
     store.load_from_disk()
     return store

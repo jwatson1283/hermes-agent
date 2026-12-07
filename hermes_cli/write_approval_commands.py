@@ -36,10 +36,12 @@ def handle_pending_subcommand(
     subsystem: str, args: list[str], *, memory_store=None, set_mode_fn=None) -> Optional[str]:
     """Dispatch a /memory or /skills write-approval subcommand.
 
-    ``memory_store`` applies approved memory writes (CLI passes its live store; gateway a freshly
-    loaded one); ``set_mode_fn`` persists the write_approval boolean. Returns text for the user,
-    or None when the args are not a write-approval subcommand so the caller falls through to its
-    other handling (e.g. /skills search).
+    ``memory_store`` is a test/dependency-injection override. Production surfaces omit it:
+    approval policy is resolved here, from the persisted config, because a session-scoped
+    store (``agent._memory_store``) freezes its caps and flags at construction
+    (#151655, #145284). ``set_mode_fn`` persists the write_approval boolean. Returns
+    text for the user, or None when the args are not a write-approval subcommand so the
+    caller falls through to its other handling (e.g. /skills search).
     """
     if not args:
         return f"{_fmt_state(subsystem)}\n\n" + _fmt_pending_list(subsystem)
@@ -47,6 +49,14 @@ def handle_pending_subcommand(
     if sub == "pending":
         return _fmt_pending_list(subsystem)
     if sub in {"approve", "apply"}:
+        if subsystem == wa.MEMORY and memory_store is None:
+            from tools.memory_tool import MemoryConfigUnavailable, load_on_disk_store
+            try:
+                memory_store = load_on_disk_store(strict=True)
+            except MemoryConfigUnavailable as exc:
+                return (f"Cannot approve {subsystem} writes: {exc}. "
+                        "Fix config.yaml (run `hermes config check`) and retry. "
+                        "No writes were applied.")
         return _approve(subsystem, rest, memory_store)
     if sub in {"reject", "deny", "drop"}:
         return _reject(subsystem, rest)
