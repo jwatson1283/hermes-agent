@@ -1107,7 +1107,11 @@ _PROSE_CREDENTIAL_NOUN = (
 # (8 for digit+upper+symbol, 12 otherwise) and rejects date-shaped values.
 # (?![:.]) after the value: never mask a partial token — a value running into
 # ":" is a timestamp/time fragment, not a credential (review P5).
-_PROSE_CREDENTIAL_TOKEN = r"[A-Za-z0-9][A-Za-z0-9_\-./+~%!@#$^*=&]{7,}"
+# Optional leading "$": bcrypt-shaped values ($2b$12$...) start with it and must be
+# capturable as prose credentials (review L2). "${...}"/"$(...)" still cannot match —
+# the character after "$" must be alnum — and _looks_like_prose_credential rejects
+# those two expansion forms explicitly regardless.
+_PROSE_CREDENTIAL_TOKEN = r"\$?[A-Za-z0-9][A-Za-z0-9_\-./+~%!@#$^*=&]{7,}"
 _PROSE_CREDENTIAL_RES = (
     re.compile(
         r"(?P<prefix>(?<![A-Za-z0-9_])" + _PROSE_CREDENTIAL_NOUN
@@ -1149,6 +1153,11 @@ _PROSE_CREDENTIAL_PLACEHOLDERS = frozenset({
     "changeme", "example", "placeholder", "redacted", "masked", "your-password",
     "your_password", "password-here", "password_here",
 })
+# $2[aby]$<cost>$ + 53 chars of [./A-Za-z0-9] (22-char salt + 31-char hash), 60
+# chars total. Exempt from the path-like rejection in _looks_like_prose_credential:
+# real bcrypt tails contain "/" and "." in roughly half of hashes, which otherwise
+# read as file paths (review L2).
+_BCRYPT_VALUE_RE = re.compile(r"\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}")
 
 
 def _looks_like_prose_credential(value: str) -> bool:
@@ -1160,6 +1169,8 @@ def _looks_like_prose_credential(value: str) -> bool:
     passes in agent.redact. Floor: 8 chars when the value has digit+upper+symbol (the
     modal human password is 8-11 chars), 12 otherwise; date/ISO-8601-shaped values are
     never credentials, so timestamps after a copula survive intact (review P4/P5).
+    Shell expansions (``${...}``, ``$(...)``) reference a value and are never
+    credentials; other ``$``-led shapes (bcrypt digests) are values (review L2).
     """
     token = value.strip("\"'`")
     if not token or len(token) > 512 or "..." in token:
@@ -1171,10 +1182,16 @@ def _looks_like_prose_credential(value: str) -> bool:
         ("changeme", "example", "placeholder", "your-", "your_", "redacted", "masked", "xxxx")
     ):
         return False
-    if token[0] in "$/<~\\" or "://" in token or len(set(token)) < 4:
+    if token.startswith(("${", "$(")):
+        return False  # shell expansion: references a value, is not the value itself
+    if token[0] in "/<~\\" or "://" in token or len(set(token)) < 4:
         return False
-    if "/" in token and (token.count("/") >= 2 or "." in token):
-        return False  # path-like, not a credential
+    if (
+        "/" in token
+        and (token.count("/") >= 2 or "." in token)
+        and not _BCRYPT_VALUE_RE.fullmatch(token)
+    ):
+        return False  # path-like, not a credential (bcrypt tails exempt: "/" + "." are alphabet)
     has_digit = any(c.isdigit() for c in token)
     has_upper = any(c.isupper() for c in token)
     has_lower = any(c.islower() for c in token)
@@ -1207,6 +1224,36 @@ def _redact_compaction_text(text: Any) -> str:
         for pattern in _PROSE_CREDENTIAL_RES:
             redacted = pattern.sub(_mask_prose_credential, redacted)
     return redacted
+
+
+# Bound for the display_metadata tree walk in _redact_metadata_tree: in-tree
+# producers are flat (typed_ask_fields), so this is generous headroom over any
+# real nesting while keeping a cyclic or pathological structure finite (review L1).
+_COMPACTION_METADATA_MAX_DEPTH = 8
+
+
+def _redact_metadata_tree(value: Any, _depth: int = 0) -> Any:
+    """Copy a ``display_metadata`` tree with every string run through the prose redactor.
+
+    The replay-row redaction used to cover only depth-1 string values, so
+    credentials inside nested dicts/lists reached the persisted row verbatim
+    (review L1). Containers are rebuilt rather than mutated, so the caller's
+    live in-flight row keeps its original nested objects (the P3 hazard, one
+    level down). Keys are field names and stay untouched — values carry the
+    data. Subtrees deeper than ``_COMPACTION_METADATA_MAX_DEPTH`` pass through
+    unscanned: the bound is what keeps the walk finite on cyclic structures.
+    """
+    if _depth > _COMPACTION_METADATA_MAX_DEPTH:
+        return value
+    if isinstance(value, str):
+        return _redact_compaction_text(value)
+    if isinstance(value, dict):
+        return {key: _redact_metadata_tree(item, _depth + 1) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_metadata_tree(item, _depth + 1) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_metadata_tree(item, _depth + 1) for item in value)
+    return value
 
 
 def _dedupe_append(items: list[str], value: str, *, limit: int) -> None:
@@ -4526,12 +4573,9 @@ Write only the summary body. Do not include any preamble or prefix."""
                     part["text"] = _redact_compaction_text(part["text"])
         ask_metadata = replay.get("display_metadata")
         if isinstance(ask_metadata, dict):
-            # Same shallowness: copy the metadata dict before writing into it.
-            ask_metadata = dict(ask_metadata)
-            replay["display_metadata"] = ask_metadata
-            for field, field_value in ask_metadata.items():
-                if isinstance(field_value, str):
-                    ask_metadata[field] = _redact_compaction_text(field_value)
+            # Walk the whole tree, not just depth-1 values (review L1): the helper
+            # rebuilds containers, so the caller's nested dicts are never mutated.
+            replay["display_metadata"] = _redact_metadata_tree(ask_metadata)
         drop_stale_api_content(replay)
 
         # The replay is a replacement for the in-flight row, not an additional
