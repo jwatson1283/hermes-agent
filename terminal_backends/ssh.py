@@ -307,9 +307,15 @@ class SSHEnvironment(BaseEnvironment):
         rel_base = f"{self._remote_home}/.hermes".lstrip("/")
         # Live sockets inside .hermes (gateway.sock and friends) cannot be archived: tar prints
         # "socket ignored" and some builds exit 2, which failed every sync-back and left a
-        # multi-GB temp tar behind on each retry. Exclude them up front.
+        # multi-GB temp tar behind on each retry. Exclude them up front. bot-desktop/ is the
+        # sandboxed Bot Screen's state ($HOME/.hermes/bot-desktop/browser-profile): nothing
+        # there has a host mapping, and a running Chromium's SingletonSocket inside it is an
+        # absolute symlink the sync-back extract's "data" filter refuses for the whole tree
+        # (measured: '.../SingletonSocket' is a link to an absolute path, every sync-back
+        # failing while the browser runs). Exclude it up front too.
         ssh_cmd = self._build_ssh_command() + [
-            f"tar cf - --exclude='*.sock' -C / {shlex.quote(rel_base)}"]
+            f"tar cf - --exclude='*.sock' --exclude={shlex.quote(rel_base + '/bot-desktop')} "
+            f"-C / {shlex.quote(rel_base)}"]
         with open(dest, "wb") as f:
             result = subprocess.run(ssh_cmd, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.PIPE, timeout=120, check=False)
         if result.returncode != 0:
