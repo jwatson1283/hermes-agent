@@ -34,6 +34,7 @@ from approval.detection.windows_hardline import whatif_preview_is_real, windows_
 from approval.detection.applescript import OSASCRIPT_OPAQUE_DESCRIPTION, OSASCRIPT_RISKY_DESCRIPTION, classify_osascript
 from approval.detection.quoted_args import unquoted_word_variant
 from approval.detection.quoted_newlines import _mask_quoted_newlines
+from approval.detection.shell_heredoc import mask_heredoc_bodies_for_shell_scan
 from approval.detection.variation_selectors import _EMOJI_RANGE, _HIDDEN_VARIATION_SELECTOR_RE
 from approval.detection.wmic import WmicShadowDeleteMatcher
 
@@ -505,6 +506,11 @@ DANGEROUS_PATTERNS = [
      # spellings the two patterns above catch — without this rule they run with no approval prompt at all.
      # Port of openai/codex#33464 ("recognize force options when they follow operands").
      "recursive delete (flags after operands)"),
+    # A glob makes the operand set unknowable without expanding it (`rm *.log`, `rm -f !(*.keep)`).
+    # Anchored at command position so `grep -r 'rm *.log' .` stays data; quote-masked in
+    # _QUOTE_MASKED_DANGEROUS_DESCRIPTIONS so quoted prose (`git commit -m "..."`) stays quiet.
+    (_CMDPOS + r'rm(?:\.exe)?\s+(?:(?:-[^\s"\';|&<>]+)\s+)*'
+              r'(?=[^\s"\';|&<>]*[*?\[\]])[^\s"\';|&<>-]', "delete with a glob"),
 
     # Windows cmd/powershell destructive built-ins: gate only when executed through the shell so
     # prose/filenames containing "del"/"rd" do not trip.
@@ -873,6 +879,7 @@ DANGEROUS_PATTERNS_COMPILED = [
 _QUOTE_MASKED_DANGEROUS_DESCRIPTIONS = frozenset({
     "find dynamic shell word may expand to destructive flag",
     "dynamic shell word may expand to arbitrary program execution flag", _DOWNLOAD_THEN_RUN_DESCRIPTION,
+    "delete with a glob",
 })
 # A quoted `| ri -r` is prose (`Write-Host "run gci | ri -r"`), unless an unquoted launcher runs the
 # quoted text as a script: `ssh host "gci | ri -r"`, `cmd /c "..."`, `iex "..."`, `echo "..." | pwsh -`.
@@ -1787,6 +1794,49 @@ def _quoted_text_is_executed(variant: str, pattern_re: "re.Pattern[str] | _PipeR
     return False
 
 
+def _rm_operands(command: str, pos: int) -> list[str]:
+    """Operands of one simple `rm`, honouring quotes, `\\ `, `--`, flags and redirections.
+
+    A regex cannot see any of those: `rm a.txt\\ b.txt` is ONE operand, `rm notes.txt # cleanup`
+    has a trailing comment, and `rm out1 out2 >/dev/null 2>&1` has a redirection target that is
+    not an operand. `_read_shell_word` already encodes exactly those boundaries."""
+    operands, flags_done = [], False
+    while pos < len(command):
+        redirect = _SHELL_REDIRECTION_RE.match(command, _skip_shell_whitespace(command, pos))
+        if redirect:
+            _, pos, _ = _read_shell_word(command, redirect.end())
+            continue
+        start, end, word = _read_shell_word(command, pos)
+        if start == end:
+            break
+        pos = end
+        if word.startswith("#"):
+            break
+        if not flags_done and word == "--":
+            flags_done = True
+            continue
+        if not flags_done and word.startswith("-") and len(word) > 1:
+            continue
+        operands.append(word)
+    return operands
+
+
+def _rm_operand_finding(command: str) -> str | None:
+    """`..` traversal or multiple operands on a non-recursive `rm` — the shapes the regex table
+    cannot count without inventing operands out of escapes, comments and redirections."""
+    # Inert heredoc bodies are prose: `cat <<'EOF' rm is documentation EOF` must stay quiet.
+    scan = mask_heredoc_bodies_for_shell_scan(command, code_consumers=True)
+    for _, end, word in _iter_shell_command_word_spans(scan):
+        if os.path.basename(_deobfuscate_shell_word_for_detection(word)).lower() != "rm":
+            continue
+        operands = _rm_operands(scan, end)
+        if any(seg == ".." for op in operands for seg in re.split(r"[/\\]", op.strip("\"'"))):
+            return "delete outside the working directory through .."
+        if len(operands) > 1:
+            return "delete of multiple paths"
+    return None
+
+
 def _iter_dangerous_descriptions(command: str, only: frozenset[str] | None = None):
     """Yield the description (= pattern key) of every dangerous match, in detection order; may repeat.
     *only* restricts the scan to those pattern rules and skips the parser-limit, execution-flag and
@@ -1836,6 +1886,9 @@ def _iter_dangerous_descriptions(command: str, only: frozenset[str] | None = Non
     normalized = _normalize_command_for_detection(command)
     for description, _ in _execution_flag_findings(normalized):
         yield description
+    _parser_budget.charge(len(command))
+    if (found := _rm_operand_finding(command)) is not None:
+        yield found
     if _is_shell_token_spliced_gateway_lifecycle(command):
         yield _GATEWAY_LIFECYCLE_SPLICE_DESCRIPTION
     if _HIDDEN_VARIATION_SELECTOR_RE.search(command):
