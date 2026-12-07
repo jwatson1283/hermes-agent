@@ -129,9 +129,16 @@ async def _await_receipt(client, params, board_db, claim):
 
 
 def _exit_code(receipt, params, board_db):
-    from hermes_cli.gateway_client import GatewayClientError
     if receipt['status'] == 'unknown':
-        raise GatewayClientError('Kanban execution unknown; retained by owner')
+        # The owner lost its managed worker and retained the attempt as
+        # ``unknown``: nothing about the card ran to completion, so this is not
+        # booked as a crash — the dispatcher requeues on the owner-refused exit
+        # code without spending the card's failure budget (#151761;
+        # EX_PROTOCOL is ``kanban_db.KANBAN_OWNER_REFUSED_EXIT_CODE``).
+        print("Kanban owner refused: Kanban execution unknown; retained by owner",
+              file=sys.stderr)
+        import hermes_cli.kanban_db as kb
+        return kb.KANBAN_OWNER_REFUSED_EXIT_CODE
     from gateway.session_kanban import worker_result
     result = worker_result(board_db, params)
     # The attempt's reply ends the log, as a one-shot worker's did: crash diagnostics quote it.

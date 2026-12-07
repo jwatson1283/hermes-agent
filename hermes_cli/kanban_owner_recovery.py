@@ -144,10 +144,12 @@ def owner_attempt_provably_over(conn, task_id) -> bool:
       * the run never bound an interpreter (a bound run is the crash sweep's to book);
       * every worker pid recorded for the run (``tasks.worker_pid``, its ``spawned`` and
         ``worker_bound`` events) is dead or recycled;
-      * and the owner's own admission is SETTLED (``status='terminal'``) with at least one
+      * the owner's own admission is SETTLED (``status='terminal'``) with at least one
         recorded pid, or the host-local claim has EXPIRED with no heartbeat inside
-        ``DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS`` and the admission is settled or (pids
-        recorded) the owner's process is gone.
+        ``DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS`` and the admission is settled, or
+        (pids recorded) the owner's process is gone, or the admission is ``unknown``
+        (the owner settles a lost worker's admission ``unknown`` and never starts it
+        again, and this run never bound an interpreter, so nothing ran).
 
     A settled admission outranks the owner's liveness: the owner is usually the long-lived
     gateway, alive by design, and it settles a lost managed worker's admission without
@@ -184,7 +186,15 @@ def owner_attempt_provably_over(conn, task_id) -> bool:
     if heartbeat is not None and now - heartbeat <= kb.DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS:
         return False
     # A lapsed claim: a settled admission is proof; an unsettled one needs recorded pids and a dead owner.
-    return settled or (bool(pids) and _owner_process_gone(receipt))
+    if settled:
+        return True
+    if bool(pids) and _owner_process_gone(receipt):
+        return True
+    # An ``unknown`` admission on a run that never bound an interpreter is likewise
+    # provably over once the claim has lapsed: the owner settles a lost worker's
+    # admission ``unknown`` and never starts it again, and no interpreter ever ran
+    # this attempt (#151761). A bound run stays the crash sweep's (checked above).
+    return bool(pids) and admission is not None and admission[0] == 'unknown'
 
 
 def owner_attempt_note(conn, task_id, lost=None) -> str:
@@ -206,7 +216,26 @@ def owner_attempt_note(conn, task_id, lost=None) -> str:
     admission = _admission_row(receipt)
     if admission is not None and admission[0] == 'terminal':
         return f"owner admission settled {admission[1] or 'terminal'}"
+    if admission is not None and admission[0] == 'unknown' \
+            and not _latest_run_event(conn, task_id, "worker_bound"):
+        return "owner admission unknown; worker never bound"
     return ""
+
+
+def owner_attempt_never_ran(conn, task_id) -> bool:
+    """True when the owner retained this attempt ``unknown`` before any interpreter bound.
+
+    Nothing executed, so reclaiming the attempt is bookkeeping for a host-side
+    loss, not a card failure: callers pass it to ``_record_task_failure``'s
+    ``infrastructure`` exemption instead of spending the failure budget (#151761).
+    """
+    if _latest_run_event(conn, task_id, 'worker_bound'):
+        return False
+    receipt = _owner_receipt(conn, task_id)
+    if receipt is None:
+        return False
+    admission = _admission_row(receipt)
+    return admission is not None and admission[0] == 'unknown'
 
 
 def reclaim_error(conn, task_id, claim_lock) -> str:
@@ -230,6 +259,16 @@ def apply_attempt_note(conn, task_id, pid, dead) -> None:
     dead.event_payload["attempt_note"] = note
     if lost:
         dead.event_payload["worker_lost"] = lost
+        # The owner retained this attempt as ``unknown`` (its managed worker was
+        # lost before the turn could finish): a host-side loss, booked through
+        # the infrastructure exemption so it does not spend the card's failure
+        # budget (#151761). A SETTLED admission (terminal/interrupted) still
+        # charges — the owner asserts the turn ended, and the crash books.
+        receipt = _owner_receipt(conn, task_id)
+        admission = _admission_row(receipt) if receipt is not None else None
+        if admission is not None and admission[0] == 'unknown':
+            dead.infrastructure = True
+            dead.event_payload["infrastructure"] = True
         if dead.protocol_violation:
             from hermes_cli.kanban_db_dispatch import _PROTOCOL_VIOLATION_ERROR
             dead.protocol_violation = False
