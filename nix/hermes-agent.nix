@@ -438,6 +438,12 @@ stdenv.mkDerivation (finalAttrs: {
           devVenv
           pm
         ]
+        # `just`, the runner every developer recipe goes through — the same
+        # pm/lock.json pin CI installs (scripts/ci/setup_toolchain.py).
+        # Developer-only, so it rides devDeps and never the runtime closure.
+        # A system whose lock pins no just artifact has no such attribute
+        # (pm-packages.nix drops nulls), hence the guard.
+        ++ lib.optional (pmPackages ? just) pmPackages.just
         ++ lib.optionals stdenv.hostPlatform.isLinux [
           cage # for running e2e tests without popping windows
         ];
