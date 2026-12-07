@@ -232,7 +232,7 @@ from the managed config (/etc/hermes/config.yaml; keep it root-owned).
 - cron `approve` mode and every other unattended approve-mode
 - a prepared/batched approval confirmed for the dangerous-command layer
 
-One exception worth knowing: a pre-confirmed internal caller (`terminal(force=True)`, used by the TUI's remote path completion) gets only the floor check, so once a category is opted in it runs that power command without the human gate. The floor still blocks it while the category is not opted in.
+A pre-confirmed internal caller (`terminal(force=True)`, used by the TUI's remote path completion) is not a way around this: that lane skips the approval layer entirely, so it never reaches the human gate and never benefits from an opt-in — it can only ever reach the unconditional floor, where an opted-in power command stays blocked. Use the interactive path when the host really must reboot.
 
 #### Verify the opt-in took effect
 
@@ -261,16 +261,20 @@ detail  : matches the hardline blocklist (never bypassable, blocked even under -
 The `--env-type` flag matters here: `--env-type docker` (an isolated backend) reports `allow` for
 every command, because the runtime skips the guards there.
 
+A command that matches both categories (see [Ambiguous commands need both categories](#ambiguous-commands-need-both-categories)) names only the key still unset, so the hint changes after each edit — run the check again once you have set one.
+
 #### When nobody can answer, it is denied
 
-A power command always fails when there is no person to ask, even with both levels on:
+A power command the floor recognises fails when there is no person to ask, even with both levels on:
 
 - cron / scheduled runs;
 - `hermes chat -q` (single-query) runs;
 - unattended platforms (webhook, `msgraph_webhook`) and unattended turns;
 - background / detached forks, and any headless run with no approval surface.
 
-There is deliberately no third "unattended" setting. A scheduled job or a webhook payload can never power-cycle a host on its own. `*_without_approval` removes the prompt only where a person is already there — an interactive CLI session, or a chat that can render the approval card.
+There is deliberately no third "unattended" setting. `*_without_approval` removes the prompt only where a person is already there — an interactive CLI session, or a chat that can render the approval card.
+
+This floor is a command matcher, not a shell interpreter. A power command reached through grammar it does not parse — a launcher it does not peel, an `-exec` payload, text assembled at run time — is not stopped here, and a scheduling verb such as `at` or `systemd-run` can hand a command to a runner outside Hermes entirely. That is the same limit the [threat model](#user-defined-deny-rules-approvalsdeny) note describes for deny rules. For a host that must not power-cycle unattended, rely on OS permissions and an isolated backend rather than on this check alone.
 
 #### Ambiguous commands need both categories
 
@@ -280,10 +284,13 @@ Flag combinations that could reboot *or* shut down match both categories and sta
 shutdown -r -h now
 shutdown --reboot --halt now
 reboot -p
+poweroff -r
 poweroff --reboot
+halt -r
+halt --reboot
 ```
 
-With both categories released they need a human approval like any other power command, and run prompt-free only when both `reboot_without_approval` and `shutdown_without_approval` are set. An opted-in category never widens the other one: enabling `reboot` alone leaves `reboot -p` blocked.
+With both categories released they need a human approval like any other power command, and run prompt-free only when both `reboot_without_approval` and `shutdown_without_approval` are set. An opted-in category never widens the other one: enabling `reboot` alone leaves `reboot -p` — and every other spelling above — blocked at the floor.
 
 #### Re-read on every command
 
@@ -318,7 +325,7 @@ Details:
 Like the rest of the approval config, changes take effect immediately (the config cache is mtime-keyed) — no session restart needed.
 
 :::note Threat model
-Deny rules are a shell-command policy, not a complete shell interpreter or an OS capability sandbox. Normalization does not resolve arbitrary variables (including GNU `env -S` `${NAME}` expansion), aliases, functions, renamed binaries, scripts, interpreter programs, or every shell/launcher grammar (for example, case-pattern syntax, clustered launcher options, or options embedded inside an `env -S` string). Do not use a basename deny rule as a guarantee that a capability cannot be reached by other means. For containment, use OS permissions and an isolated backend with appropriately restricted mounts, credentials, and network access. This matching behavior does not change the configured approval mode or the empty-deny-list default.
+Deny rules are a shell-command policy, not a complete shell interpreter or an OS capability sandbox. Normalization does not resolve arbitrary variables (including GNU `env -S` `${NAME}` expansion), aliases, functions, renamed binaries, scripts, interpreter programs, or every shell/launcher grammar (for example, case-pattern syntax, clustered launcher options, or options embedded inside an `env -S` string), and it cannot follow a command deferred to another scheduler such as `at` or `systemd-run`. Do not use a basename deny rule as a guarantee that a capability cannot be reached by other means. For containment, use OS permissions and an isolated backend with appropriately restricted mounts, credentials, and network access. This matching behavior does not change the configured approval mode or the empty-deny-list default.
 :::
 
 ### Approval Timeout
