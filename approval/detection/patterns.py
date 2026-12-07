@@ -1887,6 +1887,20 @@ def _rm_operand_finding(command: str) -> str | None:
     return None
 
 
+def _rm_operand_findings(command: str):
+    """First operand finding across the shell readings of *command*, or nothing.
+
+    The operand walk reads source bytes; the shell reads the decoded line. Run it over every reading
+    a shell would produce before `rm` sees an argv — raw and ANSI-C-expanded — so
+    `rm $'\x2e\x2e/secret.txt'` cannot hide traversal behind an escape. `${IFS}` is blanked inside
+    the pass; the regex rules already see it via _normalize_command_for_detection.
+    """
+    for text in dict.fromkeys((command, expand_ansi_c_quotes(command))):
+        if (found := _rm_operand_finding(text)) is not None:
+            yield found
+            break
+
+
 def _iter_dangerous_descriptions(command: str, only: frozenset[str] | None = None):
     """Yield the description (= pattern key) of every dangerous match, in detection order; may repeat.
     *only* restricts the scan to those pattern rules and skips the parser-limit, execution-flag and
@@ -1937,14 +1951,7 @@ def _iter_dangerous_descriptions(command: str, only: frozenset[str] | None = Non
     for description, _ in _execution_flag_findings(normalized):
         yield description
     _parser_budget.charge(len(command))
-    # The operand walk reads source bytes; the shell reads the decoded line. Run it over every
-    # reading a shell would produce before `rm` sees an argv — raw and ANSI-C-expanded — so
-    # `rm $'\x2e\x2e/secret.txt'` cannot hide traversal behind an escape. `${IFS}` is blanked inside
-    # the pass; the regex rules above already see it via _normalize_command_for_detection.
-    for text in dict.fromkeys((command, expand_ansi_c_quotes(command))):
-        if (found := _rm_operand_finding(text)) is not None:
-            yield found
-            break
+    yield from _rm_operand_findings(command)
     if _is_shell_token_spliced_gateway_lifecycle(command):
         yield _GATEWAY_LIFECYCLE_SPLICE_DESCRIPTION
     if _HIDDEN_VARIATION_SELECTOR_RE.search(command):
