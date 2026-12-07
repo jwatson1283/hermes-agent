@@ -1,6 +1,8 @@
 import { type MutableRefObject, useEffect, useRef } from 'react'
 
 import { isNewChatRoute } from '@/app/routes'
+import { announceGoneSessionDraft } from '@/store/composer'
+import { currentGatewaySwitchToken, type GatewaySwitchToken } from '@/store/gateway-switch'
 import { type SessionResumeRequest, setResumeExhaustedSessionId } from '@/store/session'
 import type { SessionProfileRoute } from '@/store/session-request-router'
 import { markSelectionRestore } from '@/store/session-states'
@@ -122,16 +124,30 @@ export function useRouteResume({
   // by the session id we're retrying so switching chats resets the counter.
   const retrySessionIdRef = useRef<string | null>(null)
   const retryAttemptRef = useRef(0)
-  // Session id whose in-flight resume was dispatched right after a connection
-  // switch wiped local state (gateway closed→open with selection/runtime
-  // nulled, route unchanged). Only the outcome of that resume can tell a
-  // same-backend re-attach (SSH reconnect: session exists, resume lands)
-  // from a cross-backend switch (session does not exist there). If the
-  // bounded retry below exhausts for a tagged session, the route must move
-  // to /new instead of arming the exhausted latch for a session this
-  // connection can never serve (#151652). Cleared when the resume lands
-  // (runtime bound + selection on the route) or the route moves away.
-  const switchResumeSessionIdRef = useRef<string | null>(null)
+  // Session id whose in-flight resume was dispatched as the FIRST resume after a
+  // connection switch began (see beginGatewaySwitch), together with the switch
+  // generation that armed it. Only the outcome of that resume can tell a
+  // same-backend re-attach (SSH reconnect: session exists, resume lands) from a
+  // cross-backend switch (session does not exist there). If the bounded retry
+  // below exhausts while this tag names the routed session AND is still current
+  // for this switch generation, the route must move to /new instead of arming
+  // the exhausted latch for a session this connection can never serve (#151652).
+  //
+  // Scoped by generation rather than inferred from gateway/selection state: a
+  // cold boot also starts at $gatewayState 'idle' with selection and runtime
+  // null, so inference would tag the first restore of every deep link and
+  // silently replace a failed cold-start restore with a blank /new, losing the
+  // Retry UI. A generation that has not advanced means no switch ran, so
+  // nothing is tagged. Retired when the resume lands (runtime bound + selection
+  // on the route), when the route moves away, or when a newer switch
+  // supersedes it.
+  const switchResumeTagRef = useRef<{ sessionId: string; token: GatewaySwitchToken } | null>(null)
+  // Switch generation the last dispatched resume belonged to. A dispatch whose
+  // generation differs is the first resume after a switch — the re-attach — and
+  // is what arms the tag above. Later dispatches (bounded retries, navigation
+  // under the same generation) advance nothing and never re-arm it, so a
+  // failure after a landed re-attach stays untagged.
+  const lastResumeTokenRef = useRef<GatewaySwitchToken>(currentGatewaySwitchToken())
   // Tracks the previous exhausted-latch value so we can detect its armed->cleared
   // edge. resumeSession clears $resumeExhaustedSessionId on a manual Retry /
   // reconnect / reselect; that transition is our cue to reset the attempt counter
@@ -230,17 +246,21 @@ export function useRouteResume({
 
         bootResumeRef.current = false
 
-        // Tag a post-switch re-attach: the gateway just (re)opened onto a
-        // route whose selection/runtime the switch wipe nulled. A preserved
-        // chat (sleep/wake reconnect) still has its runtime bound, and a
-        // cold-start open is not a became-open transition, so neither tags.
-        if (
-          gatewayBecameOpen &&
-          selectedStoredSessionIdRef.current !== routedSessionId &&
-          activeSessionIdRef.current === null
-        ) {
-          switchResumeSessionIdRef.current = routedSessionId
+        // Tag a post-switch re-attach: this is the first resume dispatched under
+        // a newer switch generation than the previous one, i.e. the resume of a
+        // route whose selection/runtime the switch wipe nulled. Assembling the
+        // tag from switch state instead (gateway became open + selection/runtime
+        // null) also matched every cold boot at a /:sid deep link — same
+        // signature, no switch — and turned a failed cold-start restore into a
+        // silent /new. A preserved chat across a sleep/wake reconnect dispatches
+        // under the SAME generation, so it does not tag either. (#151652)
+        const switchToken = currentGatewaySwitchToken()
+
+        if (switchToken !== lastResumeTokenRef.current) {
+          switchResumeTagRef.current = { sessionId: routedSessionId, token: switchToken }
         }
+
+        lastResumeTokenRef.current = switchToken
 
         dispatchRouteResume(resumeSession, routedSessionId, sessionResumeRequest, explicitlyRequested)
       }
@@ -323,17 +343,24 @@ export function useRouteResume({
 
     if (!stranded) {
       // Retire a switch tag that no longer applies: the route moved to a
-      // different session, or the tagged resume landed (selection on the
-      // route AND a runtime bound — resumeSession sets the selection at
-      // entry, so selection alone does not prove recovery). A tag left
-      // armed after a successful re-attach would wrongly converge a later,
-      // unrelated failure on this session to /new instead of the Retry UI.
+      // different session, a newer switch generation superseded it, or the
+      // tagged resume landed (selection on the route AND a runtime bound —
+      // resumeSession sets the selection at entry, so selection alone does not
+      // prove recovery). A tag left armed after a successful re-attach would
+      // wrongly converge a later, unrelated failure on this session to /new
+      // instead of the Retry UI. The runtime binding is a PROP change
+      // (`activeSessionId`), so it is in this effect's deps: without it the
+      // effect never re-runs when the re-attach lands and the tag outlives the
+      // success it was armed for.
+      const tag = switchResumeTagRef.current
+
       if (
-        switchResumeSessionIdRef.current !== null &&
-        (switchResumeSessionIdRef.current !== routedSessionId ||
+        tag !== null &&
+        (tag.sessionId !== routedSessionId ||
+          tag.token !== currentGatewaySwitchToken() ||
           (selectedStoredSessionIdRef.current === routedSessionId && activeSessionIdRef.current !== null))
       ) {
-        switchResumeSessionIdRef.current = null
+        switchResumeTagRef.current = null
       }
 
       // Route moved off the stranded session (or it recovered) — reset the
@@ -364,8 +391,17 @@ export function useRouteResume({
       // arming the exhausted latch for a sid this connection cannot serve.
       // The /new route change then clears any stale latch via the
       // not-stranded branch above. (#151652)
-      if (switchResumeSessionIdRef.current === routedSessionId) {
-        switchResumeSessionIdRef.current = null
+      const tag = switchResumeTagRef.current
+
+      if (tag?.sessionId === routedSessionId && tag.token === currentGatewaySwitchToken()) {
+        switchResumeTagRef.current = null
+        // The text the user typed into the chat that just disappeared is
+        // stashed under that id (#111868); nothing will ever open that key
+        // again. Announce it so the composer's swap onto the fresh draft
+        // carries it over with an inline, undoable notice — the same handoff
+        // the verifiable-gone path performs before its fresh draft — instead
+        // of landing the user on an empty composer with no notice.
+        announceGoneSessionDraft(routedSessionId)
         startFreshSessionDraft({ preserveRoute: false, replaceRoute: true })
 
         return
@@ -407,6 +443,7 @@ export function useRouteResume({
 
     return () => clearTimeout(timer)
   }, [
+    activeSessionId,
     activeSessionIdRef,
     creatingSessionRef,
     currentView,
