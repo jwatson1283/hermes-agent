@@ -15,6 +15,7 @@ import base64
 import json
 import logging
 import re
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Union
 
@@ -486,77 +487,100 @@ class PluginLlm:
     def complete(
         self, messages: list[dict[str, Any]], *, provider: Optional[str] = None, model: Optional[str] = None,
         temperature: Optional[float] = None, max_tokens: Optional[int] = None,
-        timeout: Optional[float] = None, agent_id: Optional[str] = None, profile: Optional[str] = None,
+        timeout: Optional[float] = None, extra_body: Optional[dict[str, Any]] = None,
+        agent_id: Optional[str] = None, profile: Optional[str] = None,
         purpose: Optional[str] = None, task: Optional[str] = None,
     ) -> PluginLlmCompleteResult:
         """Run a host-owned chat completion against the user's active model.
 
         ``provider``/``model``/``agent_id``/``profile`` are each gated by
         ``plugins.entries.<id>.llm.allow_*_override``. ``task`` routes through a
-        plugin-registered auxiliary slot (see :func:`_check_task`)."""
-        agent, kw = self._gate(provider, model, agent_id, profile, task, messages, temperature, max_tokens, timeout)
+        plugin-registered auxiliary slot (see :func:`_check_task`).
+        ``extra_body`` is request-shaping like ``temperature`` (no trust flag):
+        its keys are forwarded top-level into the provider request body. It is
+        deep-copied, so the caller's dict is never mutated."""
+        agent, kw = self._gate(provider, model, agent_id, profile, task, messages, temperature, max_tokens,
+                               timeout, extra_body=extra_body)
         return self._finish("complete", agent, kw, self._invoke_sync(kw), purpose)
 
     def complete_structured(
         self, *, instructions: str, input: Sequence[PluginLlmInput], json_schema: Optional[Any] = None,
         json_mode: bool = False, schema_name: Optional[str] = None, system_prompt: Optional[str] = None,
         provider: Optional[str] = None, model: Optional[str] = None, temperature: Optional[float] = None,
-        max_tokens: Optional[int] = None, timeout: Optional[float] = None, agent_id: Optional[str] = None,
+        max_tokens: Optional[int] = None, timeout: Optional[float] = None,
+        extra_body: Optional[dict[str, Any]] = None, agent_id: Optional[str] = None,
         profile: Optional[str] = None, purpose: Optional[str] = None, task: Optional[str] = None,
     ) -> PluginLlmStructuredResult:
         """Run a bounded host-owned structured completion.
 
         ``input`` accepts text and image blocks. With ``json_mode=True`` or a
         ``json_schema`` the response is parsed (and validated when the optional
-        ``jsonschema`` package is installed) into ``result.parsed``."""
+        ``jsonschema`` package is installed) into ``result.parsed``.
+        ``extra_body`` merges under the host-generated ``response_format``
+        (the structured contract wins on a ``response_format`` conflict)."""
         spec = _structured_spec("complete_structured", instructions, input, system_prompt, json_mode, json_schema, schema_name)
-        agent, kw = self._gate(provider, model, agent_id, profile, task, None, temperature, max_tokens, timeout, spec)
+        agent, kw = self._gate(provider, model, agent_id, profile, task, None, temperature, max_tokens, timeout, spec,
+                               extra_body=extra_body)
         return self._finish("complete_structured", agent, kw, self._invoke_sync(kw), purpose, spec)
 
     async def acomplete(
         self, messages: list[dict[str, Any]], *, provider: Optional[str] = None, model: Optional[str] = None,
         temperature: Optional[float] = None, max_tokens: Optional[int] = None,
-        timeout: Optional[float] = None, agent_id: Optional[str] = None, profile: Optional[str] = None,
+        timeout: Optional[float] = None, extra_body: Optional[dict[str, Any]] = None,
+        agent_id: Optional[str] = None, profile: Optional[str] = None,
         purpose: Optional[str] = None, task: Optional[str] = None,
     ) -> PluginLlmCompleteResult:
         """Async sibling of :meth:`complete`."""
-        agent, kw = self._gate(provider, model, agent_id, profile, task, messages, temperature, max_tokens, timeout)
+        agent, kw = self._gate(provider, model, agent_id, profile, task, messages, temperature, max_tokens,
+                               timeout, extra_body=extra_body)
         return self._finish("acomplete", agent, kw, await self._invoke_async(kw), purpose)
 
     async def acomplete_structured(
         self, *, instructions: str, input: Sequence[PluginLlmInput], json_schema: Optional[Any] = None,
         json_mode: bool = False, schema_name: Optional[str] = None, system_prompt: Optional[str] = None,
         provider: Optional[str] = None, model: Optional[str] = None, temperature: Optional[float] = None,
-        max_tokens: Optional[int] = None, timeout: Optional[float] = None, agent_id: Optional[str] = None,
+        max_tokens: Optional[int] = None, timeout: Optional[float] = None,
+        extra_body: Optional[dict[str, Any]] = None, agent_id: Optional[str] = None,
         profile: Optional[str] = None, purpose: Optional[str] = None, task: Optional[str] = None,
     ) -> PluginLlmStructuredResult:
         """Async sibling of :meth:`complete_structured`."""
         spec = _structured_spec("acomplete_structured", instructions, input, system_prompt, json_mode, json_schema, schema_name)
-        agent, kw = self._gate(provider, model, agent_id, profile, task, None, temperature, max_tokens, timeout, spec)
+        agent, kw = self._gate(provider, model, agent_id, profile, task, None, temperature, max_tokens, timeout, spec,
+                               extra_body=extra_body)
         return self._finish("acomplete_structured", agent, kw, await self._invoke_async(kw), purpose, spec)
 
     def _gate(
         self, provider: Optional[str], model: Optional[str], agent_id: Optional[str], profile: Optional[str],
         task: Optional[str], messages: Optional[list[dict[str, Any]]], temperature: Optional[float],
         max_tokens: Optional[int], timeout: Optional[float], spec: Optional[dict[str, Any]] = None,
+        extra_body: Optional[dict[str, Any]] = None,
     ) -> tuple[Optional[str], dict[str, Any]]:
         """Trust gate (task first, then overrides), then — for a structured ``spec`` —
         build messages/response_format (input-shape errors surface only after trust
         passes). Returns the effective agent id and the call kwargs, in the documented
         order: messages, provider_override, model_override, profile_override,
-        temperature, max_tokens, timeout, extra_body, task."""
+        temperature, max_tokens, timeout, extra_body, task.
+
+        ``extra_body`` is deep-copied so neither this merge nor ``_host_kwargs``'
+        ``metadata.auth_profile`` write can mutate the caller's dict (nested
+        included); empty/omitted normalizes to ``None`` exactly as before. For a
+        structured call it merges under the host ``response_format``."""
         policy = self._policy_loader(self._plugin_id)
         eff_task = _check_task(policy, plugin_id=self._plugin_id, requested_task=task)
         eff_provider, eff_model, eff_agent, eff_profile = _check_overrides(
             policy, requested_provider=provider, requested_model=model, requested_agent_id=agent_id,
             requested_profile=profile)
-        extra_body = None
+        if extra_body is not None and not isinstance(extra_body, dict):
+            raise TypeError(f"extra_body must be a dict or None, got {type(extra_body).__name__}")
+        merged_extra: dict[str, Any] = deepcopy(extra_body) if extra_body else {}
         if spec is not None:
             messages = _build_structured_messages(**spec)
-            extra_body = _json_response_format(json_mode=spec["json_mode"], json_schema=spec["json_schema"])
+            fmt = _json_response_format(json_mode=spec["json_mode"], json_schema=spec["json_schema"])
+            if fmt:
+                merged_extra = {**merged_extra, **fmt}
         return eff_agent, dict(messages=messages, provider_override=eff_provider, model_override=eff_model,
                                profile_override=eff_profile, temperature=temperature, max_tokens=max_tokens,
-                               timeout=timeout, extra_body=extra_body, task=eff_task)
+                               timeout=timeout, extra_body=merged_extra or None, task=eff_task)
 
     def _finish(
         self, name: str, agent_id: Optional[str], kw: dict[str, Any], invoked: tuple[str, str, Any],
@@ -590,7 +614,11 @@ class PluginLlm:
         routing through a task slot."""
         merged_extra = dict(kw["extra_body"] or {})
         if kw["profile_override"]:
-            merged_extra.setdefault("metadata", {})["auth_profile"] = kw["profile_override"]
+            # Copy nested metadata too: a shallow copy alone let this write
+            # leak ``auth_profile`` into a caller-supplied nested dict.
+            metadata = dict(merged_extra.get("metadata") or {})
+            metadata["auth_profile"] = kw["profile_override"]
+            merged_extra["metadata"] = metadata
         route_info: Optional[dict[str, str]] = {} if kw["task"] else None
         return dict(task=kw["task"], provider=kw["provider_override"], model=kw["model_override"],
                     messages=kw["messages"], temperature=kw["temperature"], max_tokens=kw["max_tokens"],

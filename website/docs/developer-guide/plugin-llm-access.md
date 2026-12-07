@@ -220,6 +220,7 @@ result = ctx.llm.complete(
     temperature=None,
     max_tokens=None,
     timeout=None,          # seconds
+    extra_body=None,       # optional — extra top-level request-body keys (e.g. {"user": "..."})
     agent_id=None,         # optional, gated
     profile=None,          # optional, gated — explicit auth-profile name
     purpose="optional-audit-string",
@@ -258,6 +259,7 @@ result = ctx.llm.complete_structured(
     temperature=None,
     max_tokens=None,
     timeout=None,
+    extra_body=None,       # optional — merges under the host response_format on structured calls
     agent_id=None,
     profile=None,
     purpose=None,
@@ -575,9 +577,12 @@ it gets the provider gate as well.
 ### What the gate does NOT need to enforce
 
 * Request-shaping arguments — `temperature`, `max_tokens`,
-  `timeout`, `system_prompt`, `purpose`, `messages`, `instructions`,
-  `input`, `json_schema`, `schema_name`, `json_mode` — are always
-  allowed; they don't pick credentials or routes.
+  `timeout`, `extra_body`, `system_prompt`, `purpose`, `messages`,
+  `instructions`, `input`, `json_schema`, `schema_name`, `json_mode` — are always
+  allowed; they don't pick credentials or routes. `extra_body` keys are
+  forwarded top-level into the provider request body (deep-copied, so your
+  dict is never mutated); on structured calls it merges under the host
+  `response_format`, which wins on conflict.
 * The default deny posture means an unconfigured plugin can still do
   useful work — it just runs against the active provider and model.
   Operators only need to think about `plugins.entries` for plugins
