@@ -2,16 +2,31 @@ import { cleanup, render } from '@testing-library/react'
 import type { MutableRefObject } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { announceGoneSessionDraft } from '@/store/composer'
+import type * as ComposerStore from '@/store/composer'
+import { beginGatewaySwitch, endGatewaySwitch } from '@/store/gateway-switch'
 import { $resumeExhaustedSessionId, setResumeExhaustedSessionId } from '@/store/session'
 import type { SessionProfileRoute } from '@/store/session-request-router'
 import { markSelectionRestore } from '@/store/session-states'
+import type * as SessionStatesStore from '@/store/session-states'
 
 import { useRouteResume } from './use-route-resume'
 
 // The hook only arms the boot-restore one-shot; the listener consuming it lives
-// in the real store (covered by session-states.test.ts). Mock the module so the
-// store's side effects (persistence listeners) stay out of this harness.
-vi.mock('@/store/session-states', () => ({ markSelectionRestore: vi.fn() }))
+// in the real store (covered by session-states.test.ts). Mock that one export so
+// the harness can assert on it, but keep the module's atoms: gateway-switch's
+// transitive imports (use-background-sync -> todos) compute off them.
+vi.mock('@/store/session-states', async importOriginal => ({
+  ...(await importOriginal<typeof SessionStatesStore>()),
+  markSelectionRestore: vi.fn()
+}))
+
+// Keep the stashed-draft handoff observable: the #151652 convergence must
+// announce the dead session's draft exactly like the verifiable-gone path does.
+vi.mock('@/store/composer', async importOriginal => ({
+  ...(await importOriginal<typeof ComposerStore>()),
+  announceGoneSessionDraft: vi.fn()
+}))
 
 interface HarnessProps {
   activeSessionId: null | string
@@ -58,6 +73,7 @@ function RouteResumeHarness({
 describe('useRouteResume', () => {
   afterEach(() => {
     cleanup()
+    vi.clearAllMocks()
     vi.restoreAllMocks()
   })
 
@@ -804,6 +820,7 @@ describe('useRouteResume bounded auto-retry after a failed resume', () => {
   afterEach(() => {
     cleanup()
     vi.useRealTimers()
+    vi.clearAllMocks()
     vi.restoreAllMocks()
     setResumeExhaustedSessionId(null)
   })
@@ -924,9 +941,7 @@ describe('useRouteResume bounded auto-retry after a failed resume', () => {
       locationPathname: '/session-1',
       resumeSession,
       routedSessionId: 'session-1',
-      runtimeIdByStoredSessionIdRef: { current: new Map<string, string>() } as MutableRefObject<
-        Map<string, string>
-      >,
+      runtimeIdByStoredSessionIdRef: { current: new Map<string, string>() } as MutableRefObject<Map<string, string>>,
       selectedStoredSessionId: null,
       selectedStoredSessionIdRef,
       startFreshSessionDraft
@@ -934,8 +949,14 @@ describe('useRouteResume bounded auto-retry after a failed resume', () => {
 
     // Connection-switch wipe already happened (selection/runtime nulled,
     // route unchanged); the old gateway is closed, the new one opens next.
+    // Mount FIRST — the hook captures the switch generation at mount, and in
+    // the real app ContribWiring is mounted long before a switch — then commit
+    // a switch so the next resume dispatches under a newer generation.
     const { rerender } = render(<RouteResumeHarness {...props} gatewayState="closed" />)
     expect(resumeSession).not.toHaveBeenCalled()
+
+    const token = beginGatewaySwitch()
+    endGatewaySwitch(token)
 
     // New backend opens: the re-attach resume dispatches. Selection/runtime
     // are nulled, so this attempt is tagged switch-originated.
@@ -947,25 +968,209 @@ describe('useRouteResume bounded auto-retry after a failed resume', () => {
     // The session does not exist on the new backend: every resume fails and
     // re-arms resumeFailedSessionId (cleared at entry, re-set on failure).
     rerender(
-      <RouteResumeHarness {...props} gatewayState="open" resumeFailedSessionId="session-1" selectedStoredSessionId="session-1" />
+      <RouteResumeHarness
+        {...props}
+        gatewayState="open"
+        resumeFailedSessionId="session-1"
+        selectedStoredSessionId="session-1"
+      />
     )
     for (let i = 0; i < 8 && startFreshSessionDraft.mock.calls.length === 0; i += 1) {
       vi.advanceTimersByTime(8_000)
       rerender(
-        <RouteResumeHarness {...props} gatewayState="open" resumeFailedSessionId={null} selectedStoredSessionId="session-1" />
+        <RouteResumeHarness
+          {...props}
+          gatewayState="open"
+          resumeFailedSessionId={null}
+          selectedStoredSessionId="session-1"
+        />
       )
       rerender(
-        <RouteResumeHarness {...props} gatewayState="open" resumeFailedSessionId="session-1" selectedStoredSessionId="session-1" />
+        <RouteResumeHarness
+          {...props}
+          gatewayState="open"
+          resumeFailedSessionId="session-1"
+          selectedStoredSessionId="session-1"
+        />
       )
     }
 
     // Bounded retry exhausted (4 attempts): the route converges to /new
     // instead of arming the exhausted latch for a session this connection
-    // can never serve.
+    // can never serve. The stashed draft is handed to the fresh composer with
+    // the same announcement the verifiable-gone path makes (#111868).
     expect(resumeSession.mock.calls.length).toBe(4)
+    expect(announceGoneSessionDraft).toHaveBeenCalledWith('session-1')
     expect(startFreshSessionDraft).toHaveBeenCalledTimes(1)
     expect(startFreshSessionDraft).toHaveBeenCalledWith({ preserveRoute: false, replaceRoute: true })
     expect($resumeExhaustedSessionId.get()).toBeNull()
+  })
+
+  it('retires the switch tag once the re-attach lands, so a later failure keeps the Retry UI (#151652)', () => {
+    // A tag left armed after a SUCCESSFUL post-switch re-attach would treat any
+    // later terminal failure on that same session (backend restart, wedged
+    // session) as "this backend cannot serve the id" and silently replace the
+    // chat with /new ~15s later — no error, no Retry. Retirement hangs on the
+    // runtime BINDING (a prop change), so `activeSessionId` must be an effect
+    // dependency; a ref-only mutation re-runs nothing.
+    vi.useFakeTimers()
+    const activeSessionIdRef: MutableRefObject<null | string> = { current: null }
+    const selectedStoredSessionIdRef: MutableRefObject<null | string> = { current: null }
+    const startFreshSessionDraft = vi.fn()
+    const resumeSession = vi.fn(async (sessionId: string) => {
+      selectedStoredSessionIdRef.current = sessionId
+    })
+
+    const props = {
+      activeSessionId: null as null | string,
+      activeSessionIdRef,
+      creatingSessionRef: { current: false } as MutableRefObject<boolean>,
+      currentView: 'chat',
+      freshDraftReady: false,
+      locationPathname: '/session-1',
+      resumeSession,
+      routedSessionId: 'session-1',
+      runtimeIdByStoredSessionIdRef: { current: new Map<string, string>() } as MutableRefObject<Map<string, string>>,
+      selectedStoredSessionId: null as null | string,
+      selectedStoredSessionIdRef,
+      startFreshSessionDraft
+    }
+
+    const { rerender } = render(<RouteResumeHarness {...props} gatewayState="closed" />)
+
+    const token = beginGatewaySwitch()
+    endGatewaySwitch(token)
+
+    // The re-attach dispatches under the new generation and is tagged.
+    rerender(<RouteResumeHarness {...props} gatewayState="open" />)
+    expect(resumeSession).toHaveBeenCalledTimes(1)
+
+    // It LANDS: the runtime binds (prop + ref), selection is on the route.
+    activeSessionIdRef.current = 'runtime-1'
+    rerender(
+      <RouteResumeHarness
+        {...props}
+        activeSessionId="runtime-1"
+        gatewayState="open"
+        selectedStoredSessionId="session-1"
+      />
+    )
+    resumeSession.mockClear()
+
+    // Much later: an unrelated reconnect resume on the SAME route fails
+    // terminally and the runtime is gone again.
+    activeSessionIdRef.current = null
+    rerender(
+      <RouteResumeHarness
+        {...props}
+        activeSessionId={null}
+        gatewayState="open"
+        resumeFailedSessionId="session-1"
+        selectedStoredSessionId="session-1"
+      />
+    )
+
+    for (let i = 0; i < 8 && startFreshSessionDraft.mock.calls.length === 0; i += 1) {
+      vi.advanceTimersByTime(8_000)
+      rerender(
+        <RouteResumeHarness
+          {...props}
+          activeSessionId={null}
+          gatewayState="open"
+          resumeFailedSessionId={null}
+          selectedStoredSessionId="session-1"
+        />
+      )
+      rerender(
+        <RouteResumeHarness
+          {...props}
+          activeSessionId={null}
+          gatewayState="open"
+          resumeFailedSessionId="session-1"
+          selectedStoredSessionId="session-1"
+        />
+      )
+    }
+
+    // Pre-fix this navigated to a blank /new and never surfaced the error.
+    expect(startFreshSessionDraft).not.toHaveBeenCalled()
+    expect(announceGoneSessionDraft).not.toHaveBeenCalled()
+    expect($resumeExhaustedSessionId.get()).toBe('session-1')
+  })
+
+  it('does not tag a cold boot at a /:sid deep link, so an exhausted restore keeps the Retry UI (#151652)', () => {
+    // $gatewayState starts 'idle' and ContribWiring mounts unconditionally, so
+    // the socket opening is ALWAYS an idle -> open transition with selection and
+    // runtime null at a deep link — the same shape as a post-switch re-attach,
+    // with no switch behind it. Inference tagged that too and turned a failed
+    // cold-start restore into a silent /new.
+    vi.useFakeTimers()
+    const activeSessionIdRef: MutableRefObject<null | string> = { current: null }
+    const selectedStoredSessionIdRef: MutableRefObject<null | string> = { current: null }
+    const startFreshSessionDraft = vi.fn()
+    const resumeSession = vi.fn(async (sessionId: string) => {
+      selectedStoredSessionIdRef.current = sessionId
+    })
+
+    const props = {
+      activeSessionId: null as null | string,
+      activeSessionIdRef,
+      creatingSessionRef: { current: false } as MutableRefObject<boolean>,
+      currentView: 'chat',
+      freshDraftReady: false,
+      locationPathname: '/session-1',
+      resumeSession,
+      routedSessionId: 'session-1',
+      runtimeIdByStoredSessionIdRef: { current: new Map<string, string>() } as MutableRefObject<Map<string, string>>,
+      selectedStoredSessionId: null as null | string,
+      selectedStoredSessionIdRef,
+      startFreshSessionDraft
+    }
+
+    // Cold boot: no switch ran, so the generation never advances.
+    const { rerender } = render(<RouteResumeHarness {...props} gatewayState="idle" />)
+    rerender(<RouteResumeHarness {...props} gatewayState="open" />)
+    expect(resumeSession).toHaveBeenCalledTimes(1)
+
+    // The restore fails terminally (backend wedged, journal unreadable) and
+    // stays failed through the bounded backoff.
+    rerender(
+      <RouteResumeHarness
+        {...props}
+        activeSessionId={null}
+        gatewayState="open"
+        resumeFailedSessionId="session-1"
+        selectedStoredSessionId="session-1"
+      />
+    )
+
+    for (let i = 0; i < 8 && startFreshSessionDraft.mock.calls.length === 0; i += 1) {
+      vi.advanceTimersByTime(8_000)
+      rerender(
+        <RouteResumeHarness
+          {...props}
+          activeSessionId={null}
+          gatewayState="open"
+          resumeFailedSessionId={null}
+          selectedStoredSessionId="session-1"
+        />
+      )
+      rerender(
+        <RouteResumeHarness
+          {...props}
+          activeSessionId={null}
+          gatewayState="open"
+          resumeFailedSessionId="session-1"
+          selectedStoredSessionId="session-1"
+        />
+      )
+    }
+
+    // The user's chat still exists server-side; only this attempt failed. Show
+    // the error + Retry over the preserved route instead of wiping it.
+    expect(startFreshSessionDraft).not.toHaveBeenCalled()
+    expect(announceGoneSessionDraft).not.toHaveBeenCalled()
+    expect($resumeExhaustedSessionId.get()).toBe('session-1')
   })
 
   it('does not arm the exhausted latch while retries remain', () => {

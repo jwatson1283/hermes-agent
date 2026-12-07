@@ -20,10 +20,16 @@ import { lastVisibleMessageIsUser, routedSessionIsLoading, threadLoadingState } 
 import type { ChatMessage } from '@/lib/chat-messages'
 import { setResumeExhaustedSessionId } from '@/store/session'
 import type { SessionProfileRoute } from '@/store/session-request-router'
+import type * as SessionStatesStore from '@/store/session-states'
 
 import { useRouteResume } from './use-route-resume'
 
-vi.mock('@/store/session-states', () => ({ markSelectionRestore: vi.fn() }))
+// Partial: keep the store's atoms (gateway-switch's transitive imports compute
+// off them); only the boot-restore one-shot needs stubbing in this harness.
+vi.mock('@/store/session-states', async importOriginal => ({
+  ...(await importOriginal<typeof SessionStatesStore>()),
+  markSelectionRestore: vi.fn()
+}))
 
 interface ChatSnapshot {
   activeSessionId: null | string

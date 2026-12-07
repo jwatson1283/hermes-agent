@@ -3,10 +3,14 @@ import type { MutableRefObject } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { $resumeExhaustedSessionId, setResumeExhaustedSessionId, setResumeReattachSessionId } from '@/store/session'
+import type * as SessionStatesStore from '@/store/session-states'
 
 import { useRouteResume } from './use-route-resume'
 
-vi.mock('@/store/session-states', () => ({ markSelectionRestore: vi.fn() }))
+vi.mock('@/store/session-states', async importOriginal => ({
+  ...(await importOriginal<typeof SessionStatesStore>()),
+  markSelectionRestore: vi.fn()
+}))
 
 type Props = Parameters<typeof useRouteResume>[0]
 
