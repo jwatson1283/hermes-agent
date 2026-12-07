@@ -12,6 +12,7 @@ import sqlite3
 
 import pytest
 
+from agent.provider_media import MEDIA_CACHE_MAX_AGE_HOURS
 from tests.e2e.core.platforms import _contract as C
 from tests.e2e.core.platforms._drv_telegram import TelegramDriver
 from tests.e2e.core.platforms._helpers import Director, GatewayUnderTest
@@ -112,6 +113,9 @@ def test_observed_group_photo_points_the_next_addressed_turn_at_the_cached_file(
         cached = re.search(r"saved at: (\S+\.png)\] \(not attached inline; to look at it use vision_analyze with "
                            r"this path as image_url\)", user["content"])
         assert cached, user["content"]
+        # The note outlives the cached file (24 h sweep): it must state the lease and the resend fallback.
+        assert f"cached copy is kept for {MEDIA_CACHE_MAX_AGE_HOURS} h" in user["content"]
+        assert "ask the user to resend the media" in user["content"]
         assert open(cached[1], "rb").read() == _PNG
     finally:
         gw.stop()

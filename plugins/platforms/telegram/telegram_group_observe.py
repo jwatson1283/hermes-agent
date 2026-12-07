@@ -40,9 +40,16 @@ _OBSERVED_MEDIA_TOOL = {"image": "vision_analyze with this path as image_url",
 
 def observed_media_note(cached) -> str:
     """Observed context is text-only (no image tokens on every addressed turn), so a later turn
-    never carries the file inline: the note says so and how to open the cached file on demand."""
+    never carries the file inline: the note says so and how to open the cached file on demand.
+    The note outlives the file — the transcript keeps it for the session while the image cache
+    is swept at ``MEDIA_CACHE_MAX_AGE_HOURS`` — so it also states that lease and tells the model
+    to ask for a resend instead of retrying a pruned path."""
+    from agent.provider_media import MEDIA_CACHE_MAX_AGE_HOURS
+
     how = _OBSERVED_MEDIA_TOOL.get(cached.kind, "your file tools on this path")
-    return f"{cached.context_note()} (not attached inline; to look at it use {how})"
+    return (f"{cached.context_note()} (not attached inline; to look at it use {how}). "
+            f"The cached copy is kept for {MEDIA_CACHE_MAX_AGE_HOURS} h — if reading it fails, "
+            "ask the user to resend the media.")
 
 
 def shared_sender_suffix(event: MessageEvent) -> str:
