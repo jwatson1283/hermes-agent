@@ -112,6 +112,11 @@ class DispatchResult:
     """Task ids whose workers bailed on a provider rate-limit / quota wall
     (EX_TEMPFAIL sentinel exit) and were released to ``ready`` WITHOUT counting
     a failure — a long quota window must never trip the circuit breaker."""
+    owner_refused: list[str] = field(default_factory=list)
+    """Task ids whose submission the gateway owner refused because it retained
+    the attempt as ``unknown`` after losing its managed worker (EX_PROTOCOL
+    sentinel exit) and were released to ``ready`` WITHOUT counting a failure —
+    a host-side worker loss is not a card failure (#151761)."""
     skipped_locked: bool = False
     """True when another process held the board's dispatch lock: this tick did
     no DB writes; the lock holder is making progress on the same board."""
@@ -140,6 +145,8 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
             counts[reason] = counts.get(reason, 0) + 1
         if res.rate_limited:
             counts["rate_limited"] = counts.get("rate_limited", 0) + len(res.rate_limited)
+        if res.owner_refused:
+            counts["owner_refused"] = counts.get("owner_refused", 0) + len(res.owner_refused)
         if res.skipped_locked:
             counts["skipped_locked"] = counts.get("skipped_locked", 0) + 1
         if res.memory_pressure:
@@ -219,6 +226,8 @@ def _exit_code_kind(code: int) -> tuple[str, int]:
         return ("clean_exit", 0)
     if code == _kb.KANBAN_RATE_LIMIT_EXIT_CODE:
         return ("rate_limited", code)
+    if code == _kb.KANBAN_OWNER_REFUSED_EXIT_CODE:
+        return ("owner_refused", code)
     if code == _kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE:
         return ("terminal_provider", code)
     return ("nonzero_exit", code)
@@ -928,7 +937,7 @@ def _protocol_violation_streak(conn: sqlite3.Connection, task_id: str) -> int:
     ).fetchall()
     for row in rows:
         outcome = row["outcome"] or ""
-        if outcome == "rate_limited":
+        if outcome in ("rate_limited", "owner_refused"):
             continue
         head = (row["error"] or "").partition(WORKER_OUTPUT_SEP)[0]  # never the worker's own words
         if outcome == "crashed" and (
@@ -1016,6 +1025,14 @@ class _DeadWorker:
     event_payload: dict
     protocol_violation: bool = False
     rate_limited: bool = False
+    owner_refused: bool = False
+    """``KANBAN_OWNER_REFUSED_EXIT_CODE``: the owner retained the attempt as
+    ``unknown`` after losing its managed worker — requeue without counting a
+    failure (#151761)."""
+    infrastructure: bool = False
+    """Host-side loss (a ``worker_lost`` whose admission settled ``unknown``):
+    booked through ``_record_task_failure``'s infrastructure exemption instead
+    of spending the card's failure budget (#151761)."""
     terminal_provider: bool = False
     """``KANBAN_TERMINAL_PROVIDER_EXIT_CODE``: the provider rejected the worker's
     credential/model — trips the breaker on this first occurrence."""
@@ -1023,8 +1040,13 @@ class _DeadWorker:
     @property
     def run_outcome(self) -> str:
         # A rate-limited requeue is recorded as ``rate_limited`` so board history
-        # doesn't show a phantom crash for a quota wall.
-        return "rate_limited" if self.rate_limited else "crashed"
+        # doesn't show a phantom crash for a quota wall; an owner-refused
+        # requeue likewise records ``owner_refused``, not a crash.
+        if self.rate_limited:
+            return "rate_limited"
+        if self.owner_refused:
+            return "owner_refused"
+        return "crashed"
 
 
 def _classify_dead_worker(
@@ -1038,7 +1060,7 @@ def _classify_dead_worker(
     worker see WHY instead of a bare label; a rate-limited requeue does not need it.
     """
     dead = _classify_dead_worker_exit(pid, claimer, exit_code, task_id=task_id, board=board)
-    if task_id and not dead.rate_limited:
+    if task_id and not dead.rate_limited and not dead.owner_refused:
         worker_output = _worker_final_output(task_id, board=board)
         if worker_output:
             dead.error_text += f"{WORKER_OUTPUT_SEP}{worker_output!r}"
@@ -1092,6 +1114,19 @@ def _classify_dead_worker_exit(
             {"pid": pid, "claimer": claimer, "exit_code": code},
             rate_limited=True,
         )
+    if kind == "owner_refused":
+        # The owner lost its managed worker and retained the attempt as
+        # ``unknown`` — nothing about the card ran to completion, so this is
+        # NOT a card failure (#151761). Release to the source phase without
+        # counting a failure; ``check_respawn_guard`` spaces the retry.
+        return _DeadWorker(
+            kind, code,
+            f"pid {pid} exited owner-refused (execution unknown; retained by owner)"
+            " — requeued without counting a failure",
+            "owner_refused",
+            {"pid": pid, "claimer": claimer, "exit_code": code},
+            owner_refused=True,
+        )
     if kind == "terminal_provider":
         # The worker classified its own provider failure as unhealable (credential
         # revoked, model gone): every further spawn would hit the same wall, so
@@ -1123,6 +1158,7 @@ class _CrashSweep:
 
     crashed: list[str] = field(default_factory=list)
     rate_limited: list[str] = field(default_factory=list)
+    owner_refused: list[str] = field(default_factory=list)
     # ``(task_id, pid, claimer, dead_worker)``: accounted after the txn via
     # ``_record_task_failure`` (needs its own write_txn).
     crash_details: list[tuple[str, int, str, _DeadWorker]] = field(default_factory=list)
@@ -1191,7 +1227,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 "outcome": dead.run_outcome,
                 "retry_status": retry_status,
             })
-            if dead.rate_limited or dead.protocol_violation:
+            if dead.rate_limited or dead.protocol_violation or dead.owner_refused:
                 # Stamp last_failure_error WITHOUT touching ``consecutive_failures``
                 # for the board UI and the retry worker (``check_respawn_guard``
                 # judges a rate-limited run by its outcome, not this text); a
@@ -1203,26 +1239,48 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 )
             if dead.rate_limited:
                 sweep.rate_limited.append(row["id"])
+            elif dead.owner_refused:
+                sweep.owner_refused.append(row["id"])
             else:
                 sweep.crashed.append(row["id"])
                 sweep.crash_details.append((row["id"], pid, row["claim_lock"], dead))
     return sweep
 
 
-def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]:
+def _account_crashes(
+    conn: sqlite3.Connection, crash_details: list, *, failure_limit: Optional[int] = None,
+) -> list[str]:
     """Count each crash against the breaker; returns the task ids it tripped.
 
     Protocol violations get a BOUNDED violation-only budget independent of
     ``consecutive_failures`` (per-task ``max_retries`` takes precedence);
-    systemic same-error crashes (>= 3 identical fingerprints this tick) and
     terminal provider errors (credential revoked, model gone — a retry cannot
-    heal them) trip immediately.
+    heal them) trip immediately. Every other crash books through
+    ``_record_task_failure`` at the dispatcher's configured ``failure_limit``
+    (``None`` resolves to ``DEFAULT_FAILURE_LIMIT`` there), except
+    infrastructure-class losses (``dead.infrastructure``: the owner retained
+    the attempt as ``unknown`` after losing its managed worker), which the
+    infrastructure exemption books without spending the card's budget
+    (#151761).
+
+    A systemic same-error wave (>= 3 identical fingerprints this tick) is a
+    host-level signal, logged as such — it must not derive a per-card
+    permanent (sticky) block at one failure from a global event (#151761).
+    Each affected card still counts its own crash against its own budget.
     """
     auto_blocked: list[str] = []
     fp_counts: dict[str, int] = {}
     for _, _, _, dead in crash_details:
         fp = _error_fingerprint(dead.error_text)
         fp_counts[fp] = fp_counts.get(fp, 0) + 1
+    for fp, count in fp_counts.items():
+        if count >= 3:
+            _kb._log.warning(
+                "kanban dispatcher: %d workers crashed with the same error this tick "
+                "(systemic) — counting each against its own failure limit, not "
+                "blocking cards on a host-wide signal: %s",
+                count, fp,
+            )
     for tid, pid, claimer, dead in crash_details:
         error_text = dead.error_text
         if dead.protocol_violation:
@@ -1270,26 +1328,24 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                 event_payload_extra={"pid": pid, "claimer": claimer, "terminal_provider": True},
             )
         else:
-            is_systemic = fp_counts.get(_error_fingerprint(error_text), 0) >= 3
-            extra = {"pid": pid, "claimer": claimer}
-            if is_systemic:
-                # Trips at 1, below any ``failure_limit``: hold it for an operator.
-                extra["sticky"] = True
             tripped = _record_task_failure(
                 conn, tid,
                 error=error_text,
                 outcome="crashed",
-                failure_limit=1 if is_systemic else None,
+                failure_limit=failure_limit,
+                infrastructure=dead.infrastructure,
                 release_claim=False,
                 end_run=False,
-                event_payload_extra=extra,
+                event_payload_extra={"pid": pid, "claimer": claimer},
             )
         if tripped:
             auto_blocked.append(tid)
     return auto_blocked
 
 
-def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None) -> list[str]:
+def detect_crashed_workers(
+    conn: sqlite3.Connection, board: Optional[str] = None, *, failure_limit: Optional[int] = None,
+) -> list[str]:
     """Reclaim ``running`` tasks whose worker PID is no longer alive.
 
     Restores the source phase immediately (no waiting for the claim TTL), for
@@ -1298,15 +1354,25 @@ def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None
     violation-only retry budget; ``KANBAN_RATE_LIMIT_EXIT_CODE`` is a quota
     wall, released WITHOUT counting a failure and surfaced via the
     ``_last_rate_limited`` attribute (the return stays crashed-only).
+    ``KANBAN_OWNER_REFUSED_EXIT_CODE`` is the gateway owner retaining the
+    attempt as ``unknown`` after losing its managed worker: likewise released
+    WITHOUT counting a failure, surfaced via ``_last_owner_refused``.
+    ``failure_limit`` is the dispatcher's configured ``kanban.failure_limit``,
+    threaded into the crash accounting so the breaker trips (and
+    ``recompute_ready`` agrees) at the configured limit, not the default.
     """
     sweep = _reclaim_dead_workers(conn, board=board)
     # Outside the main txn: account each crash and maybe trip the breaker.
-    auto_blocked = _account_crashes(conn, sweep.crash_details) if sweep.crash_details else []
+    auto_blocked = (
+        _account_crashes(conn, sweep.crash_details, failure_limit=failure_limit)
+        if sweep.crash_details else []
+    )
     # Side-channel attributes keep the public ``list[str]`` return stable;
     # ``dispatch_once`` reads them to populate ``DispatchResult``. Rate-limited
-    # requeues did NOT count a failure and are NOT crashes.
+    # and owner-refused requeues did NOT count a failure and are NOT crashes.
     detect_crashed_workers._last_auto_blocked = auto_blocked  # type: ignore[attr-defined]
     detect_crashed_workers._last_rate_limited = sweep.rate_limited  # type: ignore[attr-defined]
+    detect_crashed_workers._last_owner_refused = sweep.owner_refused  # type: ignore[attr-defined]
     # Fired only now, after the reclaim txn AND breaker accounting have
     # committed, so subscribers always observe fully durable board state.
     if sweep.exited_hook_payloads and _kb._kanban_observer_consumed("on_kanban_worker_exited"):
@@ -2024,11 +2090,12 @@ def _run_reclaim_phase(
     if reconcile_orphans:
         result.reconciled_orphans = reconcile_orphaned_running(conn)
     result.stale = detect_stale_running(conn, stale_timeout_seconds=stale_timeout_seconds)
-    result.crashed = detect_crashed_workers(conn, board=board)
+    result.crashed = detect_crashed_workers(conn, board=board, failure_limit=failure_limit)
     # Side-channel attributes (see detect_crashed_workers); rate-limited tasks
     # went back to ``ready`` and the respawn guard defers them until quota clears.
     result.auto_blocked.extend(getattr(detect_crashed_workers, "_last_auto_blocked", []))
     result.rate_limited.extend(getattr(detect_crashed_workers, "_last_rate_limited", []))
+    result.owner_refused.extend(getattr(detect_crashed_workers, "_last_owner_refused", []))
     result.timed_out = enforce_max_runtime(conn)
     result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
 

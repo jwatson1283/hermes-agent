@@ -111,6 +111,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
                 for (tid, reason) in res.respawn_guarded
             ],
             "rate_limited": res.rate_limited,
+            "owner_refused": res.owner_refused,
             "skipped_locked": res.skipped_locked,
             "memory_pressure": res.memory_pressure,
         }, ascii=True)
@@ -123,6 +124,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         ("Timed out:   ", res.timed_out),
         ("Stale:       ", res.stale),
         ("Auto-blocked:", res.auto_blocked),
+        ("Owner-refused:", res.owner_refused),
     ):
         print(f"{label} {len(items)}")
         if items:

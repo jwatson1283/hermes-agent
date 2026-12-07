@@ -90,8 +90,8 @@ def check_respawn_guard(
         "ORDER BY ended_at DESC, id DESC LIMIT 1",  # runs end on whole seconds: the later insert wins a tie
         (task_id,),
     ).fetchone()
-    infrastructure = (latest_run is not None and latest_run["outcome"] == "spawn_failed"
-                      and bool(_kb._json_dict(latest_run["metadata"]).get("infrastructure")))
+    infrastructure = (latest_run is not None and bool(_kb._json_dict(latest_run["metadata"]).get("infrastructure"))
+                      and latest_run["outcome"] in ("spawn_failed", "crashed"))
     ended_at = _kb._to_epoch(latest_run["ended_at"]) if infrastructure else None
     if rl_cooldown > 0 and ended_at is not None and (now - ended_at) < rl_cooldown:
         return "infrastructure_cooldown"
@@ -106,6 +106,18 @@ def check_respawn_guard(
         # Cooldown elapsed — return early so blocker_auth doesn't catch the
         # stamped rate-limit text; this path intentionally retries forever
         # (spaced by the cooldown) until quota returns or a real run supersedes it.
+        return None
+    if latest_run is not None and latest_run["outcome"] == "owner_refused":
+        # The gateway owner lost its managed worker and retained the attempt as
+        # ``unknown`` (#151761): not a card failure, so no breaker — but an
+        # unspaced retry loop into a persistently losing owner is not acceptable
+        # either. Same cooldown spacing as infrastructure spawn failures; the
+        # stamped text never reaches blocker_auth either way.
+        if rl_cooldown <= 0:
+            return None
+        ended_at = _kb._to_epoch(latest_run["ended_at"])
+        if ended_at is not None and (now - ended_at) < rl_cooldown:
+            return "infrastructure_cooldown"
         return None
 
     # 2. Quota / auth blocker: retrying immediately will not help.  The text
