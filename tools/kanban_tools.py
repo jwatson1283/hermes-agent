@@ -639,7 +639,14 @@ def heartbeat_current_worker_from_env() -> bool:
                     succeeded = False
         return succeeded
     except Exception:
-        logger.debug("auto-heartbeat: bridge failed", exc_info=True)
+        # A bridge/connect failure (board open, sqlite locked at connect) must not be
+        # DEBUG-silent either (#151943 F2): indistinguishable from a wedged worker.
+        if not _auto_heartbeat_error_warned:
+            _auto_heartbeat_error_warned = True
+            logger.warning("kanban auto-heartbeat for task %s failing: board bridge "
+                             "unavailable (further failures at DEBUG)", tid, exc_info=True)
+        else:
+            logger.debug("auto-heartbeat: bridge failed", exc_info=True)
         return False
 
 

@@ -299,11 +299,24 @@ class StreamingWaitMonitor:
         # stale timeout — that choice already prices the wait.
         _first_byte = resolve_first_byte_timeout(self.agent)
         _stale_explicit = False
-        _explicit_fn = getattr(self.agent, "_stale_timeout_is_explicit", None) or getattr(
-            self, "_stream_stale_timeout_is_explicit", None)
-        if callable(_explicit_fn):
+        # Explicit = the operator priced this wait in either stale knob: the
+        # stream budget (HERMES_STREAM_STALE_TIMEOUT / per-provider config,
+        # helpers._stream_stale_timeout_is_explicit) or the non-stream one
+        # (agent._stale_timeout_is_explicit). The previous `or` chain picked the
+        # agent method whenever it existed, so a stream-only explicit budget
+        # was silently tightened by the first-byte cap (#151943 regression).
+        try:
+            from agent.chat_completion_helpers import _stream_stale_timeout_is_explicit
+
             with contextlib.suppress(Exception):
-                _stale_explicit = bool(_explicit_fn())
+                _stale_explicit = bool(_stream_stale_timeout_is_explicit(self.agent))
+        except Exception:
+            pass
+        if not _stale_explicit:
+            _explicit_fn = getattr(self.agent, "_stale_timeout_is_explicit", None)
+            if callable(_explicit_fn):
+                with contextlib.suppress(Exception):
+                    _stale_explicit = bool(_explicit_fn())
         if _stale_explicit:
             _first_byte = float("inf")
         # Only a server on this machine sleeps with it; a remote one kept working (or died).

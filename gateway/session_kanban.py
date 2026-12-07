@@ -255,10 +255,15 @@ def _start_progress_beacon(db, task_id, run_id, claim_lock):
     import logging
 
     def beacon():
+        from hermes_cli.kanban_db_connect import connect as _kanban_connect
         from hermes_cli.kanban_db_dispatch import progress_beacon
 
         warned = False
-        with closing(sqlite3.connect(db.resolve().as_uri() + '?mode=rw', uri=True)) as conn:
+        # Canonical connect (row_factory=sqlite3.Row, WAL, busy timeout):
+        # kanban_db accesses rows by column name, so a bare sqlite3.connect
+        # raises TypeError on the first beacon write and the thread would spin
+        # silently at DEBUG never beaconing (#151943).
+        with closing(_kanban_connect(db)) as conn:
             while not _TURNS_DONE.wait(_PROGRESS_BEACON_INTERVAL_SECONDS):
                 try:
                     if not progress_beacon(conn, task_id, run_id=int(run_id), claim_lock=claim_lock):
@@ -273,8 +278,16 @@ def _start_progress_beacon(db, task_id, run_id, claim_lock):
                         logging.getLogger(__name__).debug(
                             'kanban progress beacon for task %s failed', task_id, exc_info=True)
                 except Exception:
-                    logging.getLogger(__name__).debug(
-                        'kanban progress beacon for task %s failed', task_id, exc_info=True)
+                    # Programming errors (e.g. wrong row_factory) must not hide at
+                    # DEBUG either — warn once like the sqlite path above.
+                    if not warned:
+                        warned = True
+                        logging.getLogger(__name__).warning(
+                            'kanban progress beacon for task %s failing (further failures at DEBUG)', task_id,
+                            exc_info=True)
+                    else:
+                        logging.getLogger(__name__).debug(
+                            'kanban progress beacon for task %s failed', task_id, exc_info=True)
     threading.Thread(target=beacon, name='kanban-progress-beacon', daemon=True).start()
 
 
