@@ -456,14 +456,64 @@ class GatewaySessionCommandsMixin:
             source, group_sessions_per_user=getattr(self.config, "group_sessions_per_user", True),
             thread_sessions_per_user=getattr(self.config, "thread_sessions_per_user", False))
 
+    def _row_shared_session_key(self, row: dict) -> Optional[str]:
+        """Rebuild the key *row* WOULD carry if its conversation were shared, from the row's OWN
+        stored shape under the CURRENT config. ``None`` when the row has no key to compare against
+        (legacy rows) or its shape cannot be rebuilt (foreign or detached keys): the caller then
+        falls back to the legacy rule, so no existing shared row stops being shared.
+
+        ``origin_json`` records the shape ``build_session_key`` saw (scope id, prospective thread,
+        chat type), so a Slack/Discord row rebuilds byte-identically; the columns are the fallback
+        for rows stored before origins were persisted.
+        """
+        stored = row.get("session_key")
+        if not isinstance(stored, str) or not stored:
+            return None
+        try:
+            origin = json.loads(row.get("origin_json") or "{}")
+        except (TypeError, ValueError):
+            origin = {}
+        rebuilt: Optional[SessionSource] = None
+        if isinstance(origin, dict):
+            with contextlib.suppress(KeyError, TypeError, ValueError):
+                rebuilt = SessionSource.from_dict(origin)
+        if rebuilt is None:
+            try:
+                rebuilt = SessionSource(
+                    platform=Platform(str(row.get("source"))),
+                    chat_id=str(row.get("chat_id") or ""),
+                    chat_type=str(row.get("chat_type") or ""),
+                    thread_id=str(row.get("thread_id") or "") or None,
+                )
+            except (TypeError, ValueError):
+                return None
+        from persistence.core.keys import session_key_profile
+        return self._config_session_key(
+            dataclasses.replace(rebuilt, shared_session=True), profile=session_key_profile(stored))
+
+    def _config_session_key(self, source: SessionSource, *, profile: Optional[str] = None) -> str:
+        """``build_session_key`` for *source* under the CURRENT config, in *profile*'s namespace."""
+        return build_session_key(
+            source,
+            group_sessions_per_user=getattr(self.config, "group_sessions_per_user", True),
+            thread_sessions_per_user=getattr(self.config, "thread_sessions_per_user", False),
+            profile=profile,
+        )
+
     def _row_is_shared_session(self, source: SessionSource, row: dict) -> bool:
         """Whether a same-chat persisted *row* is on a shared key. The caller's own ``shared_session``
         flag (Telegram observe-mode commands) says nothing about the row: the chat can still hold
-        members' per-user rows. The row is shared when the config shares this chat shape, its stored
-        origin carries the flag, or a shared caller meets a participant-less row (the observe source
-        stores none)."""
-        if self._is_shared_session_source(dataclasses.replace(source, shared_session=False)):
-            return True
+        members' per-user rows. Each clause narrows:
+
+        1. the row's stored origin carries the shared flag;
+        2. the row's stored origin NAMES a participant — that member's row, never shared (#151756
+           residual), whatever config is in force;
+        3. the row's stored ``session_key`` is authoritative: shared only when it IS the shared key
+           for this chat/thread under the current config AND the caller's own key is that same key.
+           A key minted under a stricter config keeps its participant segment, so relaxing the
+           config cannot re-read the row as shared (M-1);
+        4. a row with no comparable key (legacy) keeps the caller-shape rule unchanged.
+        """
         try:
             origin = json.loads(row.get("origin_json") or "{}")
         except (TypeError, ValueError):
@@ -472,9 +522,20 @@ class GatewaySessionCommandsMixin:
             return True
         # A stored origin that names a participant is that participant's per-user row even when
         # the user_id column is NULL (#151756 residual): only a participant-less origin is the
-        # legacy shared key, so the shared-caller shortcut below must not fire here.
+        # legacy shared key, so no "shared" shortcut below may fire here.
         if isinstance(origin, dict) and (origin.get("user_id") or origin.get("user_id_alt")):
             return False
+        shared_key = self._row_shared_session_key(row)
+        if shared_key is not None:
+            from persistence.core.keys import session_key_profile
+            stored = str(row.get("session_key") or "")
+            if stored != shared_key:
+                return False  # the row's own key carries a participant: that member's session
+            # ...and a caller outside that shared session still is not in it.
+            return self._config_session_key(
+                source, profile=session_key_profile(stored)) == shared_key
+        if self._is_shared_session_source(dataclasses.replace(source, shared_session=False)):
+            return True
         return not row.get("user_id") and bool(getattr(source, "shared_session", False))
 
     def _resume_caller_is_admin(self, source: SessionSource) -> bool:

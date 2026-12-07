@@ -38,12 +38,13 @@ def _observed_command_source(from_user_id, text="/resume@hermes_bot abc", thread
     return event.source
 
 
-def _runner(db=None, *, thread_sessions_per_user=False):
+def _runner(db=None, *, thread_sessions_per_user=False, group_sessions_per_user=True):
     class _Runner(GatewayRunner):
         persistence = None  # the storage interface handle ``db``, set below
 
     runner = object.__new__(_Runner)
-    runner.config = GatewayConfig(thread_sessions_per_user=thread_sessions_per_user)
+    runner.config = GatewayConfig(thread_sessions_per_user=thread_sessions_per_user,
+                                  group_sessions_per_user=group_sessions_per_user)
     runner.persistence = db
     runner._gateway_session_origin_for_id = lambda _sid: None
     runner._resume_caller_is_admin = lambda _source: False
@@ -112,6 +113,32 @@ def test_participant_less_row_still_fails_closed_for_a_per_user_caller(db):
     caller = SessionSource(platform=_observed_command_source(111).platform, chat_id="-100",
                            chat_type="group", user_id="222")
     assert asyncio.run(_runner(db)._resume_target_allowed(caller, "legacy_row")) is False
+
+
+def test_row_minted_under_strict_thread_config_stays_per_user_when_config_relaxes(db):
+    """The row's OWN key decides whether it is shared, not the caller's live config: a thread row
+    written while ``thread_sessions_per_user=True`` carries a participant, so relaxing that flag
+    must not re-read it as the thread's shared session (M-1 of the #151756 review)."""
+    _seed_per_user_row(db, "alice_thread_row", "Alice Thread Work", "111", thread_id="42",
+                       thread_sessions_per_user=True)
+    relaxed = _runner(db)  # thread_sessions_per_user=False
+    assert asyncio.run(relaxed._resume_target_allowed(
+        _observed_command_source(222, thread_id=42), "alice_thread_row")) is False
+    # The owner keeps access to her own strict-minted row under the relaxed config.
+    assert asyncio.run(relaxed._resume_target_allowed(
+        _observed_command_source(111, thread_id=42), "alice_thread_row")) is True
+
+
+def test_row_minted_under_group_per_user_config_stays_per_user_when_config_relaxes(db):
+    """Same axis through ``group_sessions_per_user``: a group row minted per-user keeps its
+    participant in the key, so a later ``group_sessions_per_user=False`` cannot hand it to a
+    co-member."""
+    _seed_per_user_row(db, "alice_row", "Alice Work", "111")
+    relaxed = _runner(db, group_sessions_per_user=False)
+    assert asyncio.run(relaxed._resume_target_allowed(
+        _observed_command_source(222), "alice_row")) is False
+    assert asyncio.run(relaxed._resume_target_allowed(
+        _observed_command_source(111), "alice_row")) is True
 
 
 def test_live_observe_session_stored_before_the_shared_flag_still_resumes_for_members(db):
@@ -263,9 +290,20 @@ def test_thread_scoped_resume_in_observed_group(db):
     assert asyncio.run(runner._resume_target_allowed(bob_42, "alice_thread_row")) is False
     assert asyncio.run(runner._resume_target_allowed(alice_43, "alice_thread_row")) is False
 
-    # Default config (``thread_sessions_per_user=False``): the thread key is shared,
-    # so a co-member in the SAME thread still proves the row — by design, not by the bug.
-    assert asyncio.run(_runner(db)._resume_target_allowed(bob_42, "alice_thread_row")) is True
+    # Default config (``thread_sessions_per_user=False``): a thread minted SHARED (no participant
+    # segment) resumes for every member in that thread — by design, not by the bug. The row above
+    # was minted under the strict flag, so it stays Alice's; asserting otherwise was asserting the
+    # M-1 bug itself (superseded by test_row_minted_under_strict_thread_config_stays_per_user_when_
+    # config_relaxes, which pins the corrected behaviour).
+    shared_thread = SessionSource(platform=Platform.TELEGRAM, chat_id="-100", chat_type="group",
+                                  thread_id="42", shared_session=True)
+    seed_session(db, "shared_thread_row", "telegram", title="Thread Shared Work", user_id=None,
+                 chat_id="-100", chat_type="group", thread_id="42",
+                 session_key=build_session_key(shared_thread, thread_sessions_per_user=False),
+                 origin_json=json.dumps(shared_thread.to_dict()))
+    shared_runner = _runner(db)
+    assert asyncio.run(shared_runner._resume_target_allowed(bob_42, "shared_thread_row")) is True
+    assert asyncio.run(shared_runner._resume_target_allowed(alice_42, "shared_thread_row")) is True
 
 
 def test_admin_all_flag_is_what_unlocks_cross_user_resume_in_observed_group(db):
