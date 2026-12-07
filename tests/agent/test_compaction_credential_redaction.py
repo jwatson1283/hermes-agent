@@ -496,3 +496,103 @@ def test_seven_char_value_below_floor_kept():
 )
 def test_timestamps_after_copulas_unchanged(text):
     assert _redact_compaction_text(text) == text
+
+
+# ---------------------------------------------------------------------------
+# Residuals L1/L2 (t_690bbee9, REVIEW-151656.md): nested display_metadata
+# values and $-prefixed bcrypt hashes. Measured red on 61b70aa99e: the
+# nested pin/API-key note survived into the replay row verbatim, and the
+# bcrypt values below passed _redact_compaction_text untouched.
+# ---------------------------------------------------------------------------
+
+BCRYPT = "$2b$12$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
+# Same 60-char shape, tail carrying "/" and "." from the bcrypt alphabet —
+# the path-like rejection must not exempt it back out.
+BCRYPT_SLASH_DOT = "$2b$12$KIXQabc/def.ghijklmnopqrstuvwxYZ0123456789ABCDE1fghij"
+
+
+@pytest.mark.parametrize("value", [BCRYPT, BCRYPT_SLASH_DOT])
+def test_bcrypt_hash_after_credential_noun_redacted(value):
+    # L2: the blanket "$"-prefix skip protected shell variables but also
+    # exempted bcrypt digests; only ${...}/$(...) are expansions now.
+    assert len(value) == 60
+    assert _redact_compaction_text(f"the password is {value} for staging") == (
+        "the password is *** for staging"
+    )
+    assert _redact_compaction_text(f"the password hash is {value}") == (
+        "the password hash is ***"
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "the password is ${API_KEY} in the shell",
+        "the password is $(get-secret) in the shell",
+        "the api key is ${API_KEY:-fallbackvalue123} here",
+    ],
+)
+def test_shell_expansions_after_credential_noun_kept(text):
+    # L2 decision boundary: ${...} and $(...) reference a value, they are
+    # not the value — they stay exactly as written.
+    assert _redact_compaction_text(text) == text
+
+
+def _nested_inflight() -> dict:
+    return {
+        "role": "user",
+        "content": f"run it, the password is {PW}",
+        "display_metadata": {
+            "typed_ask": f"the password is {PW}",
+            "nested": {"pin": f"the password is {PW}"},
+            "deep": [{"note": f"the API key is {API_KEY}"}],
+            "other": 3,
+        },
+    }
+
+
+def test_reappend_inflight_nested_display_metadata_redacted():
+    # L1: nested dict/list string values must be redacted at the same
+    # boundary as depth-1 values before the replay row is persisted.
+    cc = _compressor()
+    out = cc._reappend_inflight_user_task([_carrier(), {"role": "assistant", "content": "working"}], _nested_inflight())
+    metadata = out[-1].get("display_metadata") or {}
+    _assert_clean(str(metadata), PW, API_KEY)
+    assert metadata["typed_ask"] == "the password is ***"
+    assert metadata["nested"]["pin"] == "the password is ***"
+    assert metadata["deep"][0]["note"] == "the API key is ***"
+    assert metadata["other"] == 3
+
+
+def test_reappend_inflight_nested_metadata_does_not_mutate_source():
+    # L1 x P3: walking deeper must not regress the no-mutation contract —
+    # nested containers in the replay are copies, not the caller's objects.
+    cc = _compressor()
+    inflight = _nested_inflight()
+    before = copy.deepcopy(inflight)
+    out = cc._reappend_inflight_user_task([_carrier(), {"role": "assistant", "content": "working"}], inflight)
+    assert inflight == before
+    replay_metadata = out[-1].get("display_metadata") or {}
+    assert replay_metadata["nested"] is not inflight["display_metadata"]["nested"]
+    assert replay_metadata["deep"] is not inflight["display_metadata"]["deep"]
+    assert replay_metadata["deep"][0] is not inflight["display_metadata"]["deep"][0]
+
+
+def test_nested_metadata_walk_is_depth_bounded():
+    # L1 contract: the tree walk is bounded (a cyclic/pathological metadata
+    # tree must terminate); strings past the bound pass through unscanned.
+    from agent.context_compressor import (
+        _COMPACTION_METADATA_MAX_DEPTH,
+        _redact_metadata_tree,
+    )
+
+    def nest(depth: int):
+        value = f"the password is {PW}"
+        for _ in range(depth):
+            value = {"pin": value}
+        return value
+
+    within = _redact_metadata_tree(nest(3))
+    assert PW not in str(within)
+    beyond = _redact_metadata_tree(nest(_COMPACTION_METADATA_MAX_DEPTH + 3))
+    assert PW in str(beyond)
