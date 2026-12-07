@@ -182,19 +182,35 @@ not install JS workspaces or rewrite launchers and shell configuration. `deactiv
 
 ### Developer commands (`just`) {#developer-commands}
 
-`just` with no arguments lists every developer command. Each recipe calls one
-script or tool in this repository, so the commands below also work without
-`just`. The lefthook pre-commit hook calls the same recipes.
+`just` runs the developer commands. Every recipe in the `justfile` calls one
+script or tool in this repository, so each command below also works without
+`just`. The recipes are grouped by area (`setup`, `check`, `test`, `dev`,
+`docs`, `deps`, `hooks`, `move`); `just` with no arguments, or `just --list`,
+prints every recipe with its one-line description.
+
+`just` itself is a PM developer tool, pinned in `pm/lock.json` (1.59.0) and
+installed only by a PM activation or a `--test-environment` install — never by a
+user install or a desktop bundle. `source ./activate` (`source ./activate.fish`,
+`. .\activate.ps1`) puts the pinned binary on `PATH`; `scripts/run-in-hermes-env
+just …` runs it in a shell that was never activated, and that is how the git
+hooks call it. A distribution package usually works, but only the pinned 1.59.0
+is what PM, CI and the hooks install, so prefer it. The [PM developer
+workflow](../reference/package-management.md#developer-workflow) covers how
+activation provisions the tools.
 
 | Recipe | Runs |
 |---|---|
 | `just setup` | `setup-hermes.sh --runtime-only --test-environment` (PowerShell: `setup-hermes.ps1 -RuntimeOnly`) |
 | `just check` | `scripts/check`, every blocking lint check; `just check --only health` selects checks |
+| `just lint` | `just check`, then every JS workspace's `pnpm -r lint` |
 | `just fix` | the pinned ruff with `--fix`, then `pnpm -r fix` |
+| `just format` | `just fix`: every autofix and formatter the repository has |
+| `just typecheck` | every JS/TS workspace's `pnpm -r typecheck`, then the docs site's |
 | `just test <paths>` | `scripts/run_tests.sh <paths>`; refuses to start without a path, even with flags |
 | `just test-all` | the full Python suite |
 | `just js-install`, `just check-js`, `just test-js` | `pnpm install --frozen-lockfile`, `pnpm -r check`, `pnpm -r test` (after building `@hermes/ink`) |
 | `just desktop`, `just tui` | the desktop and TUI dev servers |
+| `just build` | `just desktop-build` and `just docs-build`: the desktop app and the docs site |
 | `just docs-install`, `just docs-build` | the website's `npm ci` and `build:fast` |
 | `just docs-generate`, `just docs-check` | regenerate the skill docs pages; then every docs check CI runs (committed pages match, links, diagrams) |
 | `just lock` | `scripts/relock.sh`: refreshes `uv.lock` after a `pyproject.toml` change, then re-syncs |
@@ -202,9 +218,22 @@ script or tool in this repository, so the commands below also work without
 | `just check-icons`, `just lint-docker`, `just check-plugin-catalog`, `just check-nix` | the committed-icons check, hadolint and shellcheck on the container inputs, the catalog validator, `nix flake check` |
 | `just test-catalog`, `just test-whatsapp-bridge`, `just test-rust` | the plugin-catalog tests, the WhatsApp bridge's node tests (after `just js-install-whatsapp-bridge`), the bootstrap installer's `cargo test --lib` |
 
+The table is the daily set; `just --list` prints all 49 recipes with their help
+text. The rest are narrower forms of the same work: `docs-check-generated`,
+`docs-check-links`, `docs-lint-diagrams` and `docs-typecheck` run one docs check
+each; `check-js-ci`, `design-tokens`, `icons`, `desktop-build`, `sandbox`,
+`termux-payload`, `js-install-tests`, `js-install-whatsapp-bridge` and
+`electron-runtime` run one step of a recipe above; and the `move` group
+(`move-chunk`, `move-docs`, `move-rewrite`, `move-generate`, `migrate-branch`)
+carries a branch across the module moves on `origin/main`.
+
 Recipes that run Python go through `scripts/run-in-hermes-env`, so they work in
 a shell that was never activated. A new developer command is a script under
-`scripts/` plus a recipe that calls it; the recipe holds no logic.
+`scripts/` plus a recipe that calls it; the recipe holds no logic. Give the
+recipe a `[group('…')]` attribute so `just --list` keeps it discoverable, and
+run `just --fmt --check` after editing the `justfile`. The `hooks` group
+(`ruff`, `oxlint`, `pre-push`) is not for interactive use: those are the recipes
+the git hooks below call on the files in a commit or push.
 
 `vitest run` on a workstation takes worker slots from one pool per machine and
 user: one slot per hardware thread, one worker per slot, locked with `flock` in
@@ -217,6 +246,102 @@ is free, up to half the pool; a run waits while every slot is taken, and names
 the runs holding them. A run keeps its slots until it exits, so slots freed
 mid-run do not grow it. The pool is skipped in CI (`CI` set), for watch mode,
 and when `VITEST_MAX_WORKERS` or `--maxWorkers` chooses the size.
+
+### Git hooks (`lefthook`) {#git-hooks-lefthook}
+
+The `pre-commit` and `pre-push` hooks come from [lefthook](https://lefthook.dev)
+and `lefthook.yml` at the repository root, which installs them into the clone's
+`.git/hooks`. The root `package.json` `prepare` script runs `lefthook install` on
+every `pnpm install`, so installing the JS workspaces installs the hooks:
+
+```bash
+just js-install     # pnpm install in the repo root: also installs lefthook's hooks
+```
+
+The hooks belong to the clone, not to a branch or a worktree: every worktree of
+the clone runs them, switching branches leaves them in place, and a pulled change
+to `lefthook.yml` takes effect on the next `just js-install` (or an explicit
+`lefthook install`). `lefthook uninstall` removes them.
+
+A job runs only when its glob matches a file in the commit or push:
+
+| Hook | Job | Matches | Runs |
+|---|---|---|---|
+| `pre-commit` | `lint python` | staged `*.py` | `just ruff <staged files>`: the pinned ruff with `ruff.toml` |
+| `pre-commit` | `move shims` | staged `*.py` | `just check --only shims` |
+| `pre-commit` | `lint web` | staged `web/**/*.{js,ts,tsx}` | `just oxlint <staged files>`, from `web/` |
+| `pre-commit` | `lint bootstrap installer` | staged `*.{js,ts,tsx}` under `apps/bootstrap-installer/` | `just oxlint <staged files>` |
+| `pre-commit` | `lint desktop app` | staged `*.{js,ts,tsx}` under `apps/desktop/` | `just oxlint <staged files>` |
+| `pre-commit` | `lint tui` | staged `*.{js,ts,tsx}` under `ui-tui/` | `just oxlint <staged files>` |
+| `pre-commit` | `lint shared` | staged `*.{js,ts,tsx}` under `apps/shared/` | `just oxlint <staged files>` |
+| `pre-commit` | `lint tests` | staged `*.{js,ts,tsx}` under `tests-js/` | `just oxlint <staged files>` |
+| `pre-push` | `fast changed-files lint, typecheck, and guards` | every push | `just pre-push --from-stdin`: `scripts/pre_push.py` over the pushed range — ruff, oxlint, tsrs and the diff-scoped guards |
+
+`pre-commit` judges only what you staged: it runs the same ruff that `just check`
+runs and one of its 24 guards (`shims`), plus oxlint for each workspace a staged
+JS/TS file belongs to. The rest run in CI and, for the changed files, in
+`pre-push`; run `just check` before opening a pull request.
+
+Neither hook needs an activated shell. The `lefthook:` key in `lefthook.yml`
+makes the installed hook run `scripts/run-lefthook`, which starts this clone's
+pinned lefthook binary directly — not the `node_modules/.bin` shim, which needs
+`node` on `PATH`, and not lefthook's own `uv run lefthook` fallback, which syncs
+and editable-installs the checkout's `.venv` on every commit. Each job then
+reaches `just` through `{just}` → `scripts/hook-just`, which uses a `just` that
+is already on `PATH` and otherwise `scripts/run-in-hermes-env just`. Both are
+resolved only for a job whose glob matched, so a commit that stages no lintable
+file sets up no environment.
+
+Run a hook by hand with `scripts/run-lefthook run pre-commit` (the staged files,
+as a commit sees them) or `… run pre-commit --all-files` (the whole tree). The
+`pre-push` job takes its ref list from git's stdin, so use `just pre-push` (the
+working tree against the merge base with `origin/main`) instead of running it by
+hand. Skip a hook once with `git commit --no-verify` or `git push --no-verify`,
+or disable lefthook for a shell with `LEFTHOOK=0`. `scripts/check --install-hook`
+is the older installer for the same two files: it refuses to overwrite a
+lefthook-owned hook, and the next `lefthook install` renames such a hook to
+`<hook>.old`, so lefthook is the installer that survives.
+
+### Troubleshooting the developer workflow {#troubleshooting-the-developer-workflow}
+
+- **`just: command not found`.** The shell is not activated: `source ./activate`
+  (`. .\activate.ps1` in PowerShell), or run `scripts/run-in-hermes-env just …`.
+  A Python virtualenv, `pip install -e .` or a distribution package does not
+  provide `just`; PM installs the pinned 1.59.0 only for a `--test-environment`
+  install, which is what `just setup` passes.
+- **`git hooks skipped: this checkout has no scripts/run-lefthook`.** The
+  checked-out commit predates `scripts/run-lefthook`, or the file is missing from
+  the tree. Hooks are per clone, so committing such a commit prints this and
+  continues instead of failing; check out a current commit.
+- **`git hooks skipped: lefthook is not installed (run pnpm install at the repo
+  root)`.** The clone has no `node_modules` holding the pinned lefthook; run
+  `just js-install`.
+- **A commit lints nothing.** Confirm the hook file is lefthook's
+  (`grep -c lefthook "$(git rev-parse --git-path hooks/pre-commit)"` prints a
+  count) and that `git config --get core.hooksPath` prints nothing; then
+  `lefthook install`. Jobs run only for the files their glob matches, so a commit
+  of Markdown alone runs neither — `just check` is the check for those.
+- **`cannot open apps/desktop/scripts/hook-just`.** A `lefthook.yml` from before
+  the `env -u GIT_DIR` fix: git exports `GIT_DIR` to hooks in a linked worktree,
+  and with it set `git rev-parse --show-toplevel` answers the current directory
+  instead of the worktree root, so the jobs with a `root:` (`apps/bootstrap-installer/`,
+  `apps/desktop/`, `apps/shared/`, `ui-tui/`, `tests-js/`, `web/`) look for the
+  script one level down. Commits made in the main checkout, and Python-only
+  commits (their jobs run at the root), were unaffected. Pull the current
+  `lefthook.yml` and run `just js-install`.
+- **`… is lefthook's pre-commit hook …` from `scripts/check --install-hook`.**
+  Expected: lefthook installed the file. Keep lefthook, or delete
+  `$(git rev-parse --git-path hooks/pre-commit)` first to install the
+  `scripts/check` hook instead, and expect the next `pnpm install` to rename it to
+  `pre-commit.old`.
+- **`no bootstrap Python found; run setup-hermes.sh` from a recipe.** The recipe's
+  Python needs the test environment, which `source ./activate` or `just setup`
+  provisions; `scripts/hook-just` can compose that environment but not build it.
+- **A hook job fails and you want the command.** Every row of the hook table is a
+  recipe: run it directly on the files, e.g.
+  `just ruff hermes_agent/agent/calls.py`, or `just check --only shims`.
+- **Windows.** `just` comes from `. .\activate.ps1`, and `just setup` has a
+  `[windows]` variant (`setup-hermes.ps1 -RuntimeOnly`).
 
 ### Manual development and test environment {#manual-development-and-test-environment}
 
