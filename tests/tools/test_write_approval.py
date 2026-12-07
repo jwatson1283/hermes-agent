@@ -430,3 +430,208 @@ def test_staged_hint_keeps_command_for_chat_gateway_platform(hermes_home, monkey
     monkeypatch.setenv("HERMES_SESSION_PLATFORM", "telegram")
     r = _stage_one_memory_write()
     assert "/memory pending" in r["message"], r["message"]
+
+
+# ---------------------------------------------------------------------------
+# Approval policy resolves at the decision boundary (#151655, T1-T9)
+#
+# The gate must enforce policy(now) from the persisted config, not the
+# limits/flags frozen into a caller-supplied agent store at construction.
+# Pre-fix: raise -> false reject, lower/disable -> silent fail-open,
+# degraded config -> silent 2200/1375 defaults.
+# ---------------------------------------------------------------------------
+
+def _write_config_file(hermes_home, text):
+    with open(os.path.join(hermes_home, "config.yaml"), "w", encoding="utf-8") as fh:
+        fh.write(text)
+
+
+def _stage_add(target, content):
+    from approval import write_approval as wa
+    wa.stage_write("memory", {"action": "add", "target": target, "content": content},
+                   summary="regression", origin="foreground")
+
+
+def _on_disk_entries(target):
+    from tools.memory_tool import MemoryStore
+    store = MemoryStore(10 ** 9, 10 ** 9)
+    store.load_from_disk()
+    return store.memory_entries if target == "memory" else store.user_entries
+
+
+def _cli_handler_with_stale_store(stale_store):
+    from types import SimpleNamespace
+
+    from hermes_cli.cli_commands_mixin import CLICommandsMixin
+    handler = CLICommandsMixin.__new__(CLICommandsMixin)
+    handler.agent = SimpleNamespace(_memory_store=stale_store)
+    handler._save_write_approval = lambda enabled: None
+    return handler
+
+
+def test_cli_approve_ignores_stale_live_store_raise(hermes_home, capsys):
+    """T1: config raised to 2500; a stale store still capped at 1375 must not veto."""
+    from tools.memory_tool import MemoryStore
+
+    _write_config_file(hermes_home, "memory:\n  user_char_limit: 2500\n  memory_char_limit: 4000\n")
+    _stage_add("user", "r" * 1800)
+    handler = _cli_handler_with_stale_store(MemoryStore(2200, 1375))
+    handler._handle_memory_command("/memory approve all")
+    out = capsys.readouterr().out
+    assert "Approved 1" in out, out
+    assert sum(len(e) for e in _on_disk_entries("user")) == 1800
+
+
+def test_cli_approve_ignores_stale_live_store_lower(hermes_home, capsys):
+    """T2: config lowered to 800; a stale store still allowing 2500 must not fail open."""
+    from approval import write_approval as wa
+    from tools.memory_tool import MemoryStore
+
+    _write_config_file(hermes_home, "memory:\n  user_char_limit: 800\n")
+    _stage_add("user", "l" * 1200)
+    handler = _cli_handler_with_stale_store(MemoryStore(2200, 2500))
+    handler._handle_memory_command("/memory approve all")
+    out = capsys.readouterr().out
+    assert "Approved 0" in out, out
+    assert "0/800" in out, out
+    assert _on_disk_entries("user") == []
+    assert wa.pending_count("memory") == 1
+
+
+def test_default_approve_honors_disabled_flag(hermes_home):
+    """T3: memory_enabled:false in config rejects even though the staged add is small."""
+    from approval import write_approval as wa
+    from hermes_cli.write_approval_commands import handle_pending_subcommand
+
+    _write_config_file(hermes_home, "memory:\n  memory_enabled: false\n")
+    _stage_add("memory", "d" * 306)
+    out = handle_pending_subcommand(wa.MEMORY, ["approve", "all"])
+    assert "Approved 0" in out, out
+    assert "disabled" in out, out
+    assert _on_disk_entries("memory") == []
+
+
+def test_tui_dispatch_approve_uses_config_cap(hermes_home, monkeypatch):
+    """T4: the TUI fallback dispatch must not resurrect the session agent's stale store."""
+    from types import SimpleNamespace
+
+    from tools.memory_tool import MemoryStore
+    import tui_gateway.methods_tools as methods_tools
+
+    # `_ok` lives in tui_gateway.server and is only bound when the server imports
+    # this module; provide the same envelope here so _exec_out can render.
+    monkeypatch.setattr(methods_tools, "_ok", lambda rid, result: {"jsonrpc": "2.0", "id": rid, "result": result}, raising=False)
+
+    _write_config_file(hermes_home, "memory:\n  user_char_limit: 2500\n")
+    _stage_add("user", "t" * 1800)
+    session = {"agent": SimpleNamespace(_memory_store=MemoryStore(2200, 1375))}
+    result = methods_tools._cmd_memory("r1", {}, session, "memory", "approve all")
+    assert "Approved 1" in str(result), result
+    assert sum(len(e) for e in _on_disk_entries("user")) == 1800
+
+
+def test_gateway_approve_path_uses_config_cap(hermes_home):
+    """T5 (guard): the gateway handler never had a live store; its verdict is unchanged."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from gateway.slash_commands import GatewaySlashCommandsMixin
+
+    _write_config_file(hermes_home, "memory:\n  user_char_limit: 2500\n")
+    _stage_add("user", "g" * 1800)
+    handler = GatewaySlashCommandsMixin.__new__(GatewaySlashCommandsMixin)
+    handler._write_approval_setter = lambda subsystem, event: (lambda enabled: None)
+    event = SimpleNamespace(get_command_args=lambda: "approve all")
+    out = asyncio.run(handler._handle_memory_command(event))
+    assert "Approved 1" in out, out
+    assert sum(len(e) for e in _on_disk_entries("user")) == 1800
+
+
+def test_load_on_disk_store_strict_raises_on_failed_read(hermes_home):
+    """T6: strict mode refuses to guess a cap when the config read degraded."""
+    from tools.memory_tool import MemoryConfigUnavailable, load_on_disk_store
+
+    _write_config_file(hermes_home, "memory:\n  user_char_limit: [unclosed\n")
+    with pytest.raises(MemoryConfigUnavailable):
+        load_on_disk_store(strict=True)
+
+
+def test_load_on_disk_store_non_strict_still_falls_back(hermes_home):
+    """T7 (guard): non-strict loading keeps the historical defaults fallback."""
+    from tools.memory_tool import load_on_disk_store
+
+    _write_config_file(hermes_home, "memory:\n  user_char_limit: [unclosed\n")
+    store = load_on_disk_store()
+    assert store.memory_char_limit == 2200
+    assert store.user_char_limit == 1375
+
+
+def test_approve_with_unreadable_config_applies_nothing(hermes_home):
+    """T8: a degraded config stops the approval; nothing lands, the record survives."""
+    from approval import write_approval as wa
+    from hermes_cli.write_approval_commands import handle_pending_subcommand
+
+    _write_config_file(hermes_home, "memory:\n  user_char_limit: [unclosed\n")
+    _stage_add("user", "x" * 100)
+    out = handle_pending_subcommand(wa.MEMORY, ["approve", "all"])
+    assert out.startswith("Cannot approve memory writes:"), out
+    assert "No writes were applied." in out, out
+    assert _on_disk_entries("user") == []
+    assert wa.pending_count("memory") == 1
+
+
+def test_live_store_refreshes_after_approval(hermes_home):
+    """T9 (guard): approving through a fresh store must not lose the live agent's next write."""
+    from approval import write_approval as wa
+    from hermes_cli.write_approval_commands import handle_pending_subcommand
+    from tools.memory_tool import MemoryStore
+
+    _write_config_file(hermes_home, "memory:\n  user_char_limit: 2500\n")
+    _stage_add("user", "approved through the default path")
+    out = handle_pending_subcommand(wa.MEMORY, ["approve", "all"])
+    assert "Approved 1" in out, out
+
+    live = MemoryStore(2200, 1375)
+    live.load_from_disk()
+    assert live.add("user", "agent wrote this after approval")["success"]
+    entries = _on_disk_entries("user")
+    assert any("approved through the default path" in e for e in entries), entries
+    assert any("agent wrote this after approval" in e for e in entries), entries
+
+
+def test_explicit_memory_store_remains_the_override(hermes_home):
+    """An explicitly passed store still governs (test/DI override), over the config cap."""
+    from approval import write_approval as wa
+    from hermes_cli.write_approval_commands import handle_pending_subcommand
+    from tools.memory_tool import MemoryStore
+
+    _write_config_file(hermes_home, "memory:\n  user_char_limit: 2500\n")
+    _stage_add("user", "e" * 1200)
+    explicit = MemoryStore(2200, 800)
+    explicit.load_from_disk()
+    out = handle_pending_subcommand(wa.MEMORY, ["approve", "all"], memory_store=explicit)
+    assert "Approved 0" in out, out
+    assert "0/800" in out, out
+    assert _on_disk_entries("user") == []
+
+
+def test_default_approve_uses_default_caps_without_config(hermes_home):
+    """No config override: the default path enforces the 2200/1375 defaults."""
+    from approval import write_approval as wa
+    from hermes_cli.write_approval_commands import handle_pending_subcommand
+
+    _stage_add("user", "d" * 1800)
+    out = handle_pending_subcommand(wa.MEMORY, ["approve", "all"])
+    assert "Approved 0" in out, out
+    assert "1,375" in out, out
+    assert _on_disk_entries("user") == []
+
+
+def test_skills_approve_skips_memory_policy_resolution(hermes_home):
+    """Strict config resolution is memory-only; a degraded config must not block skills."""
+    from approval import write_approval as wa
+    from hermes_cli.write_approval_commands import handle_pending_subcommand
+
+    _write_config_file(hermes_home, "memory:\n  user_char_limit: [unclosed\n")
+    out = handle_pending_subcommand(wa.SKILLS, ["approve", "all"])
+    assert "No pending skills writes." in out, out
