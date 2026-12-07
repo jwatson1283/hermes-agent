@@ -120,7 +120,13 @@ describe('wipeSessionListsForGatewaySwitch', () => {
     expect($stalledSessionIds.get()).toEqual([])
     expect($sessionsLoading.get()).toBe(true)
     expect($sessionsLimit.get()).toBe(SIDEBAR_SESSIONS_PAGE_SIZE)
-    expect($freshDraftReady.get()).toBe(true)
+    // The wipe must NOT claim the fresh-draft surface on its own: in the real
+    // switch sequence it runs AFTER beforeConnectionSwitch ->
+    // startFreshSessionDraft({preserveRoute:true}), which already decided the
+    // flag from the routed id (false at a live /:sid). An unconditional true
+    // here re-vetoed the post-switch resume and stranded the routed chat on
+    // a permanent spinner (#151652).
+    expect($freshDraftReady.get()).toBe(false)
   })
 
   it("drops the outgoing gateway's draft workspace so the next gateway seeds its own (#114306)", () => {
@@ -248,6 +254,53 @@ describe('beginGatewaySwitch / endGatewaySwitch — the shared switch commit poi
 
     endGatewaySwitch()
     expect($gatewaySwitching.get()).toBe(false)
+    off()
+  })
+
+  it('keeps the lifecycle fresh-draft decision at a routed session instead of re-claiming the draft in the wipe (#151652)', () => {
+    // Real sequence: beginGatewaySwitch runs beforeConnectionSwitch first
+    // (wiring.tsx -> startFreshSessionDraft({preserveRoute:true})), which at a
+    // live /:sid route sets $freshDraftReady=false so the reopening gateway
+    // resumes the routed session. The list wipe that runs next must not
+    // overwrite that decision with an unconditional true, or useRouteResume
+    // vetoes the resume and the chat blanks to a permanent spinner.
+    setFreshDraftReady(true)
+
+    const off = registerGatewaySwitchLifecycle({
+      beforeConnectionSwitch: () => {
+        setFreshDraftReady(false)
+      },
+      refreshSessions: async () => undefined
+    })
+
+    beginGatewaySwitch()
+
+    expect($freshDraftReady.get()).toBe(false)
+    // The wipe itself still ran: outgoing bindings are gone.
+    expect($activeSessionId.get()).toBeNull()
+    expect($sessions.get()).toEqual([])
+
+    endGatewaySwitch()
+    off()
+  })
+
+  it('keeps a lifecycle fresh-draft claim when the route names no session (#151652)', () => {
+    // Counterpart: at /new (or any route naming no session) the lifecycle
+    // legitimately claims the draft surface; the wipe must not clear it.
+    setFreshDraftReady(false)
+
+    const off = registerGatewaySwitchLifecycle({
+      beforeConnectionSwitch: () => {
+        setFreshDraftReady(true)
+      },
+      refreshSessions: async () => undefined
+    })
+
+    beginGatewaySwitch()
+
+    expect($freshDraftReady.get()).toBe(true)
+
+    endGatewaySwitch()
     off()
   })
 

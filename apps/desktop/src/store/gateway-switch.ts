@@ -19,7 +19,6 @@ import {
   setCronSessions,
   setCurrentBranch,
   setCurrentCwdTransient,
-  setFreshDraftReady,
   setMessages,
   setMessagingListServer,
   setMessagingPlatformTotals,
@@ -274,7 +273,14 @@ export function wipeSessionListsForGatewaySwitch(): void {
   setActiveSessionId(null)
   setSelectedStoredSessionId(null)
   setMessages([])
-  setFreshDraftReady(true)
+  // Deliberately no setFreshDraftReady(true) here. In the real switch
+  // sequence this wipe runs AFTER beforeConnectionSwitch ->
+  // startFreshSessionDraft({preserveRoute:true}), which is the single writer
+  // that knows whether the preserved route still names a live session: it
+  // claims the draft surface only when no session is routed. An unconditional
+  // true here overwrote that decision, made useRouteResume veto the
+  // post-switch re-attach, and stranded a live /:sid route on a permanent
+  // spinner (#151652).
 
   // The draft workspace belongs to the outgoing backend. Nothing downstream
   // clears it: ensureDefaultWorkspaceCwd only seeds a NON-empty remembered
