@@ -31,6 +31,32 @@ def ssh_mock_env(monkeypatch):
     )
     return SSHEnvironment(host="example.com", user="testuser")
 
+def _require_posix_tar():
+    """Skip unless a POSIX tar and the tarfile data filter are available."""
+    import inspect
+    import os
+    import shutil
+    import tarfile
+
+    if os.name != "posix" or shutil.which("tar") is None:
+        pytest.skip("needs a POSIX tar")
+    if "filter" not in inspect.signature(tarfile.TarFile.extractall).parameters:
+        pytest.skip("tarfile without the data filter")
+
+def _download_via_local_tar(ssh_mock_env, remote_home, dest):
+    """Run _ssh_bulk_download with the SSH transport mocked: the remote shell
+    string (its last argv element) executes locally, so the real tar builds
+    the archive the production code path would receive over SSH."""
+    ssh_mock_env._remote_home = str(remote_home)
+    real_run = subprocess.run
+
+    def fake_run(cmd, **kwargs):
+        return real_run(cmd[-1], shell=True, stdout=kwargs.get("stdout"),
+                        stderr=subprocess.PIPE, timeout=30, check=False)
+
+    with patch.object(subprocess, "run", side_effect=fake_run):
+        ssh_mock_env._ssh_bulk_download(dest)
+
 # ── Modal helpers ────────────────────────────────────────────────────
 
 def _make_mock_modal_env():
@@ -199,6 +225,129 @@ class TestSSHBulkDownload:
             with patch.object(subprocess, "run", return_value=completed):
                 with pytest.raises(EnvironmentConnectionError):
                     ssh_mock_env._ssh_bulk_download(dest)
+
+    def test_ssh_bulk_download_active_browser_held_and_locked_files_sync_whole_tree(self, ssh_mock_env, tmp_path):
+        """A live sandboxed Chromium holds its profile open (Cookies fd, LevelDB
+        LOCK flock, SingletonSocket/Lock symlinks) while sync-back runs: the
+        download must not raise, and the whole tree outside bot-desktop/ must
+        still extract with the data filter."""
+        import fcntl
+        import tarfile
+        import tempfile
+
+        _require_posix_tar()
+
+        remote_home = tmp_path / "home with spaces"
+        hermes_dir = remote_home / ".hermes"
+        (hermes_dir / "skills").mkdir(parents=True)
+        (hermes_dir / "skills" / "keep.md").write_text("changed\n", encoding="utf-8")
+        (hermes_dir / "config.yaml").write_text("model: x\n", encoding="utf-8")
+        (hermes_dir / "memories").mkdir()
+        (hermes_dir / "memories" / "note.md").write_text("remember\n", encoding="utf-8")
+
+        profile = hermes_dir / "bot-desktop" / "browser-profile" / "Default"
+        profile.mkdir(parents=True)
+        (profile.parent / "SingletonSocket").symlink_to("/tmp/.X11-unix/X0")
+        (profile.parent / "SingletonLock").symlink_to("sandboxhost-4242")
+        (profile.parent / "SingletonCookie").write_text("1735689600deadbeef\n", encoding="utf-8")
+        cookies = profile / "Cookies"
+        cookies.write_bytes(b"jar")
+        (profile / "LOCK").write_bytes(b"")
+
+        dest = tmp_path / "backup.tar"
+        cookies_fd = open(cookies, "r+b")  # the browser process holds the jar open
+        lock_fd = open(profile / "LOCK", "r+b")
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # LevelDB lock, held by the browser
+            _download_via_local_tar(ssh_mock_env, remote_home, dest)  # must not raise
+        finally:
+            cookies_fd.close()
+            lock_fd.close()
+
+        with tarfile.open(dest) as tar:
+            names = tar.getnames()
+            assert names
+            assert all("bot-desktop" not in name for name in names)
+            with tempfile.TemporaryDirectory() as staging:
+                tar.extractall(staging, filter="data")  # the sync-back path: must not raise
+                extracted = {p.relative_to(staging).as_posix(): p.read_text(encoding="utf-8")
+                             for p in Path(staging).rglob("*")
+                             if p.is_file() and not p.name.startswith("._")}  # bsdtar AppleDouble files are binary
+            assert any(path.endswith("skills/keep.md") and body == "changed\n"
+                       for path, body in extracted.items())
+            assert any(path.endswith("config.yaml") and body == "model: x\n"
+                       for path, body in extracted.items())
+            assert any(path.endswith("memories/note.md") and body == "remember\n"
+                       for path, body in extracted.items())
+
+    def test_ssh_bulk_download_normal_sandbox_without_bot_desktop_syncs_whole_tree(self, ssh_mock_env, tmp_path):
+        """No regression for a normal sandbox (no Bot Screen at all): the whole
+        .hermes tree syncs intact, including a file another process holds
+        flocked — tar reads advisory-locked files, and sync-back must not
+        require the holders to cooperate."""
+        import fcntl
+        import tarfile
+        import tempfile
+
+        _require_posix_tar()
+
+        remote_home = tmp_path / "home with spaces"
+        hermes_dir = remote_home / ".hermes"
+        (hermes_dir / "skills").mkdir(parents=True)
+        (hermes_dir / "skills" / "keep.md").write_text("changed\n", encoding="utf-8")
+        (hermes_dir / "memories").mkdir()
+        locked = hermes_dir / "memories" / "locked.md"
+        locked.write_text("held\n", encoding="utf-8")
+        assert not (hermes_dir / "bot-desktop").exists()
+
+        dest = tmp_path / "backup.tar"
+        lock_fd = open(locked, "r+b")
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _download_via_local_tar(ssh_mock_env, remote_home, dest)  # must not raise
+        finally:
+            lock_fd.close()
+
+        with tarfile.open(dest) as tar:
+            names = tar.getnames()
+            assert any(name.endswith("skills/keep.md") for name in names)
+            assert any(name.endswith("memories/locked.md") for name in names)
+            with tempfile.TemporaryDirectory() as staging:
+                tar.extractall(staging, filter="data")  # the sync-back path: must not raise
+                bodies = [p.read_text(encoding="utf-8") for p in Path(staging).rglob("*")
+                          if p.is_file() and not p.name.startswith("._")]  # bsdtar AppleDouble files are binary
+            assert "changed\n" in bodies
+            assert "held\n" in bodies
+
+    def test_ssh_bulk_download_exclusion_is_path_qualified_decoy_survives(self, ssh_mock_env, tmp_path):
+        """The bot-desktop exclusion is anchored to .hermes/bot-desktop: a user's
+        own skills/bot-desktop/ (a skill literally named bot-desktop) is NOT
+        swallowed, while the live browser profile at the tree root is."""
+        import tarfile
+        import tempfile
+
+        _require_posix_tar()
+
+        remote_home = tmp_path / "home with spaces"
+        hermes_dir = remote_home / ".hermes"
+        decoy = hermes_dir / "skills" / "bot-desktop"
+        decoy.mkdir(parents=True)
+        (decoy / "SKILL.md").write_text("# decoy skill\n", encoding="utf-8")
+        profile = hermes_dir / "bot-desktop" / "browser-profile"
+        profile.mkdir(parents=True)
+        (profile / "SingletonSocket").symlink_to("/tmp/.X11-unix/X0")
+
+        dest = tmp_path / "backup.tar"
+        _download_via_local_tar(ssh_mock_env, remote_home, dest)
+
+        with tarfile.open(dest) as tar:
+            names = tar.getnames()
+            assert any(name.endswith("skills/bot-desktop/SKILL.md") for name in names)
+            assert all("/.hermes/bot-desktop/" not in name and not name.endswith("/.hermes/bot-desktop")
+                       for name in names)
+            with tempfile.TemporaryDirectory() as staging:
+                tar.extractall(staging, filter="data")  # the sync-back path: must not raise
+                assert list(Path(staging).rglob("SKILL.md"))
 
 class TestSSHCleanup:
     """Verify SSH cleanup() calls sync_back() before closing ControlMaster."""
