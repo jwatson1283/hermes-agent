@@ -1103,43 +1103,48 @@ _PROSE_CREDENTIAL_NOUN = (
     r"access[-\s]?token|bearer[-\s]?token|token|key|senha|contrase(?:ñ|n)a|passwort|"
     r"mot\s*de\s*passe)"
 )
-_PROSE_CREDENTIAL_TOKEN = r"[A-Za-z0-9][A-Za-z0-9_\-./+~%!@#$^*=]{11,}"
+# {7,} = 8-char minimum; _looks_like_prose_credential applies the class floors
+# (8 for digit+upper+symbol, 12 otherwise) and rejects date-shaped values.
+# (?![:.]) after the value: never mask a partial token — a value running into
+# ":" is a timestamp/time fragment, not a credential (review P5).
+_PROSE_CREDENTIAL_TOKEN = r"[A-Za-z0-9][A-Za-z0-9_\-./+~%!@#$^*=&]{7,}"
 _PROSE_CREDENTIAL_RES = (
     re.compile(
         r"(?P<prefix>(?<![A-Za-z0-9_])" + _PROSE_CREDENTIAL_NOUN
-        + r"(?:\s+\w+){0,3}?\s*(?:is|was|are|equals?|ist|est|é|es|e|:|:=|=|/)\s*[\"'`(\[]?\s*)"
-        + r"(?P<value>" + _PROSE_CREDENTIAL_TOKEN + r")",
+        # Copula must be a standalone token: "expires" must not donate "es".
+        + r"(?:\s+\w+){0,3}?\s*(?:(?<![A-Za-z])(?:is|was|are|equals?|ist|est|é|es|e)(?![A-Za-z])|:|:=|=|/)\s*[\"'`(\[]?\s*)"
+        + r"(?P<value>" + _PROSE_CREDENTIAL_TOKEN + r")(?![.:])",
         re.IGNORECASE,
     ),
     re.compile(
         r"(?P<prefix>(?<![A-Za-z0-9_])(?:here\s+it\s+is|here(?:'s|\s+is)\s+(?:it|(?:the\s+)?"
         + _PROSE_CREDENTIAL_NOUN
         + r"))\s*[:\-—–]?\s*[\"'`(\[]?\s*)"
-        + r"(?P<value>" + _PROSE_CREDENTIAL_TOKEN + r")",
+        + r"(?P<value>" + _PROSE_CREDENTIAL_TOKEN + r")(?![.:])",
         re.IGNORECASE,
     ),
     re.compile(
         r"(?P<prefix>(?<![A-Za-z0-9_])(?:login|log[-\s]?in|credentials?|user(?:name)?)\b"
         r"[^/\n<>\"'`]{0,40}/[\"'`(\[]?\s*)"
-        + r"(?P<value>" + _PROSE_CREDENTIAL_TOKEN + r")",
+        + r"(?P<value>" + _PROSE_CREDENTIAL_TOKEN + r")(?![.:])",
         re.IGNORECASE,
     ),
     re.compile(
         r"(?P<prefix>(?<![A-Za-z0-9_])Bearer\s+[\"'`(\[]?\s*)"
-        + r"(?P<value>" + _PROSE_CREDENTIAL_TOKEN + r")",
+        + r"(?P<value>" + _PROSE_CREDENTIAL_TOKEN + r")(?![.:])",
         re.IGNORECASE,
     ),
     re.compile(
         r"(?P<prefix>(?<![A-Za-z0-9_])(?:passwd|pwd|senha)\s+[\"'`(\[]?\s*)"
-        + r"(?P<value>" + _PROSE_CREDENTIAL_TOKEN + r")",
+        + r"(?P<value>" + _PROSE_CREDENTIAL_TOKEN + r")(?![.:])",
         re.IGNORECASE,
     ),
 )
+# Derived from the noun vocabulary, never a second hand-written copy: the
+# hand-written gate omitted passphrase/passcode/mot-de-passe and silently
+# disabled every pattern for those nouns (review P1).
 _PROSE_CREDENTIAL_GATE_RE = re.compile(
-    r"password|passwd|pwd|senha|contras|passwort|credential|secret|token|\bkey\b|"
-    r"api[-\s]?key|bearer|here\s+(?:is|it)|login",
-    re.IGNORECASE,
-)
+    rf"(?:{_PROSE_CREDENTIAL_NOUN})|here\s+(?:is|it)|bearer|login", re.IGNORECASE)
 _PROSE_CREDENTIAL_PLACEHOLDERS = frozenset({
     "changeme", "example", "placeholder", "redacted", "masked", "your-password",
     "your_password", "password-here", "password_here",
@@ -1152,11 +1157,15 @@ def _looks_like_prose_credential(value: str) -> bool:
     Requires mixed character classes (digit+upper/symbol, or 20+ chars with a digit) so
     ordinary words after "is" never match; a lowercase-only passphrase after a credential
     noun is indistinguishable from prose here and stays covered only by the syntax-keyed
-    passes in agent.redact.
+    passes in agent.redact. Floor: 8 chars when the value has digit+upper+symbol (the
+    modal human password is 8-11 chars), 12 otherwise; date/ISO-8601-shaped values are
+    never credentials, so timestamps after a copula survive intact (review P4/P5).
     """
     token = value.strip("\"'`")
-    if not 12 <= len(token) <= 512 or "..." in token:
-        return False  # too short to judge, or already head/tail-masked by agent.redact
+    if not token or len(token) > 512 or "..." in token:
+        return False  # empty, too long, or already head/tail-masked by agent.redact
+    if re.match(r"\d{4}[-/]\d{2}[-/]\d{2}", token):
+        return False  # date/ISO-8601-shaped value (e.g. a timestamp fragment)
     lowered = token.lower()
     if lowered in _PROSE_CREDENTIAL_PLACEHOLDERS or lowered.startswith(
         ("changeme", "example", "placeholder", "your-", "your_", "redacted", "masked", "xxxx")
@@ -1170,6 +1179,10 @@ def _looks_like_prose_credential(value: str) -> bool:
     has_upper = any(c.isupper() for c in token)
     has_lower = any(c.islower() for c in token)
     has_symbol = any(not c.isalnum() for c in token)
+    if has_digit and has_upper and has_symbol:
+        return len(token) >= 8
+    if len(token) < 12:
+        return False
     if has_digit and (has_upper or has_symbol):
         return True
     if has_upper and has_lower and has_symbol:
@@ -4501,11 +4514,21 @@ Write only the summary body. Do not include any preamble or prefix."""
         # from the in-flight turn, which task_text above does not cover (#151656).
         replay_content = replay.get("content")
         if isinstance(replay_content, list):
+            # Copy part dicts before mutating: _fresh_compaction_message_copy
+            # is shallow, so the parts are the caller's live in-flight row and
+            # redacting in place would silently rewrite their own message.
+            replay_content = [
+                dict(part) if isinstance(part, dict) else part for part in replay_content
+            ]
+            replay["content"] = replay_content
             for part in replay_content:
                 if isinstance(part, dict) and isinstance(part.get("text"), str):
                     part["text"] = _redact_compaction_text(part["text"])
         ask_metadata = replay.get("display_metadata")
         if isinstance(ask_metadata, dict):
+            # Same shallowness: copy the metadata dict before writing into it.
+            ask_metadata = dict(ask_metadata)
+            replay["display_metadata"] = ask_metadata
             for field, field_value in ask_metadata.items():
                 if isinstance(field_value, str):
                     ask_metadata[field] = _redact_compaction_text(field_value)

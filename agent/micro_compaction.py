@@ -175,7 +175,10 @@ class MicroCompactionMixin:
         if _cc()._is_refusal_response(response, content):
             logger.warning("micro-summarization returned refusal content — discarding unusable summary")
             return None
-        return content
+        # Aux-LLM output crosses the same persistence boundary as batch output
+        # (stored in the rolling summary, rendered into the marker, synced to
+        # state.db) — redact like _generate_summary does (review P2, #151656).
+        return _cc()._redact_compaction_text(content)
 
     def _needs_defrag(self) -> bool:
         """Return True when the rolling summary is large enough to defrag."""
