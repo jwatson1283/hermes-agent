@@ -314,6 +314,25 @@ def test_hooks_prefer_the_repo_virtualenv_over_path_python(tmp_path):
     assert proc.returncode != 0 and "wrong interpreter" in proc.stderr
 
 
+def test_install_hook_refuses_a_lefthook_owned_hook(tmp_path):
+    """lefthook owns .git/hooks/{pre-commit,pre-push} in a pnpm-installed clone (its
+    generated hook ends in `call_lefthook run "<kind>" "$@"`): --install-hook must say
+    so and leave the file alone, not advise appending to a hook the next
+    `lefthook install` renames to `<kind>.old`."""
+    repo = _engine_repo(tmp_path)
+    hooks = repo / ".git" / "hooks"
+    hooks.mkdir(parents=True, exist_ok=True)
+    target = hooks / "pre-push"
+    original = '#!/bin/sh\ncall_lefthook run "pre-push" "$@"\n'
+    target.write_text(original, encoding="utf-8")
+
+    proc = _check(repo, "--install-hook", "pre-push")
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "lefthook" in (proc.stdout + proc.stderr).lower()
+    assert target.read_text(encoding="utf-8") == original
+
+
 def test_check_refuses_old_python_before_importing_anything():
     # The guard reads sys.version_info; a 3.10 interpreter is emulated by overriding it before
     # scripts/check runs (tomllib, imported via ruff_runner, would otherwise crash it).

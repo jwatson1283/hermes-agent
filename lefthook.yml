@@ -1,3 +1,8 @@
+# Installed by `lefthook install` (the root package.json `prepare` runs it on every
+# pnpm install), which owns .git/hooks/{pre-commit,pre-push}. A scripts/check hook
+# (`scripts/check --install-hook`) writes the same files, and the next lefthook
+# install renames it to `<hook>.old` — lefthook is the installer that survives.
+#
 # The command the generated git hooks run instead of searching PATH, node_modules and
 # finally `uv run lefthook`, which syncs `.venv` and editable-installs the checkout into it
 # (scripts/run-lefthook). No double quotes in the value: lefthook pastes it into

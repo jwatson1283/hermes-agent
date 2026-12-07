@@ -5,8 +5,8 @@ profile-archive and blob-size guards that CI runs in workflows of their own.
 
     python scripts/check                # everything, against the merge-base with origin/main
     python scripts/check --only health  # just the code-health ratchet
-    python scripts/check --staged       # judge the index (the pre-commit hook runs this)
-    python scripts/check --commit REV   # judge one commit (the pre-push hook runs this)
+    python scripts/check --staged       # judge the index (the scripts/check pre-commit hook runs this)
+    python scripts/check --commit REV   # judge one commit (the scripts/check pre-push hook runs this)
     python scripts/check --install-hook [pre-commit|pre-push]   # run it automatically
     python scripts/check --uninstall-hook
 
@@ -249,10 +249,27 @@ def _ours(target: Path) -> bool:
     return _HOOK_MARK in target.read_text(encoding="utf-8-sig", errors="replace")
 
 
+def _lefthook_owned(target: Path, kind: str) -> bool:
+    # lefthook's generated hooks end in `call_lefthook run "<kind>" "$@"`. They are the
+    # canonical hooks (pnpm install's prepare runs lefthook install), not a foreign script
+    # to append to: the next lefthook install renames whatever shares the file to `<hook>.old`.
+    try:
+        text = target.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return False
+    return f'call_lefthook run "{kind}"' in text
+
+
 def install_hook(kind: str) -> int:
     hooks = _hooks_dir()
     target = hooks / kind
     if target.exists() and not _ours(target):
+        if _lefthook_owned(target, kind):
+            print(f"scripts/check: {target} is lefthook's {kind} hook (installed by `lefthook install`,"
+                  " e.g. pnpm install's prepare); lefthook already runs the just recipes, including"
+                  " `just pre-push`. Remove it first to install the scripts/check hook instead, and"
+                  " re-install after any `lefthook install`")
+            return 1
         print(f"scripts/check: {target} exists and is not ours; add `python scripts/check` to it")
         return 1
     hooks.mkdir(parents=True, exist_ok=True)

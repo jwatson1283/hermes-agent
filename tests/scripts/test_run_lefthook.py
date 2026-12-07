@@ -12,11 +12,13 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
+from ruamel.yaml import YAML
 
 from tests.pm.activation_support import bash, posix
 
@@ -54,6 +56,30 @@ def _hook_command(root: Path) -> str:
     """The `lefthook:` value: a double-quoted scalar without escapes, which JSON reads too."""
     lines = (root / "lefthook.yml").read_text(encoding="utf-8").splitlines()
     return json.loads(next(line for line in lines if line.startswith("lefthook:")).partition(":")[2])
+
+
+_RECIPE = re.compile(r"^([a-z][a-z0-9_-]*)(?:[ \t]+([^:=]+?))?:(?![=])(?:[ \t]|$)")
+
+
+def _justfile_recipes() -> dict[str, list[str]]:
+    """Recipe name -> parameter tokens, parsed from the justfile's column-0 headers.
+
+    Deliberately text-only (no `just` binary): the tie between lefthook.yml and the
+    justfile must hold in every test environment, activated or not. `set x := ...`
+    assignments never match (the colon is followed by `=`); a recipe defined for
+    both `[unix]` and `[windows]` simply overwrites itself with the same params.
+    """
+    recipes: dict[str, list[str]] = {}
+    for line in (REPO_ROOT / "justfile").read_text(encoding="utf-8").splitlines():
+        match = _RECIPE.match(line)
+        if match:
+            recipes[str(match.group(1))] = str(match.group(2) or "").split()
+    return recipes
+
+
+def _hook_jobs(stage: str) -> list[dict]:
+    doc = YAML(typ="base").load((REPO_ROOT / "lefthook.yml").read_text(encoding="utf-8"))
+    return list(doc[stage]["jobs"])
 
 
 def _run_hook(root: Path) -> subprocess.CompletedProcess:
@@ -233,3 +259,41 @@ def test_root_job_in_a_linked_worktree_finds_the_checkouts_hook_just(checkout: P
 
     assert commit.returncode == 0, commit.stdout + commit.stderr
     assert received.read_text(encoding="utf-8").split() == [posix(linked / "apps" / "desktop"), "oxlint", "./a.ts"]
+
+
+def test_every_hook_job_calls_a_recipe_that_exists_in_the_justfile():
+    """The lefthook <-> justfile tie: every job is `{just} <recipe> ...`, the recipe
+    exists, and a recipe that requires arguments (`+files`) is handed the staged
+    files. A rename or typo in either file fails here, not on the next commit."""
+    recipes = _justfile_recipes()
+    assert recipes, "parsed no recipes from the justfile"
+    for stage in ("pre-commit", "pre-push"):
+        jobs = _hook_jobs(stage)
+        assert jobs, f"lefthook.yml has no {stage} jobs"
+        for job in jobs:
+            run = str(job["run"])
+            tokens = run.split()
+            assert tokens[0] == "{just}", f"{stage}/{job['name']}: {run!r} does not call a just recipe"
+            recipe = tokens[1]
+            assert recipe in recipes, f"{stage}/{job['name']}: no {recipe!r} recipe in the justfile"
+            if any(param.startswith("+") for param in recipes[recipe]):
+                assert "{staged_files}" in tokens[2:], (
+                    f"{stage}/{job['name']}: {recipe} requires files, but {run!r} supplies none")
+
+
+def test_failed_just_recipe_blocks_the_commit(checkout: Path, tmp_path: Path):
+    """Failure propagation through the real generated hook: `just` exits 7, so the
+    pre-commit hook — and therefore the commit — must fail. The other half of the
+    contract (a succeeding recipe lets the commit through) is the tests above."""
+    pinned, env = _install_hooks(checkout, tmp_path)
+    native = _native_lefthook(checkout)
+    native.parent.mkdir(parents=True)
+    shutil.copy2(pinned, native)
+    received = tmp_path / "just-calls"
+    _shim(tmp_path / "bin" / "just", f'echo "$*" >> "{posix(received)}"; exit 7')
+
+    commit = _commit(checkout, env, "change.py")
+
+    assert commit.returncode != 0, commit.stdout + commit.stderr
+    calls = received.read_text(encoding="utf-8").splitlines()
+    assert any(call.split()[:1] == ["ruff"] for call in calls), calls
