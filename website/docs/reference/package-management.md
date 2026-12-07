@@ -474,6 +474,8 @@ pnpm --dir apps/desktop run dev
 `just` lists these developer commands as recipes (`just js-install`, `just desktop`,
 `just tui`, `just check`, `just test <paths>`); each recipe calls the command shown
 here. See [Developer commands](../developer-guide/contributing.md#developer-commands).
+`just` itself is a developer-only package: [Developer-only tools](#developer-only-tools)
+covers where the pinned binary comes from and which paths never get it.
 
 Activation provides the pnpm version `pm/lock.json` pins. An install that runs
 lifecycle scripts refuses any other pnpm, a direct or filtered `pnpm install`
@@ -508,6 +510,42 @@ The website is a separate npm project: `npm ci --prefix website`, then
 `npm run build:fast --prefix website` (`just docs-install`, `just docs-build`). PM activation supplies tools, not these
 `node_modules` directories or built assets. Native desktop builds have additional
 requirements in the [desktop build guide](https://github.com/NousResearch/hermes-agent/blob/main/apps/desktop/BUILDING.md).
+
+### Developer-only tools (`just`) {#developer-only-tools}
+
+`just` is a pinned package that every checkout's developers run and no user install
+carries. `pm/lock.json` pins it (1.59.0 today) for nine targets, six distinct
+archives: the three arm64 Linux targets share one static musl build, and both x64
+Linux targets share another. `pm/packages.py` declares it `optional = True` with no
+`default`, and `pm/testenv.py` names it in `DEVELOPER_TOOLS`.
+
+Three developer-facing paths provision it, and no other:
+
+- **Activation.** A bare `source ./activate` selects `--test-environment`, so
+  activation installs the pinned `just` into the tool store and puts it on the
+  session's PATH with the other tools. `setup-hermes.sh` and `setup-hermes.ps1`
+  select that environment unconditionally — `--runtime-only` stops after the tool
+  and dependency install, it does not drop the test environment — and `just setup`
+  runs them. Installers never invoke either script; they call `pm.cli` directly.
+- **A named install.** `python -m pm.cli install just` adds it to a checkout that was
+  never activated. Only a test-environment install requests the tool by default;
+  `tests/pm/test_just_package.py` asserts both halves.
+- **CI.** `scripts/ci/setup_toolchain.py::roots()` appends the lockfile's developer
+  tools to every toolchain selection, so `.github/actions/setup-pm` installs `just`
+  beside uv and pnpm and exports the `just-version` and `just-path` outputs. All 16
+  workflows that invoke a recipe use that action.
+
+Every user-facing path excludes it by construction, not by convention:
+`pm.registry.source_install_packages()` drops optional packages, so the installers'
+runtime selection never sees it; `pm.defaults.default_packages()` returns only
+`default` packages (`chromium`, `cua-driver`), which is what a bare
+`hermes pm install` and `hermes update` add; and
+`scripts/bundles/native.py::_bundle_package_names()` filters `DEVELOPER_TOOLS` out of
+every desktop bundle. It is not a Python dependency either: neither `pyproject.toml`
+(its dependencies and optional groups) nor `uv.lock` carries an entry for it.
+
+A lockfile without a `just` pin still installs and activates: the tool is added only
+when the lockfile pins it, so an older checkout keeps working unchanged.
 
 ### Refresh dependencies without changing branches
 

@@ -726,6 +726,13 @@ See [the bundled update contract](https://github.com/NousResearch/hermes-agent/b
   Native Linux PM bundles, Docker, Nix and install/update checks remain required.
 - Housekeeping, autofix, comment and skills-index/deploy workflows are not
   release acceptance suites.
+- Developer-only tools never reach a release payload. `just` is pinned in
+  `pm/lock.json` but provisioned only by a test-environment install
+  (`pm/testenv.py`); `scripts/bundles/native.py::_bundle_package_names()` filters
+  `DEVELOPER_TOOLS` from every desktop bundle, `pm.defaults` keeps it out of the
+  installers' PM stage and `hermes update`, and no runtime dependency list names
+  it. `tests/pm/test_just_package.py` fails if that bundle selection starts
+  including it.
 
 ## Implementation ownership
 

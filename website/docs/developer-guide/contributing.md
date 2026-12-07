@@ -206,6 +206,16 @@ Recipes that run Python go through `scripts/run-in-hermes-env`, so they work in
 a shell that was never activated. A new developer command is a script under
 `scripts/` plus a recipe that calls it; the recipe holds no logic.
 
+`just` is a developer and CI tool, not a runtime dependency. `pm/lock.json` pins
+it and `pm/testenv.py` names it in `DEVELOPER_TOOLS`, the only list provisioned
+by default: a bare `source ./activate` selects `--test-environment` and installs
+it, and `scripts/ci/setup_toolchain.py` appends the lockfile's developer tools to
+every CI toolchain. No user install, `hermes update`, or desktop bundle carries
+it — `pm/packages.py` leaves it `optional` without a `default`, and
+`scripts/bundles/native.py` filters it out of every bundle. On a checkout that
+was never activated, `python -m pm.cli install just` adds it. See
+[Developer-only tools](../reference/package-management.md#developer-only-tools).
+
 `vitest run` on a workstation takes worker slots from one pool per machine and
 user: one slot per hardware thread, one worker per slot, locked with `flock` in
 `/run/user/<uid>/hermes-worker-slots` (or a per-host directory under
