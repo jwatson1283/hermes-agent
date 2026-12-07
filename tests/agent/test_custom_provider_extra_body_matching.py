@@ -67,3 +67,42 @@ class TestExtraBodyResolution:
             base_url=BASE, custom_providers=[entry],
         )
         assert got is None
+
+
+class TestAuxCallerLayering:
+    """The aux path layers the destination entry's ``extra_body`` UNDER the
+    caller's (``{**inherited, **caller}``), so a plugin's ``ctx.llm`` keys win
+    on conflict and vanish entirely when the destination has no entry."""
+
+    @staticmethod
+    def _patch_lookup(monkeypatch, inherited):
+        from agent import agent_init
+        import hermes_cli.config as hcfg
+
+        monkeypatch.setattr(agent_init, "_custom_provider_extra_body_for_agent", lambda **kw: inherited)
+        monkeypatch.setattr(hcfg, "get_compatible_custom_providers", lambda config=None: [])
+        monkeypatch.setattr(hcfg, "load_config_readonly", lambda *a, **k: {})
+
+    def test_caller_keys_win_over_the_entry(self, monkeypatch):
+        from agent.auxiliary_client import _with_custom_endpoint_extra_body
+
+        self._patch_lookup(monkeypatch, {"user": "entry", "chat_template_kwargs": {"enable_thinking": False}})
+        caller = {"user": "caller", "distinctive_marker": "t-65c3deef"}
+
+        merged = _with_custom_endpoint_extra_body(caller, "custom:My Box", "m", BASE)
+
+        assert merged == {
+            "user": "caller",
+            "distinctive_marker": "t-65c3deef",
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        # The caller's dict is not mutated by the layering.
+        assert caller == {"user": "caller", "distinctive_marker": "t-65c3deef"}
+
+    def test_no_matching_entry_leaves_the_caller_body_alone(self, monkeypatch):
+        from agent.auxiliary_client import _with_custom_endpoint_extra_body
+
+        self._patch_lookup(monkeypatch, None)
+        caller = {"distinctive_marker": "t-65c3deef"}
+
+        assert _with_custom_endpoint_extra_body(caller, "auto", "m", BASE) is caller
