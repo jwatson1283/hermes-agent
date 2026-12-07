@@ -1842,7 +1842,11 @@ def _rm_operands(command: str, pos: int) -> list[tuple[str, int, int]]:
         if not flags_done and word == "--":
             flags_done = True
             continue
-        if not flags_done and word.startswith("-") and len(word) > 1:
+        # getopt decides "option" on the word the shell hands `rm`, not on the source spelling:
+        # `rm "-r\f" T` passes `-r\f` — an option (which errors), never a path. Testing the raw
+        # word counts the quoted spelling as an operand and invents a second path out of it.
+        flag_form = _deobfuscate_shell_word_for_detection(word).strip("\"'")
+        if not flags_done and flag_form.startswith("-") and len(flag_form) > 1:
             continue
         operands.append((word, start, end))
     return operands
