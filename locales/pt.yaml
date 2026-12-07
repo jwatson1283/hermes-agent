@@ -344,7 +344,7 @@ gateway:
     parse_error: "⚠️ Could not parse `/resume` arguments: {error}. Use quotes around titles with spaces, for example: `/resume \"Project A Plan\"`."
     matrix_no_named_sessions: "No named sessions found for this Matrix room. Use `/title My Session` to name the current room session, `/resume --all` to list all Matrix sessions, or `/resume --cross-room <session name>` to explicitly cross room boundaries."
     matrix_blocked_no_origin: "⚠️ /resume do Matrix bloqueado: esta sessão com nome não tem uma sala de origem registada, por isso o Hermes não a retoma dentro da sala atual por padrão. Usa `/resume --cross-room {name}` se quiseres mesmo atravessar os limites da sala."
-    matrix_blocked_other_room: "⚠️ /resume do Matrix bloqueado: essa sessão pertence a outra sala do Matrix ({room}). Usa `/resume --cross-room {name}` se quiseres mesmo retomá-la aqui."
+    matrix_blocked_other_room: "⚠️ /resume do Matrix bloqueado: essa sessão pertence a outra sala do Matrix. Usa `/resume --cross-room {name}` se quiseres mesmo retomá-la aqui."
     matrix_cross_room_success: "⚠️ Cross-room resume: resumed **{title}** inside Matrix room **{room}**. Future messages in this room will use that transcript until `/reset` or another `/resume`.{msg_part}"
     blocked_not_owner: "⚠️ /resume bloqueado: '**{name}**' pertence a outro utilizador ou chat. Só podes retomar sessões deste chat."
     no_named_sessions: "Não foram encontradas sessões com nome.\nUsa `/title A minha sessão` para nomear a sessão atual e depois `/resume A minha sessão` para voltar a ela."

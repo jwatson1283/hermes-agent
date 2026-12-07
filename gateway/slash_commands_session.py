@@ -1303,12 +1303,19 @@ class GatewaySessionCommandsMixin:
         caller's own room (Matrix) or platform/user/chat (other adapters)."""
         if source.platform == Platform.MATRIX:
             target_origin = self._gateway_session_origin_for_id(target_id)
-            if self._same_matrix_room(source, target_origin) or allow_cross_room:
+            if allow_cross_room:
                 return None
             if target_origin is None:
                 return t("gateway.resume.matrix_blocked_no_origin", name=name)
-            return t("gateway.resume.matrix_blocked_other_room", name=name,
-                     room=target_origin.chat_name or target_origin.chat_id)
+            if not self._same_matrix_room(source, target_origin):
+                # No room id in the reply: the room is a routing handle, not something to disclose.
+                return t("gateway.resume.matrix_blocked_other_room", name=name)
+            # The room is not the authority: under ``group_sessions_per_user`` the room key carries
+            # the participant, so one room holds one session PER MEMBER. A shared key still admits
+            # every member (by design); a per-user origin admits only its own participant (#151756).
+            if not self._same_non_dm_origin(source, target_origin):
+                return t("gateway.resume.blocked_not_owner", name=name)
+            return None
         if await self._resume_target_allowed(source, target_id, allow_override=(allow_all or allow_cross_room)):
             return None
         return t("gateway.resume.blocked_not_owner", name=name)
