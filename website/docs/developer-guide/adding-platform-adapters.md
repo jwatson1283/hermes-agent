@@ -303,6 +303,7 @@ lists each import of it.
 | Need | Import |
 |---|---|
 | Adapter base class, send results, media cache helpers | `gateway.platforms.base` (public names) |
+| How long a cached inbound file survives, to state in a transcript note that outlives it | `from agent.provider_media import MEDIA_CACHE_MAX_AGE_HOURS` (hours; the hourly housekeeping sweep deletes `cache/images`, `cache/documents`, `cache/audio`, `cache/videos` and `cache/screenshots` entries older than this, so a note written now can name a file that is pruned later. State the lease and tell the agent to ask for a resend when the read fails — import the constant, never hardcode the number) |
 | SSRF-safe HTTP client: connect-time IP validation, per-redirect re-check, shared keepalive limits | `from gateway.platforms.helpers import platform_http_client` |
 | The pieces of that client, to build your own | `gateway.platforms.base.ssrf_redirect_guard` (httpx `response` hook), `tools.url_safety.create_ssrf_safe_async_client` (sync: `create_ssrf_safe_client`), `tools.url_safety.is_safe_url`, `gateway.platforms._http_client_limits.platform_httpx_limits` |
 | Fetch a URL with an existing `aiohttp.ClientSession`, every redirect hop SSRF-checked (credential-bearing cross-origin hops refused, one `total` timeout for the chain) | `async with gateway.platforms.helpers.ssrf_checked_aiohttp_get(session, url, **get_kwargs) as resp:` (raises `ValueError` on a blocked hop) |
