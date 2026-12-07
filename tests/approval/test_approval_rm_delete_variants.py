@@ -7,9 +7,15 @@ behaviour pinned here:
 
 GATED (approval required — ``detect_dangerous_command`` is dangerous):
   * absolute operands (``rm /tmp/x``) and recursive deletes — pre-existing;
-  * any unquoted glob operand (``*``, ``?``, ``[...]``) at command position;
+  * any unquoted glob operand (``*``, ``?``, ``[...]``) at command position, and
+    behind any command prefix (``FOO=1``, ``sudo -u root``, ``nice -n 10``,
+    ``timeout 30``, ``command``, ``env -i``) — the operand pass peels prefixes,
+    so the glob rule is evaluated there, not on the raw command position;
   * any operand containing a ``..`` path segment, quoted or not, after
-    ``--`` or with a backslash separator (``rm ../x``, ``rm "..\\x"``);
+    ``--`` or with a backslash separator (``rm ../x``, ``rm "..\\x"``), including
+    the spellings the shell decodes first: ANSI-C quoting
+    (``rm $'\\x2e\\x2e/x'``), backslash escapes (``rm \\.\\./x``) and ``${IFS}``
+    as a word separator (``rm${IFS}../x``);
   * more than one operand (``rm a.txt b.txt``), wherever they appear —
     mixed with flags, globs, ``..`` or absolute paths;
   * the same shapes after chaining/prefixes (``&&``, ``;``, ``||``, newline,
@@ -68,8 +74,37 @@ def test_absolute_and_recursive_deletes_require_approval(command, expected_key):
     "rm ./build-*.o",
     "sudo rm *.log",
     r"rm \*.log",  # escaped glob: documented over-gate, fails safe
+    # A glob after a substitution: the word reader ends the word at the first `)` of
+    # `$((1+2))`, so `)*` must not fall outside the scanned span (it gated at bd3118eb9b).
+    "rm $((1+2))*",
+    "rm $((1+2))*.log",
+    "rm $(echo x)*.log",
+    "rm `echo x`*.log",
+    "rm ${x}*.log",
+    'rm "$PWD"/*.log',
+    # extglob: the word reader ends at `(`, so the extension helper must still see the glob
+    # (all of these gated at bd3118eb9b through the removed command-position rule).
+    "rm -f !(*.keep)",
+    "rm !(*.py|*.md)",
 ])
 def test_glob_deletes_require_approval(command):
+    assert detect_dangerous_command(command) == (True, GLOB, GLOB), command
+
+
+@pytest.mark.parametrize("command", [
+    # A glob makes the operand set unknowable, so the rule must survive every way a shell
+    # can put `rm` behind a prefix. A regex anchored at command position only sees the
+    # prefix; the operand pass peels it, so glob detection lives there.
+    "FOO=1 rm *.log",
+    "PATH=/tmp:$PATH rm *.log",
+    "sudo -u root rm *.log",
+    "nice -n 10 rm *.log",
+    "timeout 30 rm *.log",
+    "command rm *.log",
+    "env -i rm *.log",
+    "FOO=1 sudo -u root nice -n 10 rm *.log",  # stacked prefixes
+])
+def test_glob_deletes_behind_command_prefixes_require_approval(command):
     assert detect_dangerous_command(command) == (True, GLOB, GLOB), command
 
 
@@ -87,6 +122,32 @@ def test_glob_deletes_require_approval(command):
 ])
 def test_dotdot_deletes_require_approval(command):
     assert detect_dangerous_command(command) == (True, DOTDOT, DOTDOT), command
+
+
+@pytest.mark.parametrize("command,expected_key", [
+    # Git Bash spells `rm` as `rm.exe`. These were gated only by the command-position regex the
+    # operand pass replaced, so the walk must accept the suffix or the move is a regression.
+    ("rm.exe *.log", GLOB),
+    ("rm.exe ../x", DOTDOT),
+    ("rm.exe a.txt b.txt", MULTIPLE),
+    ("C:/Git/usr/bin/rm.exe *.log", GLOB),
+])
+def test_rm_exe_delete_variants_require_approval(command, expected_key):
+    assert detect_dangerous_command(command) == (True, expected_key, expected_key), command
+
+
+@pytest.mark.parametrize("command,expected_key", [
+    # Spellings the shell decodes before `rm` sees an argv: the operand walk must read the
+    # expanded text, not the source bytes, or each of these deletes silently.
+    (r"rm $'\x2e\x2e/secret.txt'", DOTDOT),        # ANSI-C quoting for `../secret.txt`
+    (r"rm $'\x2e\x2e'/secret.txt", DOTDOT),        # ANSI-C quote as one segment
+    (r"rm \.\./secret.txt", DOTDOT),               # backslash-escaped dots
+    ("rm${IFS}../x", DOTDOT),                      # IFS as the word separator
+    ("rm a.txt${IFS}b.txt", MULTIPLE),             # IFS splits one word into two operands
+    ("rm$IFS../x", DOTDOT),                        # bare $IFS spelling
+])
+def test_encoded_delete_spellings_require_approval(command, expected_key):
+    assert detect_dangerous_command(command) == (True, expected_key, expected_key), command
 
 
 @pytest.mark.parametrize("command", [
@@ -207,7 +268,9 @@ def test_gated_variants_blocked_end_to_end(monkeypatch):
     monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
     monkeypatch.delenv("HERMES_YOLO_MODE", raising=False)
     with patch("approval.context._get_cron_approval_mode", return_value="deny"):
-        for command in ("rm *.log", "rm ../secret.txt", "rm a.txt b.txt"):
+        for command in ("rm *.log", "rm ../secret.txt", "rm a.txt b.txt",
+                        "sudo -u root rm *.log", "FOO=1 rm *.log",
+                        r"rm $'\x2e\x2e/secret.txt'"):
             assert check_all_command_guards(command, "local")["approved"] is False, command
         assert check_all_command_guards("rm notes.txt", "local")["approved"] is True
         assert check_all_command_guards("cat ../notes.txt", "local")["approved"] is True
