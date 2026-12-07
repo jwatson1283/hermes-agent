@@ -27,7 +27,8 @@ from approval import context as approval_context
 from approval import gate
 from approval import smart as approval_smart
 from approval.detection.patterns import (
-    detect_hardline_command, detect_power_state_categories, detect_power_state_command)
+    detect_hardline_command, detect_power_state_categories, detect_power_state_command,
+    detect_skipped_power_categories)
 from approval.detection.power import (
     HARDLINE_NO_APPROVAL_SETTINGS, HARDLINE_OPT_IN_CATEGORIES, HARDLINE_OPT_IN_SETTINGS,
     hardline_opt_in_setting)
@@ -46,7 +47,17 @@ SHUTDOWN_COMMANDS = [
     "shutdown", "shutdown -h now", "shutdown -P now", "halt", "poweroff", "init 0", "telinit 0",
     "systemctl poweroff", "systemctl --force halt", "systemctl -i poweroff", "/sbin/poweroff",
 ]
-AMBIGUOUS_COMMANDS = ["shutdown -r -h now", "reboot -p", "poweroff --reboot", "halt --reboot"]
+AMBIGUOUS_COMMANDS = ["shutdown -r -h now", "reboot -p", "poweroff --reboot", "halt --reboot",
+                      "poweroff -r", "halt -r"]
+# Wrapper-peeled spellings: the hardline floor peels these launchers before matching, so the
+# human gate must see the verb behind them too (F1 regression family from t_6f36950d).
+WRAPPER_REBOOT_COMMANDS = [
+    "nice reboot", "nice -n 10 reboot", "command reboot", "timeout 5 reboot", "doas reboot",
+    "env -i reboot", "env -u HOME reboot", "env FOO=1 nice reboot", "xargs reboot",
+    "xargs -0 reboot", "stdbuf -o0 reboot", "busybox reboot", "sudo -E nice reboot",
+    "sudo -u root nice reboot", "nohup nice reboot", "/usr/bin/timeout 5 /sbin/reboot",
+    "sync; nice reboot", "echo hi && nice reboot",
+]
 # Prose, look-alike helpers and read-only mentions: data, not a power command.
 NOT_POWER_COMMANDS = [
     "echo reboot", "echo 'shutdown now'", "grep reboot log.txt", "ls /sbin/reboot",
@@ -101,6 +112,28 @@ def test_power_descriptions_are_split_per_category(command, description):
         "approvals.allow_reboot", "approvals.allow_shutdown")
 
 
+@pytest.mark.parametrize("command", WRAPPER_REBOOT_COMMANDS)
+def test_wrapper_spellings_classify_as_reboot(command):
+    # The gate-side detector must see the verb behind every launcher the floor peels (F1).
+    assert detect_power_state_categories(command) == frozenset({"reboot"})
+    assert detect_power_state_command(command) == "system reboot"
+
+
+@pytest.mark.parametrize("command,opt_ins,want_desc,want_cats", [
+    ("nice reboot", frozenset({"reboot"}), "system reboot", {"reboot"}),
+    ("nice reboot", frozenset({"shutdown"}), None, set()),   # not skipped under this snapshot
+    ("nice reboot", frozenset(), None, set()),
+    ("poweroff -r", frozenset({"reboot", "shutdown"}), "system reboot", {"reboot", "shutdown"}),
+    ("poweroff -r", frozenset({"shutdown"}), "system shutdown/poweroff/halt", {"shutdown"}),
+    ("sync; nice reboot", frozenset({"reboot"}), "system reboot", {"reboot"}),
+    ("echo hi", frozenset({"reboot", "shutdown"}), None, set()),
+])
+def test_detect_skipped_power_categories(command, opt_ins, want_desc, want_cats):
+    description, categories = detect_skipped_power_categories(command, opt_ins)
+    assert description == want_desc
+    assert categories == frozenset(want_cats)
+
+
 def test_opt_in_tables_agree_with_config_defaults():
     assert HARDLINE_OPT_IN_SETTINGS == {
         "reboot": "approvals.allow_reboot", "shutdown": "approvals.allow_shutdown"}
@@ -125,6 +158,12 @@ def test_opt_in_tables_agree_with_config_defaults():
     (frozenset({"reboot", "shutdown"}), "shutdown -r -h now", False),
     (frozenset({"reboot"}), "shutdown -r -h now", True),   # ambiguous: needs both
     (frozenset({"shutdown"}), "shutdown -r -h now", True),
+    (frozenset({"reboot", "shutdown"}), "poweroff -r", False),   # -r short flag: both categories
+    (frozenset({"reboot"}), "poweroff -r", True),
+    (frozenset({"shutdown"}), "poweroff -r", True),
+    (frozenset({"reboot", "shutdown"}), "halt -r", False),
+    (frozenset({"reboot"}), "halt -r", True),
+    (frozenset({"shutdown"}), "halt -r", True),
     (frozenset({"reboot"}), "reboot -p", True),
     (frozenset({"reboot", "shutdown"}), "sync; reboot; poweroff", False),
     (frozenset({"reboot"}), "sync; reboot; poweroff", True),
@@ -191,6 +230,7 @@ def managed(monkeypatch, tmp_path):
     monkeypatch.setattr(approval_context, "_POWER_MANAGED_CONFIG", str(cfg))
     monkeypatch.setattr(approval_context, "_POWER_MANAGED_OWNER_UID", os.getuid())
     monkeypatch.setattr(approval_context, "_warned_ignored_power_keys", True)
+    monkeypatch.setattr(approval_context, "_warned_nonconforming_power_paths", set())
     return cfg_dir, cfg
 
 
@@ -297,6 +337,28 @@ def test_reader_config_path_is_a_directory_fails_closed(managed):
     _, cfg = managed
     cfg.mkdir()
     assert approval_context._get_hardline_opt_ins() == frozenset()
+
+
+def test_reader_fifo_at_config_path_fails_closed_without_hanging(managed):
+    # A FIFO at the managed path must not hang the guard in open(): the descriptor re-check
+    # (S_ISREG via fstat on an O_NOFOLLOW|O_NONBLOCK open) rejects it immediately (F5).
+    _, cfg = managed
+    os.mkfifo(cfg)
+    assert approval_context._get_hardline_opt_ins() == frozenset()
+
+
+def test_reader_nonconforming_path_warns_once_per_path_uid_mode(managed, caplog):
+    cfg_dir, cfg = managed
+    _write_managed(cfg, "approvals:\n  allow_reboot: true\n")
+    os.chmod(cfg_dir, 0o777)
+    try:
+        with caplog.at_level(logging.WARNING, logger="approval.gate"):
+            assert approval_context._get_hardline_opt_ins() == frozenset()
+            assert approval_context._get_hardline_opt_ins() == frozenset()
+            assert approval_context._get_power_no_approval_categories() == frozenset()
+        assert caplog.text.count("Ignoring") == 1  # warned once, not per read (F6)
+    finally:
+        os.chmod(cfg_dir, 0o755)
 
 
 @pytest.mark.skipif(not hasattr(os, "getuid") or (hasattr(os, "getuid") and os.getuid() == 0),
@@ -440,6 +502,38 @@ def test_opted_in_reboot_prompts_a_human(power, command):
     # One-shot by construction: no session/always scope is offered.
     assert callback.call_args.kwargs.get("allow_session") is False
     assert callback.call_args.kwargs.get("allow_permanent") is False
+
+
+@pytest.mark.parametrize("command", WRAPPER_REBOOT_COMMANDS)
+def test_opted_in_wrapper_reboot_prompts_a_human(power, command):
+    # F1: every spelling the floor peels wrappers from must still meet a live human.
+    _enable(power, reboot=True)
+    callback = MagicMock(return_value="once")
+    result = check_all_command_guards(command, "local", approval_callback=callback)
+    assert result["approved"] is True and result["user_approved"] is True
+    assert not result.get("power_no_approval")
+    callback.assert_called_once()
+
+
+@pytest.mark.parametrize("command", WRAPPER_REBOOT_COMMANDS)
+def test_opted_in_wrapper_reboot_denied_by_human_stays_unapproved(power, command):
+    _enable(power, reboot=True)
+    callback = MagicMock(return_value="deny")
+    result = check_all_command_guards(command, "local", approval_callback=callback)
+    assert result["approved"] is False
+    assert not result.get("user_approved") and not result.get("power_no_approval")
+    callback.assert_called_once()
+
+
+@pytest.mark.parametrize("command", ["poweroff -r", "halt -r"])
+def test_shutdown_no_prompt_never_covers_reboot_flag_forms(power, command):
+    # F2: `-r` on halt/poweroff is a REBOOT; a shutdown-only prompt-free level must not run it.
+    _enable(power, shutdown=True, shutdown_no_prompt=True)
+    callback = MagicMock(return_value="once")
+    result = check_all_command_guards(command, "local", approval_callback=callback)
+    assert result["approved"] is False and result["hardline"] is True
+    assert not result.get("power_no_approval")
+    callback.assert_not_called()
 
 
 def test_opted_in_shutdown_prompts_but_reboot_stays_floored(power):
@@ -619,6 +713,16 @@ def test_allow_plus_without_approval_runs_prompt_free_in_cli(power):
     callback.assert_not_called()
 
 
+@pytest.mark.parametrize("command", WRAPPER_REBOOT_COMMANDS)
+def test_wrapper_reboot_prompt_free_runs_without_prompt(power, command):
+    # The wrapper the floor peels must also reach the prompt-free level when BOTH keys are on (F1).
+    _enable(power, reboot=True, reboot_no_prompt=True)
+    callback = MagicMock(return_value="deny")
+    result = check_all_command_guards(command, "local", approval_callback=callback)
+    assert result["approved"] is True and result["power_no_approval"] is True
+    callback.assert_not_called()
+
+
 def test_without_approval_alone_never_lifts_the_floor(power):
     power["no_approval"] = frozenset({"reboot", "shutdown"})  # no allow_* behind it
     result = check_all_command_guards("reboot", "local", approval_callback=MagicMock(return_value="once"))
@@ -636,10 +740,11 @@ def test_prompt_free_needs_the_level_for_every_touched_category(power):
     callback.assert_called_once()
 
 
-def test_prompt_free_both_levels_covers_ambiguous_command(power):
+@pytest.mark.parametrize("command", ["shutdown -r -h now", "poweroff -r", "halt -r"])
+def test_prompt_free_both_levels_covers_ambiguous_command(power, command):
     _enable(power, reboot=True, shutdown=True, reboot_no_prompt=True, shutdown_no_prompt=True)
     callback = MagicMock(return_value="deny")
-    result = check_all_command_guards("shutdown -r -h now", "local", approval_callback=callback)
+    result = check_all_command_guards(command, "local", approval_callback=callback)
     assert result["approved"] is True and result["power_no_approval"] is True
     callback.assert_not_called()
 
@@ -723,24 +828,21 @@ def test_gateway_ask_with_notifier_is_one_shot(power, monkeypatch, answer):
     assert cards[0]["allow_session"] is False and cards[0]["allow_permanent"] is False
 
 
-# --- Preconfirmed path (characterization of the flagged residual) ---------------------------------------------------
-
+# --- Preconfirmed path: the unconditional floor, never the opt-in-aware one --------------------
 
 def test_preconfirmed_still_floors_the_disabled_default(power):
     result = check_preconfirmed_command_guards("reboot", "local")
     assert result["approved"] is False and result["hardline"] is True
 
 
-def test_preconfirmed_opted_in_category_currently_passes_floor_only(power):
-    # CHARACTERIZATION, pending the security review (t_6f36950d): the parent change
-    # flagged that check_preconfirmed_command_guards returns approved for an opted-in
-    # category without the human gate (the floor is its only power check there).
-    # Pinned here so any change to that ruling is a deliberate, visible diff.
-    _enable(power, reboot=True)
-    assert check_preconfirmed_command_guards("reboot", "local")["approved"] is True
-    # The other category is still floored on this path.
-    result = check_preconfirmed_command_guards("poweroff", "local")
+@pytest.mark.parametrize("command", ["reboot", "nice reboot", "shutdown -r now", "poweroff", "poweroff -r"])
+def test_preconfirmed_lane_blocks_power_even_when_opted_in(power, command):
+    # F4: this lane has no human gate behind it, so it gets the unconditional floor even with
+    # both categories (and both no-prompt levels) enabled.
+    _enable(power, reboot=True, shutdown=True, reboot_no_prompt=True, shutdown_no_prompt=True)
+    result = check_preconfirmed_command_guards(command, "local")
     assert result["approved"] is False and result["hardline"] is True
+    assert not result.get("power_no_approval")
 
 
 # --- `hermes approvals test` evaluator parity ------------------------------------------------------------------------
@@ -754,6 +856,9 @@ def test_evaluator_reports_the_same_boundaries(power):
 
     _enable(power, reboot=True)
     assert approvals_test.evaluate_command("reboot")["verdict"] == "ask-approval"
+    # Wrapper-peeled spellings get the same verdict the runtime gate gives (F1 parity).
+    assert approvals_test.evaluate_command("nice reboot")["verdict"] == "ask-approval"
+    assert approvals_test.evaluate_command("poweroff -r")["verdict"] == "hardline-deny"
     assert approvals_test.evaluate_command("halt")["verdict"] == "hardline-deny"
     assert approvals_test.evaluate_command("reboot -p")["verdict"] == "hardline-deny"
 
