@@ -54,7 +54,7 @@ def _load_bundle_file(path: Path) -> Optional[dict[str, Any]]:
     """Parse one bundle YAML; ``None`` (logged) on any error so a broken bundle can't break discovery."""
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         logger.warning("Could not read bundle %s: %s", path, exc)
         return None
     except yaml.YAMLError as exc:

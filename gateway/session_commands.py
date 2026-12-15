@@ -253,9 +253,47 @@ async def _run_runner_command(runner, live, name, arg, kind, shell):
         return t('cli.plugin.command_error', error=str(e) or type(e).__name__)
 
 
-def _skill_directive(name, arg, route):
+def _bundle_directive(name, arg, route, platform):
+    """A local session's ``/<bundle>``: every member loads into one message, as the messaging
+    rewrite (``_hm_bundle_slash_rewrite``) and the CLI build it. ``None`` when ``name`` is not a
+    bundle's slug, so the individual-skill path decides — a bundle wins a shared slug. A bundle
+    whose every member is uninstalled or disabled is refused, never an empty turn, and never a
+    fallthrough to a same-named skill."""
+    from agent.i18n import t
+    from agent.skill_bundles import build_bundle_invocation_message, get_skill_bundles, resolve_bundle_command_key
+    from agent.skill_commands import _disabled_skill_names
+    from session_rules.turns import describe_skill_invocation
+    bundle_key = resolve_bundle_command_key(name)
+    if bundle_key is None:
+        return None
+    info = get_skill_bundles().get(bundle_key) or {}
+    built = build_bundle_invocation_message(bundle_key, arg, task_id=route, platform=platform)
+    if built is None:
+        declared = ', '.join(info.get('skills') or [])
+        logger.warning('Local slash /%s is a bundle but no member loaded (declared: %s; platform=%s)',
+                       bundle_key.lstrip('/'), declared or '<none>', platform)
+        raise AuthorityRefusal('command_unavailable',
+                               detail=f"bundle '{bundle_key.lstrip('/')}' loaded no skills (declared: {declared})")
+    message, _loaded, missing = built
+    # The builder names platform-disabled members only in the message header; surface them in the
+    # user-visible notice too (declared ∩ disabled for this platform), as missing members already are.
+    disabled_names = _disabled_skill_names(platform)
+    skipped_disabled = [s for s in (info.get('skills') or [])
+                        if s in disabled_names and s not in missing]
+    notices = [t('cli.skills.skipped_missing', names=', '.join(missing))] if missing else []
+    if skipped_disabled:
+        notices.append(t('cli.skills.skipped_disabled', names=', '.join(skipped_disabled)))
+    return {'type': 'skill', 'name': info.get('name') or bundle_key.lstrip('/'), 'message': message,
+            'display': describe_skill_invocation(message, separator=' '),
+            **({'notice': '; '.join(notices)} if notices else {})}
+
+
+def _skill_directive(name, arg, route, platform=None):
     """A local session's ``/skill`` (its plugin skills included, as on main's interactive surfaces),
-    stacked ``/skill-a /skill-b do X`` too: built here, so no client loads plugins to resolve one."""
+    stacked ``/skill-a /skill-b do X`` too: built here, so no client loads plugins to resolve one.
+    ``platform`` scopes the bundle member check; a bundle resolves before the skill table."""
+    if (bundle := _bundle_directive(name, arg, route, platform)) is not None:
+        return bundle
     from agent.i18n import t
     from agent.skill_commands import (
         build_skill_invocation_message, build_stacked_skill_invocation_message,
@@ -523,7 +561,18 @@ async def execute_command(connection, ref, params, *, dispatch=False):
     if definition is None:
         def build():  # in the session's folder: its trusted project skills, as its catalog lists them
             with _profile_runtime_scope(home), _session_workspace(authority.runner, live.source):
-                return _skill_directive(name, arg, live.route)
+                try:
+                    return _skill_directive(name, arg, live.route,
+                                            getattr(live.source.platform, 'value', live.source.platform)
+                                            if live.source.platform else None)
+                except AuthorityRefusal:
+                    raise
+                except Exception:
+                    # Resolution must degrade to a renderable refusal: anything else escapes
+                    # dispatch and the control socket writes no response, hanging the client.
+                    logger.exception('Local slash resolution failed for /%s', name)
+                    raise AuthorityRefusal('command_unavailable',
+                                           detail='skill command could not be resolved')
         return await asyncio.to_thread(build)
 
     if canonical in _INFO_READS:
