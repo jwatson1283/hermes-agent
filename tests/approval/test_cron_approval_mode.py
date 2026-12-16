@@ -216,8 +216,9 @@ class TestCronDenyModeAllGuards:
             result = check_all_command_guards("echo hello", "local")
             assert result["approved"]
 
-    def test_permanent_pattern_key_allows_matching_command_in_cron_deny(self, monkeypatch):
-        """A canonical dangerous-pattern key in command_allowlist applies in unattended mode."""
+    def test_permanent_pattern_key_does_not_outrank_cron_deny(self, monkeypatch):
+        """D2: a canonical dangerous-pattern key in command_allowlist is not a human's decision, so it
+        cannot approve a command in an unattended deny-mode turn."""
         monkeypatch.setenv("HERMES_CRON_SESSION", "1")
         monkeypatch.delenv("HERMES_INTERACTIVE", raising=False)
         monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
@@ -227,6 +228,22 @@ class TestCronDenyModeAllGuards:
 
         from unittest.mock import patch as mock_patch
         with mock_patch("approval.context._get_cron_approval_mode", return_value="deny"):
+            result = check_all_command_guards("python3 - <<'PY'\nprint('ok')\nPY", "local")
+
+        assert result["approved"] is False
+        assert "alternative" in result["message"].lower()
+
+    def test_permanent_pattern_key_allows_matching_command_in_cron_approve(self, monkeypatch):
+        """The same allowlist key in an approve-mode cron turn still runs: the deny is what refuses."""
+        monkeypatch.setenv("HERMES_CRON_SESSION", "1")
+        monkeypatch.delenv("HERMES_INTERACTIVE", raising=False)
+        monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
+        monkeypatch.delenv("HERMES_EXEC_ASK", raising=False)
+        monkeypatch.delenv("HERMES_YOLO_MODE", raising=False)
+        approval_module.load_permanent({"script execution via heredoc"})
+
+        from unittest.mock import patch as mock_patch
+        with mock_patch("approval.context._get_cron_approval_mode", return_value="approve"):
             result = check_all_command_guards("python3 - <<'PY'\nprint('ok')\nPY", "local")
 
         assert result["approved"] is True
@@ -286,15 +303,16 @@ class TestCronModeInteractions:
             result = check_dangerous_command("rm -rf /tmp/stuff", "local")
             assert result["approved"]
 
-    def test_non_cron_non_interactive_still_auto_approves(self, monkeypatch):
-        """Non-cron, non-interactive sessions (e.g. scripted usage) still auto-approve."""
+    def test_non_cron_non_interactive_dangerous_command_blocks(self, monkeypatch):
+        """T4: non-cron but unattended (no human, no callback) still fails closed -- it must not
+        auto-approve a destructive command just because it is not cron."""
         monkeypatch.delenv("HERMES_CRON_SESSION", raising=False)
         monkeypatch.delenv("HERMES_INTERACTIVE", raising=False)
         monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
         monkeypatch.delenv("HERMES_YOLO_MODE", raising=False)
 
         result = check_dangerous_command("rm -rf /tmp/stuff", "local")
-        assert result["approved"]
+        assert result["approved"] is False
 
 
 class TestCronWithGatewayOrigin:

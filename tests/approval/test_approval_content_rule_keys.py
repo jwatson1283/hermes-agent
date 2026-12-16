@@ -58,13 +58,24 @@ def test_session_approved_rule_does_not_hide_an_unapproved_one(guard, monkeypatc
     assert UPLOAD in cb.call_args[0][1]
 
 
-def test_cron_deny_blocks_when_only_one_rule_is_permanently_allowed(monkeypatch):
+def test_cron_deny_blocks_even_when_every_rule_is_permanently_allowed(monkeypatch):
+    """D2: a permanent allowlist entry is not a human's decision. In a deny-mode unattended turn it
+    cannot approve a rule, so a command with any pending rule is blocked even when every rule in it
+    is allowlisted."""
     monkeypatch.setenv("HERMES_CRON_SESSION", "1")
     monkeypatch.setattr(approval_context, "_get_cron_approval_mode", lambda: "deny")
     approval_module.approve_permanent(PIPE)
+    approval_module.approve_permanent(UPLOAD)
     result = check_all_command_guards(COMBO, "local")
     assert result["approved"] is False
-    assert UPLOAD in result["message"]
+    assert (PIPE in result["message"] or UPLOAD in result["message"])
+
+
+def test_cron_approve_runs_every_permanently_allowed_rule(monkeypatch):
+    """The same allowlist in an approve-mode cron turn still runs: the deny is what refuses, not the allowlist."""
+    monkeypatch.setenv("HERMES_CRON_SESSION", "1")
+    monkeypatch.setattr(approval_context, "_get_cron_approval_mode", lambda: "approve")
+    approval_module.approve_permanent(PIPE)
     approval_module.approve_permanent(UPLOAD)
     assert check_all_command_guards(COMBO, "local")["approved"] is True
 

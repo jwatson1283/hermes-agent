@@ -105,9 +105,12 @@ class TestCliPrompt:
             reset_current_session_key(token)
         cb.assert_not_called()
 
-    def test_non_interactive_auto_allows(self):
+    def test_non_interactive_dangerous_command_blocks_without_a_context(self, monkeypatch):
+        """T4: no unattended context and no human present: a dangerous command is blocked, not auto-approved."""
+        monkeypatch.delenv("HERMES_INTERACTIVE", raising=False)
         result = check_all_command_guards("rm -rf /tmp/x", "local")
-        assert result["approved"] is True
+        assert result["approved"] is False
+        assert "BLOCKED" in result["message"]
 
 
 # ---------------------------------------------------------------------------

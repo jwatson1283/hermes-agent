@@ -698,6 +698,9 @@ def test_recoverable_dangerous_commands_still_pass_yolo(clean_session, monkeypat
     This confirms we haven't broken the yolo escape hatch — only narrowed it.
     """
     monkeypatch.setenv("HERMES_YOLO_MODE", "1")
+    # HERMES_YOLO_MODE is frozen when the gate is imported, so the test freezes the same flag the
+    # real CLI would have frozen before any skill could read it.
+    monkeypatch.setattr("approval.gate._YOLO_MODE_FROZEN", True)
 
     # These are dangerous but NOT hardline — yolo should still pass them.
     for cmd in ["rm -rf /tmp/x", "chmod -R 777 .", "git reset --hard", "git push --force"]:

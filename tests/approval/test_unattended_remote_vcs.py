@@ -166,7 +166,9 @@ def test_an_allowlisted_rule_key_lets_the_unattended_turn_run_it(chat_turn, monk
     from approval.detection.remote_vcs import GIT_PUSH_DEFAULT_BRANCH_DESCRIPTION
     chat_turn(kanban=True)
     monkeypatch.setattr(gate, "_permanent_set", lambda: {GIT_PUSH_DEFAULT_BRANCH_DESCRIPTION})
-    assert check_all_command_guards("git push origin main", "local")["approved"] is True
+    # D2: a permanent allowlist entry is not a human's decision, so in an unattended deny turn it
+    # cannot approve a remote write -- the deny context outranks the allowlist.
+    assert check_all_command_guards("git push origin main", "local")["approved"] is False
     assert check_all_command_guards("gh pr merge 3", "local")["approved"] is False
     # The push's key does not carry a merge chained to it.
     assert check_all_command_guards("git push origin main && gh pr merge 3", "local")["approved"] is False

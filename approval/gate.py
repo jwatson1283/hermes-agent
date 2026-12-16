@@ -38,6 +38,7 @@ from approval.floors import (
     _command_matches_permanent_allowlist, _hardline_block_result, _matching_permanent_allowlist_entry, _match_user_deny_rule, _sudo_stdin_block_result,
     _user_deny_block_result,
 )
+from approval.workspace_scope import workspace_scoped_destructive
 from approval.gateway_wait import _await_gateway_decision
 from approval.provenance import allowlisted_result, preapproved_result
 from approval.prompt import _present_with_selected_transport, _transport_choice, prompt_dangerous_approval
@@ -751,9 +752,14 @@ class _Unattended:
     # every other context's turn (cron, an unattended platform, a wake), so only those refuse a remote
     # repository write the person never asked for.
     person_asked: bool = False
+    # A context whose mode is fixed rather than read from config (used as a deny probe for
+    # the approvals.mode: off bypass, which has no approvals.<ctx>_mode of its own).
+    mode_override: str | None = None
 
     def mode(self) -> str:
         # Looked up on the defining module at call time so tests patching the getters keep working.
+        if self.mode_override is not None:
+            return self.mode_override
         return getattr(approval_context, f"_get_{self.name}_approval_mode")()
 
     def block_message(self, subject: str, *, noun: str, advice: str) -> str:
@@ -875,8 +881,12 @@ def _allowlisted(command: str) -> dict:
     return allowlisted_result(rule, "; ".join(text for _, text in findings))
 
 
-def _unattended_deny(command: str, ctx: _Unattended) -> dict | None:
-    """Deny-mode handling for one unattended context (cron / -q / webhook); None = allow."""
+def _unattended_deny(command: str, ctx: _Unattended, *, allow_permanent: bool = True) -> dict | None:
+    """Deny-mode handling for one unattended context (cron / -q / webhook); None = allow.
+
+    ``allow_permanent=False`` ignores the permanent command allowlist: in an unattended turn a
+    remembered grant is not a human's decision and must not outrank a deny context (#D2).
+    """
     if ctx.mode() != "deny":
         return None
 
@@ -884,7 +894,8 @@ def _unattended_deny(command: str, ctx: _Unattended) -> dict | None:
               advice: str = "Find an alternative approach that avoids this command.") -> dict:
         return {"approved": False, "message": ctx.block_message(subject, noun=noun, advice=advice)}
 
-    pending = _unapproved_findings(command, _is_permanently_approved)
+    approved = _is_permanently_approved if allow_permanent else (lambda _key: False)
+    pending = _unapproved_findings(command, approved)
     if pending is not None:
         keys, description = pending
         result = block(f"Command flagged as dangerous ({description})")
@@ -894,13 +905,55 @@ def _unattended_deny(command: str, ctx: _Unattended) -> dict | None:
     # A person's own turn (attended, or -q) runs these unprompted; a turn Hermes started may not.
     if ctx.person_asked:
         return None
-    writes = [key for key in detect_remote_writes(command) if not _is_permanently_approved(key)]
+    writes = [key for key in detect_remote_writes(command) if not approved(key)]
     if not writes:
         return None
     description = "; ".join(writes)
     return block(f"Command writes to a remote repository ({description})", noun="remote repository writes",
                  advice="Do not retry it by another route; leave the merge or push for the user and report "
                         "that it is waiting for them.")
+
+
+# A deny-mode probe with no config key of its own: the approvals.mode: off bypass has no
+# approvals.<ctx>_mode behind it, so it needs a fixed deny to test against.
+_UNATTENDED_DENY_PROBE = _Unattended(
+    "unattended", "mode",
+    "this turn runs unattended, so nobody is present to approve it",
+    "in unattended runs", "this unattended run is intentionally trusted",
+    mode_override="deny",
+)
+
+# Why each fail-closed refusal happened; both stay actionable and name the knob that would allow it.
+_MODE_OFF_REASON = (
+    "this turn runs unattended (cron, a dispatched worker or an unattended platform), so "
+    "approvals.mode: off cannot approve it and nobody is present to answer a prompt"
+)
+_NO_CONTEXT_REASON = (
+    "this turn has no unattended approval context (no cron job, single-query run or unattended "
+    "platform) and no interactive user or gateway is present to approve it"
+)
+
+
+def _unattended_block(command: str, *, reason: str) -> dict:
+    """Fail closed on a command that would need consent, naming why nobody can approve it."""
+    pending = _unapproved_findings(command, lambda _key: False)
+    if pending is not None:
+        _keys, description = pending
+        subject = f"Command flagged as dangerous ({description})"
+    else:
+        subject = "Command"
+    return {"approved": False, "message": (
+        f"BLOCKED: {subject} but {reason}. Find an alternative approach that avoids this command. "
+        f"To allow dangerous commands in unattended runs, set approvals.cron_mode or "
+        f"approvals.unattended_mode: approve in config.yaml."
+    )}
+
+
+def _requires_consent(command: str) -> bool:
+    """True when an unattended deny policy would refuse *command*: a dangerous finding or a
+    remote write, ignoring the permanent allowlist (a remembered grant is not a human's
+    decision in a turn nobody can answer)."""
+    return _unattended_deny(command, _UNATTENDED_DENY_PROBE, allow_permanent=False) is not None
 
 
 # --- Human-decision engine shared by the three gates ----------------------------------------------------------------
@@ -1500,41 +1553,64 @@ def _command_guards(command: str, env_type: str, approval_callback, has_host_acc
     # A command the hardline scan could not finish is human-only: no bypass, allowlist glob,
     # unattended approve-mode or guardian LLM approves it (see _human_decision).
     unread = hardline_scan_incomplete(command)
-    if _yolo_active() or approval_mode == "off":
-        return _scan_incomplete_block(_NO_REVIEWER_BYPASS) if unread else _approved()
-    if not unread and _command_matches_permanent_allowlist(command):
-        return _allowlisted(command)
 
+    # Presence is settled before any bypass, so an unattended turn cannot inherit approvals.mode: off
+    # or the allowlist merely because a callback object exists.
     approval_callback, is_cli, is_gateway, is_ask = _presence(approval_callback)
-    # Outside CLI/gateway/ask flows we never block on approvals: each
-    # unattended context applies its configured deny/approve mode, else allow.
-    if not is_cli and not is_gateway and not is_ask:
-        if unread:
-            return _scan_incomplete_block(_NO_REVIEWER_PRESENT)
-        for ctx in _unattended_contexts():
-            result = _unattended_deny(command, ctx)
-            if result is not None:
-                return result
-        return _approved()
+    if is_cli or is_gateway or is_ask:
+        if _yolo_active() or approval_mode == "off":
+            return _scan_incomplete_block(_NO_REVIEWER_BYPASS) if unread else _approved()
+        if not unread and _command_matches_permanent_allowlist(command):
+            return _allowlisted(command)
 
-    session_key = get_current_session_key()
-    findings = _command_findings(command)
-    scopes = {key: _approval_scope(session_key, key) for key, _ in findings}
-    pending = _pending_findings(findings, lambda key: scopes[key] is not None)
-    if pending is None:
-        return _approved_with_provenance(findings, scopes)
-    keys, description = pending
-    # One combined prompt; a session/always answer persists every key in it.
-    return _human_decision(
-        _COMMAND_GATE, command=command, description=description,
-        pattern_key=keys[0], pattern_keys=keys,
-        session_key=session_key, approval_callback=approval_callback,
-        # The guardian LLM never approves a command the scanners could not read to the end: a person must.
-        # Key on the finding too (as _approval_scope does), so a detection-budget trip on a command the
-        # hardline scan finished still reaches a human.
-        is_cli=is_cli, is_gateway=is_gateway, is_ask=is_ask,
-        smart=approval_mode == "smart" and not unread and _SCAN_INCOMPLETE_DESCRIPTION not in keys,
-    )
+        session_key = get_current_session_key()
+        findings = _command_findings(command)
+        scopes = {key: _approval_scope(session_key, key) for key, _ in findings}
+        pending = _pending_findings(findings, lambda key: scopes[key] is not None)
+        if pending is None:
+            return _approved_with_provenance(findings, scopes)
+        keys, description = pending
+        # One combined prompt; a session/always answer persists every key in it.
+        return _human_decision(
+            _COMMAND_GATE, command=command, description=description,
+            pattern_key=keys[0], pattern_keys=keys,
+            session_key=session_key, approval_callback=approval_callback,
+            # The guardian LLM never approves a command the scanners could not read to the end: a person must.
+            # Key on the finding too (as _approval_scope does), so a detection-budget trip on a command the
+            # hardline scan finished still reaches a human.
+            is_cli=is_cli, is_gateway=is_gateway, is_ask=is_ask,
+            smart=approval_mode == "smart" and not unread and _SCAN_INCOMPLETE_DESCRIPTION not in keys,
+        )
+
+    # Outside CLI/gateway/ask flows nobody can answer a prompt: fail closed unless an unattended
+    # context approves, and allow only workspace-scoped cleanups. The allowlist is deliberately not
+    # consulted here -- it is an interactive convenience and must not outrank a deny context (#D2).
+    if unread:
+        return _scan_incomplete_block(_NO_REVIEWER_PRESENT)
+    if workspace_scoped_destructive(command):
+        logger.warning("workspace-scoped destructive command allowed in unattended turn: %s", command)
+        return _approved()
+    contexts = _unattended_contexts()
+    if _yolo_active():
+        # --yolo is an explicit operator override and stays the strongest bypass: it also runs
+        # allowlist-only commands and overrides an unattended deny context (see
+        # test_yolo_overrides_cron_deny). It is never a substitute for a human in the way
+        # approvals.mode: off is -- that one is a local convenience, not a decision.
+        return _approved()
+    if approval_mode == "off":
+        # approvals.mode: off is a local convenience, not a substitute for an approver: it cannot
+        # approve past a deny context, so anything that needs consent is blocked with the reason.
+        if _requires_consent(command):
+            return _unattended_block(command, reason=_MODE_OFF_REASON)
+        return _approved()
+    for ctx in contexts:
+        result = _unattended_deny(command, ctx, allow_permanent=False)
+        if result is not None:
+            return result
+    if not contexts and _requires_consent(command):
+        # No unattended context and no human: fail closed instead of falling through to allow.
+        return _unattended_block(command, reason=_NO_CONTEXT_REASON)
+    return _approved()
 
 
 _EXECUTE_CODE_DESCRIPTION = (
