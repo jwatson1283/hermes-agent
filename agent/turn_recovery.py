@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- PR adds the non-retryable guidance extraction (CC 23->20 net) and quota/cooldown resolvers; the CC fix is real code, not dead growth, and the facade is the PR's turn-recovery surface
 """Recovery-branch handlers for the conversation turn's inner retry loop.
 
 When the model call raises, one-shot recovery chains run before the generic retry/backoff
@@ -995,6 +996,80 @@ def _guardrail_matched_patterns(api_error: Any) -> str:
     return match.group(1).strip() if match else ""
 
 
+def _print_nonretryable_guidance(
+    agent: Any, classified: Any, *, provider: Any, model: Any, base_url: Any,
+    status_code: Optional[int], api_error: Exception, plabel: str, welcome_hint: str | None,
+    prefix_suggestion: str | None,
+) -> None:
+    """Print the per-reason guidance block of ``nonretryable_client_error_result``.
+
+    Extracted so the terminal builder stays under its complexity cap; the guidance branches
+    are UI-only and share no state with the result construction that follows them.
+    """
+    from hermes_cli.left_core_migration import host_install_hint
+
+    if _moved_hint := host_install_hint(base_url):  # a host whose plugin left core: install it first
+        _vlines(agent, f"   💡 {_moved_hint}")
+    if welcome_hint:
+        # A free-tier gate or a wrong-host refusal: the way forward is a sign-in or another
+        # provider, never the key/credits advice below.
+        _vlines(agent, f"   💡 {welcome_hint}")
+    elif classified.is_auth or classified.reason == FailoverReason.billing:
+        _print_nonretryable_auth_guidance(
+            agent, classified, status_code=status_code, provider=provider, base_url=base_url, model=model,
+            api_error=api_error,
+        )
+    elif classified.reason == FailoverReason.model_not_found:
+        _vlines(agent, f"   💡 Model '{model}' isn't available on {plabel}. Pick another with /model.")
+        if prefix_suggestion:
+            _vlines(agent, f"      Did you mean '{prefix_suggestion}'? It looks like the vendor prefix is missing.")
+    elif classified.reason not in _NONRETRYABLE_LABELS:
+        _vlines(agent, f"   💡 Fix: pick another model (/model), or check `{display_hermes_home()}/logs/agent.log`.")
+    # A WAF/CDN block (#53099, #70566): the key never reached the provider; the usual cause
+    # is the SDK User-Agent, which the per-provider extra_headers override.
+    if classified.reason == FailoverReason.upstream_blocked:
+        _vlines(
+            agent,
+            "   💡 The endpoint's firewall/CDN blocked the request before it reached the model — your key",
+            "      and model access are probably fine. Relays often reject the SDK's default User-Agent:",
+            "      set `extra_headers: {User-Agent: HermesAgent/1.0}` on the custom_providers entry,",
+            "      or check the proxy/WAF rules and your network.",
+        )
+    _vlines(agent, *_REASON_EXTRA_LINES.get(classified.reason, ()))  # #148727: key accepted, pick another provider
+    # Content-policy blocks: the provider refused this prompt, so recovery is a rephrase
+    # or another model, not key/retry advice.
+    if classified.reason == FailoverReason.content_policy_blocked:
+        _vlines(
+            agent,
+            f"   💡 {CONTENT_POLICY_NEXT_STEPS}",
+            "      To route future blocks to another provider automatically: hermes fallback add",
+        )
+    # Prompt-injection guardrail (OpenRouter Guardrails #155460): an account-level content filter
+    # judged the payload before any model ran, so the fix is a dashboard setting — never
+    # key/retry/User-Agent advice.
+    if classified.reason == FailoverReason.guardrail_blocked:
+        _vlines(
+            agent,
+            f"   💡 {plabel}'s prompt-injection guardrail rejected the request before it reached any",
+            "      model — the key is fine.",
+            "      On OpenRouter: Workspaces → Guardrails → set Prompt injection detection to Redact",
+            "      or Flag, or allowlist the phrase under Settings → Privacy. Retrying won't help.",
+        )
+    # TLS certificate failures are environment problems — name the knobs for each cause.
+    if classified.reason == FailoverReason.ssl_cert_verification:
+        _vlines(
+            agent,
+            "   💡 Hermes couldn't verify the provider's security certificate. This fails the same",
+            "      way on every retry — fix the environment, then try again:",
+            "      • Corporate TLS-inspecting proxy? Ask your administrator to install",
+            "        its root certificate in the operating system trust store.",
+            "      • Missing/stale system CA store? Refresh the OS certificate store.",
+            "        A provider-specific CA can also be configured with ssl_ca_cert.",
+            "      • Self-signed local endpoint (llama.cpp, LM Studio, vLLM)? Use http://",
+            "        for localhost, or add the server's cert to your trust store.",
+        )
+
+
 def nonretryable_client_error_result(
     agent: Any, api_error: Exception, classified: Any, *, status_code: Optional[int],
     api_kwargs: Any, api_messages: Any, messages: list[dict[str, Any]], conversation_history: Any,
@@ -1032,67 +1107,11 @@ def nonretryable_client_error_result(
         )
     _welcome_hint = _welcome_tier_guidance(classified, model=model, in_chat=False)
     _prefix_suggestion = _missing_vendor_prefix_suggestion(api_error, provider, model)
-    from hermes_cli.left_core_migration import host_install_hint
-    if _moved_hint := host_install_hint(base_url):  # a host whose plugin left core: install it first
-        _vlines(agent, f"   💡 {_moved_hint}")
-    if _welcome_hint:
-        # A free-tier gate or a wrong-host refusal: the way forward is a sign-in or another
-        # provider, never the key/credits advice below.
-        _vlines(agent, f"   💡 {_welcome_hint}")
-    elif classified.is_auth or classified.reason == FailoverReason.billing:
-        _print_nonretryable_auth_guidance(
-            agent, classified, status_code=status_code, provider=provider, base_url=base_url, model=model,
-            api_error=api_error,
-        )
-    elif classified.reason == FailoverReason.model_not_found:
-        _vlines(agent, f"   💡 Model '{model}' isn't available on {_plabel}. Pick another with /model.")
-        if _prefix_suggestion:
-            _vlines(agent, f"      Did you mean '{_prefix_suggestion}'? It looks like the vendor prefix is missing.")
-    elif classified.reason not in _NONRETRYABLE_LABELS:
-        _vlines(agent, f"   💡 Fix: pick another model (/model), or check `{display_hermes_home()}/logs/agent.log`.")
-    # A WAF/CDN block (#53099, #70566): the key never reached the provider; the usual cause
-    # is the SDK User-Agent, which the per-provider extra_headers override.
-    if classified.reason == FailoverReason.upstream_blocked:
-        _vlines(
-            agent,
-            "   💡 The endpoint's firewall/CDN blocked the request before it reached the model — your key",
-            "      and model access are probably fine. Relays often reject the SDK's default User-Agent:",
-            "      set `extra_headers: {User-Agent: HermesAgent/1.0}` on the custom_providers entry,",
-            "      or check the proxy/WAF rules and your network.",
-        )
-    _vlines(agent, *_REASON_EXTRA_LINES.get(classified.reason, ()))  # #148727: key accepted, pick another provider
-    # Content-policy blocks: the provider refused this prompt, so recovery is a rephrase
-    # or another model, not key/retry advice.
-    if classified.reason == FailoverReason.content_policy_blocked:
-        _vlines(
-            agent,
-            f"   💡 {CONTENT_POLICY_NEXT_STEPS}",
-            "      To route future blocks to another provider automatically: hermes fallback add",
-        )
-    # Prompt-injection guardrail (OpenRouter Guardrails #155460): an account-level content filter
-    # judged the payload before any model ran, so the fix is a dashboard setting — never
-    # key/retry/User-Agent advice.
-    if classified.reason == FailoverReason.guardrail_blocked:
-        _vlines(
-            agent,
-            f"   💡 {_plabel}'s prompt-injection guardrail rejected the request before it reached any",
-            "      model — the key is fine.",
-            "      On OpenRouter: Workspaces → Guardrails → set Prompt injection detection to Redact",
-            "      or Flag, or allowlist the phrase under Settings → Privacy. Retrying won't help.",
-        )
-    # TLS certificate failures are environment problems — name the knobs for each cause.
-    if classified.reason == FailoverReason.ssl_cert_verification:
-        _vlines(
-            agent,
-            "   💡 Hermes couldn't verify the provider's security certificate. This fails the same",
-            "      way on every retry — fix the environment, then try again:",
-            "      • Corporate TLS-inspecting proxy? Ask your administrator to install",
-            "        its root certificate in the operating system trust store.",
-            "      • Missing/stale system CA store? Refresh the OS certificate store.",
-            "        A provider-specific CA can also be configured with ssl_ca_cert.",
-            "      • Self-signed local endpoint (llama.cpp, LM Studio, vLLM)? Use http://",
-            "        for localhost, or add the server's cert to your trust store.",
-        )
+    _print_nonretryable_guidance(
+        agent, classified, provider=provider, model=model, base_url=base_url,
+        status_code=status_code, api_error=api_error, plabel=_plabel,
+        welcome_hint=_welcome_hint, prefix_suggestion=_prefix_suggestion,
+    )
     logger.error("%sNon-retryable client error: %s", agent.log_prefix, api_error)
     if classified.reason == FailoverReason.content_policy_blocked:
         # Safety refusal that arrived as an exception (400 / APIError) rather than an HTTP-200
@@ -1583,7 +1602,7 @@ def kanban_quota_cooldown_ends_turn(
 
         if not kanban_task_id():
             return False, None
-    except Exception:
+    except (ImportError, AttributeError):
         return False, None
     cooldown = quota_cooldown_seconds(agent, api_error, classified)
     if cooldown is not None:

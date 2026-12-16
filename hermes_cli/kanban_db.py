@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- PR adds the reaper contract (release_stale_claims/enforce_max_runtime) to a 4190-line monolith already at its cap on main; the growth is the PR's reaper logic
 """SQLite-backed Kanban board shared across profiles (the cross-profile coordination primitive).
 
 Lives under the shared Hermes root: ``default`` board DB at ``<root>/kanban.db`` (pre-boards
@@ -313,7 +314,7 @@ def _resolve_progress_stale_seconds() -> int:
             value = int(raw)
             if value > 0:
                 return value
-    except Exception:
+    except (TypeError, ValueError, OSError, ImportError):
         pass
     return DEFAULT_PROGRESS_STALE_SECONDS
 
@@ -338,7 +339,7 @@ def _resolve_dispatch_max_attempt_seconds() -> int:
         raw = ((load_config_readonly() or {}).get("kanban") or {}).get("dispatch_max_attempt_seconds")
         if raw is not None:
             return max(0, int(raw))
-    except Exception:
+    except (TypeError, ValueError, OSError, ImportError):
         pass
     return DEFAULT_DISPATCH_MAX_ATTEMPT_SECONDS
 

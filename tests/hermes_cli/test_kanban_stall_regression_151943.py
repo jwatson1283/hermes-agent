@@ -352,8 +352,9 @@ class TestProgressBeacon:
         monkeypatch.setattr(
             session_kanban, "_PROGRESS_BEACON_INTERVAL_SECONDS", 0.05)
         session_kanban._TURNS_DONE.clear()
+        beacon = None
         try:
-            session_kanban._start_progress_beacon(
+            beacon = session_kanban._start_progress_beacon(
                 tmp_path / "kanban.db", tid, run_id, claim_lock)
             deadline = time.monotonic() + 10.0
             while time.monotonic() < deadline:
@@ -367,7 +368,8 @@ class TestProgressBeacon:
             assert len(seen) >= 2, "beacon thread never fired while main thread blocked"
         finally:
             session_kanban._TURNS_DONE.set()
-            time.sleep(0.2)
+            if beacon is not None:
+                beacon.join(timeout=2.0)
             session_kanban._TURNS_DONE.clear()
 
 

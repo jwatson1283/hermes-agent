@@ -288,7 +288,10 @@ def _start_progress_beacon(db, task_id, run_id, claim_lock):
                     else:
                         logging.getLogger(__name__).debug(
                             'kanban progress beacon for task %s failed', task_id, exc_info=True)
-    threading.Thread(target=beacon, name='kanban-progress-beacon', daemon=True).start()
+    from agent.memory_provider import spawn_context_thread
+    _thread = spawn_context_thread(beacon, name='kanban-progress-beacon')
+    _thread.start()
+    return _thread
 
 
 def run_worker_turns(agent, frame, history):

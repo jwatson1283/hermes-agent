@@ -43,7 +43,7 @@ def resolve_first_byte_timeout(agent) -> float:
         from agent.reasoning_timeouts import get_reasoning_stale_timeout_floor
 
         floor = get_reasoning_stale_timeout_floor(getattr(agent, "model", None)) or 0.0
-    except Exception:
+    except (ImportError, AttributeError):
         floor = 0.0
     return max(float(raw), float(floor))
 
@@ -310,8 +310,9 @@ class StreamingWaitMonitor:
 
             with contextlib.suppress(Exception):
                 _stale_explicit = bool(_stream_stale_timeout_is_explicit(self.agent))
-        except Exception:
-            pass
+        except (ImportError, AttributeError):
+            logger.debug(
+                "stream watchdog: stale-timeout probe unavailable", exc_info=True)
         if not _stale_explicit:
             _explicit_fn = getattr(self.agent, "_stale_timeout_is_explicit", None)
             if callable(_explicit_fn):

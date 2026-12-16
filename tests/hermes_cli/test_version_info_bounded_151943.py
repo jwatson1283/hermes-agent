@@ -153,9 +153,11 @@ class TestRunBounded:
         assert time.monotonic() - started < 6.0, "the deadline must not wait on the tree"
         pid = _wait_for_pid(pidfile)
         assert pid is not None, "the grandchild never started: the harness raced the timeout"
-        time.sleep(0.3)  # give a survivor time to write one more tick after the reap
         before = _size(tick)
-        time.sleep(0.6)
+        for _ in range(40):
+            if _size(tick) != before:
+                break
+            time.sleep(0.05)
         assert _size(tick) == before, "the grandchild is still running: its tick file keeps growing"
         assert not _pid_running(pid), f"grandchild pid {pid} survived the timeout"
 

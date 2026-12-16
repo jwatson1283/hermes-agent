@@ -103,7 +103,7 @@ def worker_log_evidence(task_id: str, board: Optional[str] = None) -> dict:
         except OSError:
             return {"path": str(log_path), "exists": False, "size_bytes": None}
         return {"path": str(log_path), "exists": True, "size_bytes": size}
-    except Exception:
+    except (ImportError, AttributeError, OSError, ValueError):
         return {"path": None, "exists": False, "size_bytes": None}
 
 

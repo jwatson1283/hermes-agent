@@ -88,13 +88,13 @@ class TestDispatchWallClockDefault:
     def test_wall_clock_zero_disables_default(self, kanban_home, monkeypatch):
         monkeypatch.setenv("HERMES_KANBAN_DISPATCH_MAX_ATTEMPT_SECONDS", "0")
         with kbc.connect() as conn:
-            tid = self._seed_aged_run(conn)
+            self._seed_aged_run(conn)
             assert kbd.enforce_max_runtime(conn, signal_fn=lambda *_: None) == []
 
     def test_recent_attempt_survives_default(self, kanban_home, monkeypatch):
         monkeypatch.setenv("HERMES_KANBAN_DISPATCH_MAX_ATTEMPT_SECONDS", "3600")
         with kbc.connect() as conn:
-            tid = self._seed_aged_run(conn, age_seconds=30)
+            self._seed_aged_run(conn, age_seconds=30)
             assert kbd.enforce_max_runtime(conn, signal_fn=lambda *_: None) == []
 
     def test_resolver_precedence(self, monkeypatch):
@@ -195,7 +195,6 @@ def test_reclaim_copies_quota_window_into_run_metadata(kanban_home, monkeypatch)
         tid = kb.create_task(conn, title="quota-reclaim", assignee="a", max_retries=5)
         claimed = kb.claim_task(conn, tid)
         run_id = claimed.current_run_id
-        host = kb._claimer_id().split(":", 1)[0]
         pid = 71000
         conn.execute("UPDATE tasks SET worker_pid=? WHERE id=?", (pid, tid))
         kb._append_event(conn, tid, "worker_result", {

@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- PR adds the dead-worker classification/reclaim cluster to a 2731-line facade already at its cap on main; the growth is the PR's reaper logic
 """Dispatcher: crash/stale/orphan detection, failure accounting and the respawn circuit breaker, memory-aware concurrency caps, the one-shot ``dispatch_once`` pass, worker spawning (``_default_spawn``), worker-log rotation and the long-lived ``run_daemon`` loop.
 
 Split out of ``hermes_cli.kanban_db``; origin-resident helpers are reached
@@ -8,6 +9,7 @@ late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import re
 import signal
@@ -1517,8 +1519,8 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                             dead.event_payload[_dst] = float(_val)
                     if _wr_payload.get("quota_exhausted"):
                         dead.event_payload["quota_exhausted"] = True
-                except Exception:
-                    pass
+                except (sqlite3.Error, TypeError, ValueError) as exc:
+                    logging.getLogger(__name__).debug("worker_result quota enrichment skipped: %s", exc)
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             dead.event_payload["retry_status"] = retry_status
             cur = conn.execute(

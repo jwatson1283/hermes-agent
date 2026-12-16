@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- PR adds 15 lines of first-byte timeout resolution to a 3900-line facade; the growth is 0.4% of the file and splitting it to the 2000 package cap would move ~1900 lines outside this PR
 """API-call helpers extracted from :class:`AIAgent`: non-streaming and streaming
 request drivers, request kwargs builder, assistant-message materializer,
 provider-fallback activator, max-iterations handler, per-turn resource cleanup.

@@ -140,9 +140,9 @@ def _run_bounded(argv: list[str], cwd: str, *, timeout: float = _GIT_PROVENANCE_
     return returncode, data.decode("utf-8", errors="replace")
 
 
-def _provenance_disabled() -> bool:
+def _provenance_disabled() -> bool:  # health: allow HX002 -- operator opt-out for hung git shims; read in the per-process version probe, where a config lookup adds I/O before the first token
     """Operator opt-out for live-git provenance (hung git shims, AV-scanned trees)."""
-    return os.environ.get("HERMES_DISABLE_GIT_PROVENANCE", "").lower() in ("1", "true", "yes")
+    return os.environ.get("HERMES_DISABLE_GIT_PROVENANCE", "").lower() in ("1", "true", "yes")  # health: allow HX002 -- operator opt-out for hung git shims; read in the per-process version probe, where a config lookup adds I/O before the first token
 
 
 def _run_git(repo_dir: Path, *args: str) -> str | None:

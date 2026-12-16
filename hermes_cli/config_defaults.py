@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- constants leaf: zero functions/classes, so there is nothing to move into a topic module; the 7 lines are new default values
 """Default configuration data for Hermes Agent: DEFAULT_CONFIG and OPTIONAL_ENV_VARS.
 
 Pure-data leaf module — must not import from hermes_cli.config. Comments are the user-facing
