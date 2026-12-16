@@ -92,7 +92,7 @@ def profiles(tmp_path, monkeypatch):
         return hermes_home_key(homes[which])
 
     yield enter
-    for toolset in ("mcp-x", "mcp-s"):
+    for toolset in ("mcp-x", "mcp-y", "mcp-s"):
         for tool_name in list(registry.get_tool_names_for_toolset(toolset)):
             for home in homes.values():
                 registry.deregister(tool_name, scope=hermes_home_key(home))
@@ -151,7 +151,7 @@ def _park_owner(profiles, srv):
     assert asyncio.run(srv._park("test")) is True
 
 
-def _revive_owner(profiles, srv, load_config, adopter_scopes):
+def _revive_owner(profiles, srv, load_config, adopter_scopes, fail_restore_for=()):
     """Drive the real revival path on the MCP loop: ``_serve_session`` with the two network
     handshakes stubbed.
 
@@ -164,6 +164,10 @@ def _revive_owner(profiles, srv, load_config, adopter_scopes):
     down here would let the teardown beat the deferred drain and make the test pass/fail on
     a race that does not exist in production. The record is then polled with a bounded
     deadline.
+
+    ``fail_restore_for`` names servers whose overlay restore must raise (M1: one bad server
+    must not abandon the adopter's remaining servers); the drain is expected to fall back
+    to ``register_mcp_servers`` for those.
     """
     import asyncio
 
@@ -190,10 +194,14 @@ def _revive_owner(profiles, srv, load_config, adopter_scopes):
     real_restore = handlers.restore_adopter_overlay_for_server
     real_spawn = memory_provider.spawn_context_thread
     restored: set[str] = set()
+    fail_restore_for = set(fail_restore_for)
 
     def _restore_spy(*args, **kwargs):
-        ok = real_restore(*args, **kwargs)
         # args: (key, name, server, adopter_scope)
+        name = kwargs.get("name", args[1] if len(args) > 1 else None)
+        if name in fail_restore_for:
+            raise RuntimeError(f"injected restore failure for {name!r}")
+        ok = real_restore(*args, **kwargs)
         scope = kwargs.get("adopter_scope", args[3] if len(args) > 3 else None)
         if ok and scope is not None:
             restored.add(scope)
@@ -242,6 +250,19 @@ def _tool_names_in(profiles, which):
 
     profiles(which)
     return registry.get_tool_names_for_toolset("mcp-x")
+
+
+def _tools_for(server_name):
+    """Tools registered in the CURRENT profile scope (call ``profiles(home)`` first)."""
+    from tools.registry import registry
+
+    return registry.get_tool_names_for_toolset(f"mcp-{server_name}")
+
+
+def _snapshot_for(tool_name, scope):
+    from tools.registry import registry
+
+    return registry.snapshot_registration(tool_name, scope=scope)
 
 
 def _snapshot(scope):
@@ -505,3 +526,104 @@ def test_revive_does_not_resurrect_tool_for_adopter_that_removed_the_server(prof
     # c: no tool visible in its scope, and no live overlay slot left behind.
     assert _tool_names_in(profiles, "c") == []
     assert _snapshot(scope_c) is None
+
+
+def test_revival_survives_one_failing_adopter_overlay_restore(profiles, caplog):
+    """M1 (#141223): an adopter with two adopted servers where one
+    ``restore_adopter_overlay_for_server`` raises must still restore the other server, and
+    the failing one must be settled by the ``register_mcp_servers`` fallback — the drain
+    record is only left empty once both are actually restored, never with the failing one
+    silently dropped.
+
+    x is parked for real (records b and strips x from every scope, owner included). y's adopter
+    overlay is dropped while its live shared connection and b's adoption stay intact — the
+    second pending entry. A parked server would also detach its session, which the fallback
+    needs in order to heal the overlay, so y is left live: same drained overlay state (tool
+    gone, adoption intact), just without the disconnect.
+    """
+    import logging
+
+    from tools.mcp import handlers as reg
+    from tools.mcp import manager as disc
+    from tools.mcp.connection import MCPServerTask
+    from tools.mcp.models import get_runtime_store
+    from tools.registry import registry
+
+    store = get_runtime_store()
+    cfg_x = _shared_cfg()
+    cfg_y = {**cfg_x, "url": "https://mcp.example/y"}
+
+    profiles("a")
+    srv_x = MCPServerTask("x")
+    srv_x._config = cfg_x
+    srv_x._tools = [_tool()]
+    srv_x.session = object()
+    srv_x._resolved_identity = reg._adopter_identity_digest("x", cfg_x)
+    disc._adopt_server("x", srv_x)
+    srv_x._registered_tool_names = reg._register_server_tools("x", srv_x, cfg_x)
+
+    srv_y = MCPServerTask("y")
+    srv_y._config = cfg_y
+    srv_y._tools = [_tool()]
+    srv_y.session = object()
+    srv_y._resolved_identity = reg._adopter_identity_digest("y", cfg_y)
+    disc._adopt_server("y", srv_y)
+    srv_y._registered_tool_names = reg._register_server_tools("y", srv_y, cfg_y)
+
+    scope_b = profiles("b")
+    assert reg.register_connected_into_current_scope({"x": cfg_x, "y": cfg_y}) == 2
+    assert _tools_for("x") == ["mcp__x__t"]
+    assert _tools_for("y") == ["mcp__y__t"]
+
+    # Park x for real: records b for x and strips x from every scope (owner included).
+    _park_owner(profiles, srv_x)
+    assert store.orphaned_adopters == {scope_b: {"x"}}, dict(store.orphaned_adopters)
+
+    # y's adopter overlay is dropped while its live shared connection and b's adoption stay
+    # intact — the second pending entry the drain must settle.
+    reg._deregister_mcp_tool_all_scopes(srv_y, "mcp__y__t")
+    profiles("a")
+    srv_y._registered_tool_names = reg._register_server_tools("y", srv_y, cfg_y)
+    with store.lock:
+        store.orphaned_adopters.setdefault(scope_b, set()).add("y")
+    assert store.orphaned_adopters == {scope_b: {"x", "y"}}, dict(
+        store.orphaned_adopters
+    )
+    # b still adopts both, but both overlays are gone.
+    profiles("b")
+    assert _tools_for("x") == []
+    assert _tools_for("y") == []
+
+    calls = []
+    real_register = disc.register_mcp_servers
+
+    def _register_spy(servers):
+        calls.append(dict(servers))
+        return real_register(servers)
+
+    with patch.object(disc, "register_mcp_servers", _register_spy):
+        profiles("a")
+        with caplog.at_level(logging.INFO):
+            _revive_owner(
+                profiles,
+                srv_x,
+                lambda: {"x": cfg_x, "y": cfg_y},
+                adopter_scopes={scope_b},
+                fail_restore_for={"y"},
+            )
+
+    # The record is empty only because BOTH servers are restored: the failing server was
+    # repaired by the fallback, not dropped when the record was cleared.
+    assert store.orphaned_adopters == {}, dict(store.orphaned_adopters)
+    # Check the adopter's scope, not the owner's: the drain repaired both overlays in b.
+    profiles("b")
+    # The other server was restored through the live shared connection (stripped by the park).
+    assert _tools_for("x") == ["mcp__x__t"]
+    assert _snapshot_for("mcp__x__t", scope_b) is not None
+    # The failing server was retried through the fallback with its config and restored.
+    assert any(set(servers) == {"y"} and servers["y"] == cfg_y for servers in calls), (
+        calls
+    )
+    assert _tools_for("y") == ["mcp__y__t"]
+    assert _snapshot_for("mcp__y__t", scope_b) is not None
+    assert srv_y._adopter_tool_names.get(scope_b) == {"mcp__y__t"}
