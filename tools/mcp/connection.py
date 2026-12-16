@@ -1075,6 +1075,11 @@ class MCPServerTask:
         self._in_connect_attempt = False
         self._reconnect_event.clear()
         self._ready.set()
+        # Profiles that ADOPTED this connection lost their tools when it parked; a revival
+        # re-publishes only the OWNER's (#141223). Drain AFTER ``_ready.set()``: the drain's
+        # ``restore_adopter_overlay_for_server`` gates on ``_server_is_ready`` and drops the
+        # record on False, so a drain before this line loses the adopter (measured 4/20).
+        _lifecycle._reregister_orphaned_adopters()
         self._ever_connected = True
         _models._reset_server_error(self.name)
         self._session_proven = False
@@ -1347,11 +1352,6 @@ class MCPServerTask:
             for key in owned:
                 if _store.servers.get(key) is self:
                     _store.connect_errors.pop(key, None)
-        # A revival re-publishes the OWNER's tools only; the profiles that had ADOPTED this
-        # connection lost theirs when it parked. Drain them so they return with this run
-        # (#141223). NOT under ``_store.lock``: the drain re-acquires it and may connect
-        # servers. On the MCP loop thread (this path) the drain defers to a context thread.
-        _lifecycle._reregister_orphaned_adopters()
 
 
 _OSV_MALWARE_CHECK_TIMEOUT_S = 5.0

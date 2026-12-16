@@ -550,7 +550,14 @@ def _restore_live_adopted_overlays(adopter_scope: str, servers: dict) -> dict:
         if server is None or getattr(server, "session", None) is None:
             remaining[name] = cfg
             continue
-        _registration.restore_adopter_overlay_for_server(key, name, server, adopter_scope)
+        try:
+            _registration.restore_adopter_overlay_for_server(key, name, server, adopter_scope)
+        except Exception:
+            # One bad server must not swallow this adopter's REMAINING servers: the pending
+            # record is already cleared, so nothing retries and the rest are lost silently.
+            logger.debug("MCP: adopter restore failed for %s/%s", adopter_scope, name, exc_info=True)
+            remaining[name] = cfg
+            continue
         with _store.lock:
             still_admitted = adopter_scope in _store.tool_scopes.get(key, ())
         if not still_admitted:
