@@ -304,7 +304,7 @@ if __name__ == "__main__":
     # continues on OpenSSL's default trust paths.
     try:
         import truststore
-    except ImportError as exc:
+    except Exception as exc:
         print(f"warning: truststore unavailable ({exc}); continuing with OpenSSL's "
               "default trust paths", file=sys.stderr)
     else:

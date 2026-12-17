@@ -12,9 +12,12 @@ every normal launch and worker — its guarded installer owns this, so there is 
 implementation of the degradation and one warning. A staged PM tree ships only
 ``pm/``, so the direct guarded call is the fallback there.
 
-``install()`` is total: it never raises. Missing package, a stripped or misbuilt
-API, a callable that rejects the call, and even a broken application tree all
-log a warning naming the underlying error and fall back to OpenSSL's defaults.
+``install()`` is total: it never raises. A missing or broken truststore, a
+stripped or misbuilt API, a callable that rejects the call, or a broken
+application tree all log a warning naming the underlying error and fall back
+to OpenSSL's defaults; the single quiet case is a staged runtime that ships
+pm/ without the application package at all, which stays at DEBUG because
+there is no application installer to blame.
 """
 
 from __future__ import annotations
@@ -27,27 +30,48 @@ logger = logging.getLogger(__name__)
 def install() -> bool:
     """Install the platform trust store. True when truststore is in force.
 
-    Never raises. On any failure — an import error, a truststore package that
-    fails while loading, a stripped/misbuilt API, a callable that rejects the
-    call, or an application installer that itself blows up — it logs a warning
-    with the underlying error and returns False; the caller continues on
-    OpenSSL's default trust paths, where certificate verification still runs —
-    only OS-only roots (a corporate MDM root, say) stop verifying.
+    Never raises. A missing or broken truststore, a stripped/misbuilt API, a
+    callable that rejects the call, or an application installer that itself
+    blows up all degrade: a warning names the underlying error and the direct
+    guarded install is tried, so the result reflects whether injection took
+    effect there — False only when the direct guard also finds no usable
+    truststore. The caller continues on OpenSSL's default trust paths, where
+    certificate verification still runs — only OS-only roots (a corporate MDM
+    root, say) stop verifying.
+
+    The one quiet case is a staged runtime that ships pm/ without the
+    application package at all: that absence is logged at DEBUG, because
+    there is no application installer to blame. A broken application tree —
+    an optional dependency missing at module scope, say — is logged at
+    WARNING, since it is a real fault.
     """
     try:
         from agent import ssl_verify as _ssl_verify
     except ImportError as exc:
-        # Staged runtime: only the pm tree is on the path, so there is no
-        # application installer to defer to. Expected — stay quiet.
-        logger.debug(
-            "application trust installer unavailable (%s); using the direct guard",
-            exc,
-        )
+        # A staged runtime ships only pm/: the application package itself is
+        # absent and there is no installer to defer to — expected, stay quiet.
+        # But a broken application tree also raises ImportError when an
+        # optional dependency is missing at module scope, for a *different*
+        # module; that is a real fault and must be loud, not silent.
+        if (
+            isinstance(exc, ModuleNotFoundError)
+            and getattr(exc, "name", None) == "agent"
+        ):
+            logger.debug(
+                "staged runtime without the application trust installer (%s); "
+                "using the direct guard",
+                exc,
+            )
+        else:
+            logger.warning(
+                "application trust installer is broken (%s); using the direct guard",
+                exc,
+            )
         return _install_directly()
     except Exception as exc:
-        # The application tree exists but is broken for an unrelated reason
-        # (bad import, missing optional dependency at module scope). A worker
-        # must not pay for it: fall back and say so loudly.
+        # The application tree exists but raises for a non-import reason (a
+        # broken extension, say). A worker must not pay for it: fall back and
+        # say so loudly.
         logger.warning(
             "application trust installer is broken (%s); using the direct guard",
             exc,

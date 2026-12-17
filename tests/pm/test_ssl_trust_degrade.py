@@ -225,12 +225,43 @@ def _broken_agent_prefix() -> str:
     )
 
 
+def _staged_agent_blocker() -> str:
+    """Block the top-level ``agent`` package the way a staged tree lacks it.
+
+    A staged PM tree ships only ``pm/``, so ``import agent`` fails with
+    ModuleNotFoundError(name='agent') — the one quiet case. Blocking via
+    sys.modules['agent'] = None instead would raise a plain ImportError and be
+    mistaken for a broken tree, so the simulation must match reality.
+    """
+    return (
+        "import sys\n"
+        "class _BlockAgent:\n"
+        "    def find_spec(self, name, path=None, target=None):\n"
+        "        if name == 'agent' or name.startswith('agent.'):\n"
+        "            raise ModuleNotFoundError(\"No module named 'agent'\", name='agent')\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, _BlockAgent())\n"
+    )
+
+
+def _fake_agent_module(tmp_path: Path, body: str) -> str:
+    """A fake ``agent.ssl_verify`` placed first on sys.path for the probe.
+
+    Used to model an application tree that imports but misbehaves at runtime,
+    or that blows up on an optional dependency at module scope.
+    """
+    root = tmp_path / "fake_agent"
+    (root / "agent").mkdir(parents=True)
+    (root / "agent" / "__init__.py").write_text("", encoding="utf-8")
+    (root / "agent" / "ssl_verify.py").write_text(body, encoding="utf-8")
+    return f"import sys; sys.path.insert(0, {str(root)!r})"
+
+
 def _run_install_probe(*, stub: Path | None, block_agent: bool = False,
                        prefix: str = "") -> subprocess.CompletedProcess[str]:
     header = ""
     if block_agent:
-        header = ("import sys\n"
-                  "sys.modules['agent'] = None  # a staged tree ships pm/ without the application\n")
+        header = _staged_agent_blocker()
     code = header + prefix + INSTALL_PROBE
     return subprocess.run(
         [sys.executable, "-B", "-c", code],
@@ -297,6 +328,53 @@ def test_install_falls_back_when_the_application_tier_is_broken(tmp_path):
     assert "install returned: True" in proc.stdout
     assert "ssl context patched: True" in proc.stdout
     assert "application trust installer is broken" in proc.stderr
+    assert "Traceback" not in proc.stderr
+
+
+def test_install_falls_back_when_the_app_tier_raises_at_runtime(tmp_path):
+    """The app tree imports fine but its installer blows up when called:
+    warn, fall back to the direct guard, still inject."""
+    prefix = _fake_agent_module(
+        tmp_path,
+        "def install_truststore():\n"
+        "    raise RuntimeError('app tier blew up at runtime')\n",
+    )
+    proc = _run_install_probe(stub=_stub(tmp_path, inject=True), prefix=prefix)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "install returned: True" in proc.stdout
+    assert "ssl context patched: True" in proc.stdout
+    assert "application trust installer failed" in proc.stderr
+    assert "trying the direct guarded install" in proc.stderr
+    assert "Traceback" not in proc.stderr
+
+
+def test_install_survives_both_tiers_broken(tmp_path):
+    """App tier broken AND direct truststore broken: still total, still False."""
+    proc = _run_install_probe(stub=_stub(tmp_path, broken_import=True),
+                              prefix=_broken_agent_prefix())
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "install returned: False" in proc.stdout
+    assert "ssl context patched: False" in proc.stdout
+    assert "application trust installer is broken" in proc.stderr
+    assert "truststore unavailable or unusable" in proc.stderr
+    assert "Traceback" not in proc.stderr
+
+
+def test_install_warns_when_the_app_tree_is_missing_an_optional_dependency(tmp_path):
+    """A broken app tree (optional dependency missing at module scope) must
+    warn loudly, not stay quiet like the staged case — otherwise a real fault
+    is invisible."""
+    prefix = _fake_agent_module(
+        tmp_path,
+        "import definitely_missing_optional_dep\n"
+        "def install_truststore():\n"
+        "    return True\n",
+    )
+    proc = _run_install_probe(stub=_stub(tmp_path, inject=True), prefix=prefix)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "install returned: True" in proc.stdout
+    assert "application trust installer is broken" in proc.stderr
+    assert "definitely_missing_optional_dep" in proc.stderr
     assert "Traceback" not in proc.stderr
 
 

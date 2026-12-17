@@ -11,6 +11,8 @@ from types import SimpleNamespace
 
 import pytest
 
+REPO = Path(__file__).resolve().parents[2]
+
 
 def test_bootstrap_environment_isolates_owned_paths_without_mutating_caller(tmp_path):
     toolchain = importlib.import_module("scripts.bundles.desktop_toolchain")
@@ -119,6 +121,40 @@ def test_windows_uv_cache_is_a_short_junction_into_the_transported_cache(tmp_pat
     short_alias(second, link)  # Re-preparing re-points the alias; cached bytes stay put.
     assert link.resolve() == second.resolve()
     assert (first / "wheel").read_text(encoding="utf-8") == "kept"
+
+
+@pytest.mark.platforms("linux", "macos", "windows")
+def test_bundle_build_survives_a_truststore_that_raises_at_import(tmp_path):
+    """A misbuilt truststore that raises a non-ImportError while loading must
+    not abort the bundle build: it warns and continues on OpenSSL defaults.
+
+    The __main__ block imports truststore before runpy-ing the target; a
+    truncated wheel or broken extension can raise anything at import time, not
+    just ImportError. Before the fix this crashed the build with a traceback.
+    """
+    stub = tmp_path / "stub"
+    package = stub / "truststore"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text(
+        "raise RuntimeError('broken build: not importable at all')\n", encoding="utf-8"
+    )
+    target = tmp_path / "target.py"
+    target.write_text("print('TARGET RAN')\n", encoding="utf-8")
+    env = {**os.environ, "PYTHONPATH": str(stub)}
+    proc = subprocess.run(
+        [sys.executable, "-B", str(REPO / "scripts/bundles/desktop_toolchain.py"), str(target)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+        env=env,
+        cwd=REPO,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "TARGET RAN" in proc.stdout
+    assert "warning: truststore unavailable" in proc.stderr
+    assert "broken build: not importable at all" in proc.stderr
+    assert "Traceback" not in proc.stderr
 
 
 @pytest.mark.parametrize("exit_code", [0, 7])
