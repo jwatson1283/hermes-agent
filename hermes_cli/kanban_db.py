@@ -25,6 +25,7 @@ import subprocess
 import sys
 import logging
 import time
+from collections.abc import Mapping
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from pathlib import Path
@@ -300,16 +301,36 @@ DEFAULT_PROGRESS_STALE_SECONDS = 600
 PROGRESS_BEACON_NOTE = "progress_beacon"
 
 
+def _config_section(config: Any, key: str) -> Optional[Mapping[str, Any]]:
+    """Return ``config[key]`` when both the config and that section are mappings.
+
+    ``None`` otherwise, including when YAML parsed the section into a scalar/list
+    (``kanban: "corrupt"`` or ``kanban: 7``). Indexing a non-mapping section with
+    ``.get`` raises ``AttributeError`` and would crash the reclaim sweep mid-phase,
+    so callers get ``None`` and fall back to their default rather than failing
+    closed on a config shape that cannot be interpreted at all (#151943 regression).
+    """
+    if not isinstance(config, Mapping):
+        return None
+    section = config.get(key)
+    return section if isinstance(section, Mapping) else None
+
+
 def _resolve_progress_stale_seconds() -> int:
     """``HERMES_KANBAN_PROGRESS_STALE_SECONDS`` env > ``kanban.progress_stale_seconds``
-    config > :data:`DEFAULT_PROGRESS_STALE_SECONDS`."""
+    config > :data:`DEFAULT_PROGRESS_STALE_SECONDS`.
+
+    A non-mapping ``kanban`` section is treated as absent: the config is
+    unusable, so the default window applies instead of raising.
+    """
     env = _env_int("HERMES_KANBAN_PROGRESS_STALE_SECONDS", 0, minimum=0)
     if env:
         return env
     try:
         from hermes_cli.config import load_config_readonly
 
-        raw = ((load_config_readonly() or {}).get("kanban") or {}).get("progress_stale_seconds")
+        section = _config_section(load_config_readonly(), "kanban")
+        raw = section.get("progress_stale_seconds") if section is not None else None
         if raw is not None:
             value = int(raw)
             if value > 0:
@@ -329,14 +350,19 @@ DEFAULT_DISPATCH_MAX_ATTEMPT_SECONDS = 3600
 def _resolve_dispatch_max_attempt_seconds() -> int:
     """``HERMES_KANBAN_DISPATCH_MAX_ATTEMPT_SECONDS`` env >
     ``kanban.dispatch_max_attempt_seconds`` config >
-    :data:`DEFAULT_DISPATCH_MAX_ATTEMPT_SECONDS`. An explicit 0 disables the default."""
+    :data:`DEFAULT_DISPATCH_MAX_ATTEMPT_SECONDS`. An explicit 0 disables the default.
+
+    A non-mapping ``kanban`` section is treated as absent: the config is
+    unusable, so the default wall clock applies instead of raising.
+    """
     env = _env_int("HERMES_KANBAN_DISPATCH_MAX_ATTEMPT_SECONDS", -1, minimum=0)
     if env >= 0:
         return env
     try:
         from hermes_cli.config import load_config_readonly
 
-        raw = ((load_config_readonly() or {}).get("kanban") or {}).get("dispatch_max_attempt_seconds")
+        section = _config_section(load_config_readonly(), "kanban")
+        raw = section.get("dispatch_max_attempt_seconds") if section is not None else None
         if raw is not None:
             return max(0, int(raw))
     except (TypeError, ValueError, OSError, ImportError):
