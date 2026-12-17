@@ -202,6 +202,47 @@ def test_non_mapping_kanban_section_skips_all_cards(
     assert any("cannot be resolved" in r.getMessage() for r in caplog.records)
 
 
+@pytest.mark.parametrize("section", [
+    'kanban: "corrupt"\n',
+    "kanban: [1, 2]\n",
+    "kanban: 7\n",
+], ids=["scalar_string", "list", "int"])
+@pytest.mark.parametrize("resolver, default", [
+    (kb._resolve_progress_stale_seconds, kb.DEFAULT_PROGRESS_STALE_SECONDS),
+    (kb._resolve_dispatch_max_attempt_seconds, kb.DEFAULT_DISPATCH_MAX_ATTEMPT_SECONDS),
+], ids=["progress_stale", "dispatch_max_attempt"])
+def test_non_mapping_kanban_section_falls_back_to_default(
+    kanban_home, monkeypatch, resolver, default, section,
+):
+    """Each reclaim-path config reader must treat a non-mapping ``kanban``
+    section as unusable and return its default instead of raising
+    ``AttributeError: 'int' object has no attribute 'get'`` (#151943 regression
+    from the narrowed exception tuple in the two resolvers)."""
+    monkeypatch.delenv("HERMES_KANBAN_PROGRESS_STALE_SECONDS", raising=False)
+    monkeypatch.delenv("HERMES_KANBAN_DISPATCH_MAX_ATTEMPT_SECONDS", raising=False)
+    (kanban_home / "config.yaml").write_text(section, encoding="utf-8")
+    assert resolver() == default
+
+
+@pytest.mark.parametrize("resolver, expected", [
+    (kb._resolve_progress_stale_seconds, 123),
+    (kb._resolve_dispatch_max_attempt_seconds, 45),
+], ids=["progress_stale", "dispatch_max_attempt"])
+def test_mapping_kanban_section_still_overrides_default(
+    kanban_home, monkeypatch, resolver, expected,
+):
+    """The non-mapping guard must not swallow a valid mapping section."""
+    monkeypatch.delenv("HERMES_KANBAN_PROGRESS_STALE_SECONDS", raising=False)
+    monkeypatch.delenv("HERMES_KANBAN_DISPATCH_MAX_ATTEMPT_SECONDS", raising=False)
+    (kanban_home / "config.yaml").write_text(
+        "kanban:\n"
+        "  progress_stale_seconds: 123\n"
+        "  dispatch_max_attempt_seconds: 45\n",
+        encoding="utf-8",
+    )
+    assert resolver() == expected
+
+
 @pytest.mark.parametrize("config, expected", [
     ("", "any"),
     ("kanban:\n  dispatch_profiles: [researcher, sage]\n", "researcher, sage"),
