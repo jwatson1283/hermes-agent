@@ -19,7 +19,11 @@ from agent.prompt_cache_lifecycle import start_prompt_cache_warming
 from agent.turn_api_call import stop_thinking_spinner
 from agent.turn_failure_copy import invalid_response_failure_reason, provider_label_for, site_copy, stamp_failure
 from agent.turn_retry_state import RouteAttemptTally
-from agent.turn_truncation import handle_content_policy_refusal, recover_from_truncation
+from agent.turn_truncation import (
+    handle_content_policy_refusal,
+    normalize_response_for_agent,
+    recover_from_truncation,
+)
 from agent.turn_usage import record_response_usage
 
 logger = logging.getLogger("agent.conversation_loop")
@@ -185,6 +189,27 @@ def check_api_response(
         return _verdict("break")
 
     if finish_reason == "length":
+        # A length-cut reply still completed an HTTP 200, and nothing else closes it:
+        # normalize_model_response — the only post_api_request firing site in agent/ —
+        # is never reached because recover_from_truncation always returns below.
+        # Fire the close hook here with the same assistant_message the normal path
+        # would hand it, and close the Relay logical call, so the truncated attempt
+        # reports and its span doesn't leak. Exactly-once is structural: this branch
+        # always returns, so the response can never reach normalize_model_response.
+        # An outer-loop continuation is a new api_request_id and reports separately;
+        # an in-loop truncated-tool retry reuses the id (as pre_api_request does)
+        # and reports its own attempt.
+        from agent.turn_response_intake import _fire_post_api_request_hook
+        _truncated_message = normalize_response_for_agent(agent, response)
+        _fire_post_api_request_hook(
+            agent, response, _truncated_message, finish_reason,
+            api_messages=api_messages, api_call_count=api_call_count,
+            api_duration=api_duration, api_start_time=api_start_time,
+            api_request_id=api_request_id, effective_task_id=effective_task_id,
+            turn_id=turn_id,
+        )
+        from agent import relay_llm
+        relay_llm.complete_logical_call(api_request_id, outcome="success")
         _tv = recover_from_truncation(
             agent, response, finish_reason, _retry, messages=messages,
             conversation_history=conversation_history, api_kwargs=api_kwargs,
