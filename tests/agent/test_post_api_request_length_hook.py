@@ -108,19 +108,22 @@ def _run_with_hooks(agent, responses, *, stream: bool = False):
         result = agent.run_conversation("please do the thing")
 
     def _summarize(name):
-        return [
-            {
+        posts = []
+        for n, kw in records:
+            if n != name:
+                continue
+            message = kw.get("assistant_message")
+            posts.append({
                 "api_request_id": kw.get("api_request_id"),
                 "finish_reason": kw.get("finish_reason"),
+                "assistant_content": getattr(message, "content", None),
                 "assistant_content_chars": kw.get("assistant_content_chars"),
                 "assistant_tool_call_count": kw.get("assistant_tool_call_count"),
                 "output_tokens": (kw.get("usage") or {}).get("output_tokens"),
                 "api_call_count": kw.get("api_call_count"),
                 "retry_count": kw.get("retry_count"),
-            }
-            for n, kw in records
-            if n == name
-        ]
+            })
+        return posts
 
     return {
         "posts": _summarize("post_api_request"),
@@ -225,6 +228,36 @@ class TestPostApiRequestOnLengthCutoff:
         assert final["assistant_tool_call_count"] == 0
         assert run["relay"] == ["success", "success"]
         assert run["result"]["final_response"] == "recovered"
+
+    def test_length_and_stop_posts_share_coerced_content_prep(self, agent):
+        """The length branch prepares the message exactly like the normal path.
+
+        #150324 review note: the length branch previously bypassed
+        ``_coerce_content_text``/``splice_provider_projection``, so llama-server
+        list content was posted as a list with a part count. Both attempts below
+        carry the same list content; their posts must match.
+        """
+        content = [
+            {"type": "text", "text": "part one"},
+            {"type": "text", "text": "part two"},
+        ]
+        run = _run_with_hooks(
+            agent,
+            [
+                _mock_response(content=content, finish_reason="length", usage=_usage()),
+                _mock_response(content=content, finish_reason="stop", usage=_usage()),
+            ],
+        )
+
+        length_post, stop_post = run["posts"]
+        expected_chars = len("part one\npart two")
+        assert length_post["assistant_content_chars"] == expected_chars
+        assert stop_post["assistant_content_chars"] == expected_chars
+        # A raw list would post the part count (2), not the flattened character count.
+        assert length_post["assistant_content_chars"] != len(content)
+        assert isinstance(length_post["assistant_content"], str)
+        assert length_post["assistant_content"] == stop_post["assistant_content"]
+        assert length_post["assistant_content"] == "part one\npart two"
 
     def test_repeated_length_cutoffs_each_post_once(self, agent):
         """Two cut-offs before the final stop: one post per attempt, distinct ids."""

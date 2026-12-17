@@ -21,7 +21,6 @@ from agent.turn_failure_copy import invalid_response_failure_reason, provider_la
 from agent.turn_retry_state import RouteAttemptTally
 from agent.turn_truncation import (
     handle_content_policy_refusal,
-    normalize_response_for_agent,
     recover_from_truncation,
 )
 from agent.turn_usage import record_response_usage
@@ -199,8 +198,14 @@ def check_api_response(
         # An outer-loop continuation is a new api_request_id and reports separately;
         # an in-loop truncated-tool retry reuses the id (as pre_api_request does)
         # and reports its own attempt.
-        from agent.turn_response_intake import _fire_post_api_request_hook
-        _truncated_message = normalize_response_for_agent(agent, response)
+        from agent.turn_response_intake import (
+            _fire_post_api_request_hook,
+            _prepare_api_request_message,
+        )
+        # Same preparation as the normal path: coerced string content and spliced
+        # provider-agent projections, so the post matches what a completed attempt
+        # would have carried (llama-server list content was previously posted raw).
+        _truncated_message = _prepare_api_request_message(agent, response, api_messages)
         _fire_post_api_request_hook(
             agent, response, _truncated_message, finish_reason,
             api_messages=api_messages, api_call_count=api_call_count,

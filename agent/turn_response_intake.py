@@ -167,6 +167,27 @@ def _relay_thinking(agent: Any, content: str, assistant_message: Any = None) -> 
         pass
 
 
+def _prepare_api_request_message(agent: Any, response: Any, messages: Any) -> Any:
+    """Normalize ``response`` into the assistant message the post hook and callers see.
+
+    Shared by the normal intake path and the ``finish_reason="length"`` branch of
+    ``check_api_response`` so a truncated attempt reports exactly what a completed
+    attempt would have reported -- coerced string content and spliced provider-agent
+    projections included (#150324).
+    """
+    assistant_message = normalize_response_for_agent(agent, response)
+    # A request-local recovery hint has now been consumed. Clear it before any
+    # response guard can continue; another empty response may queue a fresh hint.
+    agent._empty_response_retry_hint = None
+    if assistant_message.content is not None and not isinstance(assistant_message.content, str):
+        assistant_message.content = _coerce_content_text(assistant_message.content)
+
+    # Agent-as-provider projection: splice the provider-agent's own tool work in as
+    # call/result rows before this turn's assistant message; no-op for ordinary providers.
+    splice_provider_projection(agent, response, messages)
+    return assistant_message
+
+
 def normalize_model_response(
     agent: Any, *, response: Any, messages: Any, api_messages: Any, conversation_history: Any,
     api_call_count: Any, api_duration: Any, api_start_time: Any, api_request_id: Any,
@@ -174,10 +195,7 @@ def normalize_model_response(
 ) -> ResponseIntakeVerdict:
     """Normalize ``response`` into ``assistant_message`` (str content, never dict/list) and run
     the post-response hooks and continuation guards, in the original order."""
-    assistant_message = normalize_response_for_agent(agent, response)
-    # A request-local recovery hint has now been consumed. Clear it before any
-    # response guard can continue; another empty response may queue a fresh hint.
-    agent._empty_response_retry_hint = None
+    assistant_message = _prepare_api_request_message(agent, response, messages)
     finish_reason = assistant_message.finish_reason
 
     def _verdict(action: str, result: Optional[dict[str, Any]] = None) -> ResponseIntakeVerdict:
@@ -185,13 +203,6 @@ def normalize_model_response(
             action=action, assistant_message=assistant_message, finish_reason=finish_reason,
             result=result, active_system_prompt=active_system_prompt,
         )
-
-    if assistant_message.content is not None and not isinstance(assistant_message.content, str):
-        assistant_message.content = _coerce_content_text(assistant_message.content)
-
-    # Agent-as-provider projection: splice the provider-agent's own tool work in as
-    # call/result rows before this turn's assistant message; no-op for ordinary providers.
-    splice_provider_projection(agent, response, messages)
 
     _fire_post_api_request_hook(
         agent, response, assistant_message, finish_reason, api_messages=api_messages,

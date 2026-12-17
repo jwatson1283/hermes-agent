@@ -535,6 +535,12 @@ def recover_from_truncation(
         )
 
     _trunc_msg = normalize_response_for_agent(agent, response)
+    if _trunc_msg is not None and _trunc_msg.content is not None and not isinstance(_trunc_msg.content, str):
+        # Same coercion the normal intake path applies before the post hook: list/dict
+        # content (llama-server) must not reach _abort_reason's regex or the continuation
+        # builder. Without it a length-cut list content crashes recovery (#150324).
+        from agent.turn_response_intake import _coerce_content_text
+        _trunc_msg.content = _coerce_content_text(_trunc_msg.content)
     _trunc_content = getattr(_trunc_msg, "content", None) if _trunc_msg else None
     _trunc_has_tool_calls = bool(getattr(_trunc_msg, "tool_calls", None)) if _trunc_msg else False
 
