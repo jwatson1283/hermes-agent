@@ -29,7 +29,7 @@ adapter state — so it is trivially unit-testable.
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 # Slack Block Kit hard limits (https://docs.slack.dev/reference/block-kit/blocks)
 MAX_BLOCKS = 50
@@ -72,7 +72,14 @@ def _indent_level(spaces: str) -> int:
 # Inline markdown → rich_text elements
 # ----------------------------------------------------------------------------
 
-# Order matters: code first (opaque), then links, then emphasis.
+# Inline spans that must not be split by the emphasis pass. Code, links and
+# mentions are opaque: their inner text is never parsed for emphasis, matching
+# how a link label is treated today. They are replaced by sentinels that carry
+# no markdown delimiters, so the emphasis walk can span across them.
+_SENTINEL_RE_TEMPLATE = r"\x00{letter}(\d+)\x00"
+
+# Shield order matters: links before code, because a link label is a
+# single plain string and must not be split by the code pass.
 _INLINE_CODE_RE = re.compile(r"`([^`]+)`")
 _LINK_RE = re.compile(r"(?<!!)\[([^\]]+)\]\(([^()\s]+(?:\([^()]*\)[^()\s]*)*)\)")
 # Slack mrkdwn autolink: <scheme:target> or <scheme:target|label>.
@@ -87,9 +94,14 @@ _SLACK_LINK_RE = re.compile(
 _SLACK_MENTION_RE = re.compile(
     r"<(@[A-Z0-9]+|#[A-Z0-9]+|!subteam\^[A-Z0-9]+|!(?:here|channel|everyone))(?:\|[^>]*)?>"
 )
-_BOLD_RE = re.compile(r"(?:\*\*|__)(.+?)(?:\*\*|__)")
-_ITALIC_RE = re.compile(r"(?<![\*_])(?:\*|_)(?![\*_\s])(.+?)(?<![\*_\s])(?:\*|_)(?![\*_])")
-_STRIKE_RE = re.compile(r"~~(.+?)~~")
+# Bold and italic must pair their delimiters: opening with `**` and closing
+# with a single `*` (or `*` with `_`) truncates the span at the inner marker,
+# which leaks the rest of the line as literal text and drops the inner style.
+_BOLD_RE = re.compile(r"(?P<delim>\*\*|__)(?P<body>.+?)(?P=delim)")
+_ITALIC_RE = re.compile(
+    r"(?<![\*_])(?P<delim>\*\*|__|\*|_)(?![\*_\s])(?P<body>.+?)(?<![\*_\s])(?P=delim)(?![*_])"
+)
+_STRIKE_RE = re.compile(r"(?P<delim>~~)(?P<body>.+?)(?P=delim)")
 
 
 def _mention_element(body: str) -> Optional[dict[str, Any]]:
@@ -109,10 +121,82 @@ def _mention_element(body: str) -> Optional[dict[str, Any]]:
     return None
 
 
+def _link_element(url: str, text: str) -> dict[str, Any]:
+    return {"type": "link", "url": url, "text": text}
+
+
+def _plain_label(label: str) -> str:
+    """Flatten inline code inside a link label to its text.
+
+    A link element carries one plain string, so a code span in the label cannot
+    become a child element. Flattening it keeps the link instead of splitting it
+    apart (the old code-first split turned `[`code`](url)` into a code element
+    plus a dangling `](url)`).
+    """
+    return _INLINE_CODE_RE.sub(r"\1", label)
+
+
+def _shield_inline_spans(text: str) -> tuple[str, list[dict[str, Any]], re.Pattern[str]]:
+    """Replace opaque inline spans with sentinel placeholders.
+
+    Returns the shielded text, the elements the sentinels stand for (in order),
+    and the pattern that recognises those sentinels. A sentinel letter is chosen
+    that does not already appear as a sentinel in ``text`` (NULs do not reach
+    Slack, so this is unreachable in practice but keeps the placeholder
+    unambiguous if a caller feeds it raw NULs).
+    """
+    slots: list[dict[str, Any]] = []
+
+    letter = next(
+        (c for c in "STUVWXYZ" if not re.search(rf"\x00{c}\d+\x00", text)),
+        "S",
+    )
+    sentinel_re = re.compile(_SENTINEL_RE_TEMPLATE.format(letter=letter))
+
+    def shield(
+        pattern: re.Pattern[str],
+        make: Callable[[re.Match[str]], dict[str, Any]],
+    ) -> str:
+        out: list[str] = []
+        pos = 0
+        for m in pattern.finditer(text):
+            out.append(text[pos : m.start()])
+            out.append(f"\x00{letter}{len(slots)}\x00")
+            slots.append(make(m))
+            pos = m.end()
+        out.append(text[pos:])
+        return "".join(out)
+
+    # Links first: a link is one element whose label is plain text, so a code
+    # span inside it must not split the link. Mentions last: their token is
+    # opaque too, and a mention label (`<#C1|dev_ops_alerts>`) must not be
+    # split by the italic pass.
+    text = shield(_LINK_RE, lambda m: _link_element(m.group(2), _plain_label(m.group(1))))
+    text = shield(
+        _SLACK_LINK_RE,
+        lambda m: _link_element(m.group(1), _plain_label(m.group(2) or m.group(1))),
+    )
+    text = shield(_INLINE_CODE_RE, lambda m: {"type": "text", "text": m.group(1), "code": True})
+    text = shield(
+        _SLACK_MENTION_RE,
+        lambda m: _mention_element(m.group(1)) or {"type": "text", "text": m.group(0)},
+    )
+    return text, slots, sentinel_re
+
+
 def _inline_elements(text: str) -> list[dict[str, Any]]:
     """Parse a run of inline markdown into rich_text section child elements.
     Produces ``text`` elements (optionally styled bold/italic/strike/code) and ``link`` elements.
-    Unmatched markup is emitted verbatim as plain text, so this never loses characters."""
+    Unmatched markup is emitted verbatim as plain text, so this never loses characters.
+
+    Emphasis runs over the whole line with opaque spans shielded, so a style span
+    that opens before and closes after a code span or link keeps its style
+    (``**bold `code` tail**`` -> bold text, bold+code element, bold text) rather
+    than leaking the markers as literal text. Slack flattens nesting into
+    per-element styles, so each shielded span is re-emitted at the leaf with the
+    enclosing style plus its own.
+    """
+    shielded, slots, sentinel_re = _shield_inline_spans(text)
     elements: list[dict[str, Any]] = []
 
     def emit_text(s: str, style: Optional[dict[str, bool]] = None) -> None:
@@ -123,71 +207,51 @@ def _inline_elements(text: str) -> list[dict[str, Any]]:
             el["style"] = style
         elements.append(el)
 
-    # Tokenize by the highest-priority markers first using a single scan.
-    # We recursively split on code, then links, then emphasis to keep spans
-    # from overlapping incorrectly.
-    def walk(s: str, style: dict[str, bool]) -> None:
-        pos = 0
-        # inline code is opaque — no nested styling
-        for m in _INLINE_CODE_RE.finditer(s):
-            _walk_links(s[pos : m.start()], style)
-            emit_text(m.group(1), {**style, "code": True})
-            pos = m.end()
-        _walk_links(s[pos:], style)
-    def _emit_link(url: str, text: str, style: dict[str, bool]) -> None:
-        link_el: dict[str, Any] = {"type": "link", "url": url, "text": text}
-        if style:
-            link_el["style"] = dict(style)
-        elements.append(link_el)
+    def emit_slot(idx: int, style: dict[str, bool]) -> None:
+        elem = slots[idx]
+        if elem.get("type") == "text":  # inline code: opaque, but styled
+            emit_text(elem["text"], {**style, "code": True})
+        elif elem.get("type") == "link":
+            link = dict(elem)
+            if style:
+                link["style"] = dict(style)
+            elements.append(link)
+        else:  # mention: Slack rejects a styled mention element
+            elements.append(dict(elem))
 
-    def _walk_links(s: str, style: dict[str, bool]) -> None:
+    def leaf(s: str, style: dict[str, bool]) -> None:
         pos = 0
-        for m in _LINK_RE.finditer(s):
-            _walk_slack_links(s[pos : m.start()], style)
-            _emit_link(m.group(2), m.group(1), style)
+        for m in sentinel_re.finditer(s):
+            emit_text(s[pos : m.start()], style or None)
+            emit_slot(int(m.group(1)), style)
             pos = m.end()
-        _walk_slack_links(s[pos:], style)
+        emit_text(s[pos:], style or None)
 
-    def _walk_slack_links(s: str, style: dict[str, bool]) -> None:
-        # rich_text does not interpret mrkdwn. Agents often emit <url|label>
-        # (works in section/mrkdwn; was literal in lists/quotes/table cells).
-        # Mention labels are dropped from the element anyway; strip them first
-        # so a label like |dev_ops_alerts is not split by the italic regex.
-        s = _SLACK_MENTION_RE.sub(lambda m: f"<{m.group(1)}>", s)
-        pos = 0
-        for m in _SLACK_LINK_RE.finditer(s):
-            _walk_emphasis(s[pos : m.start()], style)
-            url = m.group(1)
-            _emit_link(url, m.group(2) or url, style)
-            pos = m.end()
-        _walk_emphasis(s[pos:], style)
-    def _walk_emphasis(s: str, style: dict[str, bool]) -> None:
-        if not s:
-            return
-        # Try bold, then strike, then italic, recursing into the inner span.
-        for rx, key in ((_BOLD_RE, "bold"), (_STRIKE_RE, "strike"), (_ITALIC_RE, "italic")):
+    def emphasis(s: str, style: dict[str, bool]) -> None:
+        # Outermost span wins: earliest start. Ties go to the higher-priority
+        # delimiter (bold, then strike, then italic) — italic also matches a
+        # leading `**`, so "longest wins" would steal a bold span that starts
+        # with the same two characters.
+        best: Optional[tuple[re.Match[str], str, int]] = None
+        for rank, (rx, key) in enumerate(
+            ((_BOLD_RE, "bold"), (_STRIKE_RE, "strike"), (_ITALIC_RE, "italic"))
+        ):
             m = rx.search(s)
-            if m:
-                _walk_emphasis(s[: m.start()], style)
-                inner_style = dict(style)
-                inner_style[key] = True
-                _walk_emphasis(m.group(1), inner_style)
-                _walk_emphasis(s[m.end() :], style)
-                return
-        # Base case: split on mention tokens at the leaf so emphasis spans
-        # wrapping a mention are kept intact, while mentions themselves
-        # remain unstyled (Slack rejects styled mention elements).
-        pos = 0
-        for m in _SLACK_MENTION_RE.finditer(s):
-            emit_text(s[pos : m.start()], dict(style) if style else None)
-            element = _mention_element(m.group(1))
-            if element is not None:
-                elements.append(element)
-            else:
-                emit_text(m.group(0), dict(style) if style else None)
-            pos = m.end()
-        emit_text(s[pos:], dict(style) if style else None)
-    walk(text, {})
+            if m is None:
+                continue
+            if best is None or m.start() < best[0].start() or (
+                m.start() == best[0].start() and rank < best[2]
+            ):
+                best = (m, key, rank)
+        if best is not None:
+            m, key, _ = best
+            emphasis(s[: m.start()], style)
+            emphasis(m.group("body"), {**style, key: True})
+            emphasis(s[m.end() :], style)
+            return
+        leaf(s, style)
+
+    emphasis(shielded, {})
     return elements or [{"type": "text", "text": text}]
 
 

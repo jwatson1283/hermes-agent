@@ -1,8 +1,11 @@
 """Unit tests for the Slack Block Kit renderer (pure function, no adapter)."""
 
+import pytest
+
 from plugins.platforms.slack.block_kit import (
     MAX_BLOCKS,
     MAX_SECTION_TEXT,
+    _inline_elements,
     render_blocks,
     sanitize_blocks,
 )
@@ -351,5 +354,215 @@ class TestSplitTextFenceBalanced:
             assert chunk.count("```") % 2 == 0, (
                 f"chunk {i} has unbalanced fences: {chunk[:60]!r}"
             )
+
+
+class TestStyleWrappingCodeAndLinks:
+    """#150322: bold/italic/strike spans around inline code and links.
+
+    The renderer used to tokenize code and links before emphasis, so the
+    delimiters landed in separate fragments and were emitted as literal text.
+    Every style must wrap both targets without leaking delimiters.
+    """
+
+    STYLES = [
+        ("bold", "**", "**"),
+        ("italic", "*", "*"),
+        ("strike", "~~", "~~"),
+    ]
+    TARGETS = [
+        ("code", "`code`", "code"),
+        ("md_link", "[label](https://example.com)", "label"),
+        ("slack_link", "<https://example.com|slack>", "slack"),
+    ]
+
+    @staticmethod
+    def _bullet_elements(md: str) -> list[dict]:
+        blocks = render_blocks(md)
+        rich = next(b for b in blocks if b["type"] == "rich_text")
+        lst = rich["elements"][0]
+        assert lst["type"] == "rich_text_list"
+        return lst["elements"][0]["elements"]
+
+    @staticmethod
+    def _texts(elements: list[dict]) -> str:
+        return "".join(
+            e.get("text", "") for e in elements if e.get("type") in ("text", "link")
+        )
+
+    def _assert_no_delimiters(self, elements: list[dict]) -> None:
+        assert not any(
+            "*" in e["text"] or "~" in e["text"]
+            for e in elements
+            if e["type"] == "text"
+        ), [e for e in elements if e["type"] == "text"]
+
+    @pytest.mark.parametrize("style,open_delim,close_delim", STYLES)
+    @pytest.mark.parametrize("target,source,plain", TARGETS)
+    def test_style_wraps_inline_code_and_links(
+        self, style, open_delim, close_delim, target, source, plain
+    ):
+        md = f"- {open_delim}alpha {source} tail{close_delim}"
+        elements = self._bullet_elements(md)
+
+        # lossless text and no leaked delimiters
+        assert self._texts(elements) == f"alpha {plain} tail"
+        self._assert_no_delimiters(elements)
+        # the whole span carries the style, not just the fragments around the target
+        for e in elements:
+            if e["type"] == "text":
+                assert e.get("style", {}).get(style) is True, e
+
+        if target == "code":
+            matches = [e for e in elements if e.get("style", {}).get("code")]
+            assert len(matches) == 1
+            target_el = matches[0]
+            assert target_el["text"] == "code"
+        else:
+            links = [e for e in elements if e["type"] == "link"]
+            assert len(links) == 1
+            target_el = links[0]
+            assert target_el["url"] == "https://example.com"
+            assert target_el["text"] == plain
+        assert target_el["style"][style] is True
+
+    @pytest.mark.parametrize("outer,outer_key", [("*", "italic"), ("~~", "strike")])
+    def test_outer_italic_or_strike_containing_bold(self, outer, outer_key):
+        """The outer span must not be truncated by the inner bold markers."""
+        md = f"- {outer}body **`code`** tail{outer}"
+        elements = self._bullet_elements(md)
+        assert self._texts(elements) == "body code tail"
+        self._assert_no_delimiters(elements)
+        for e in elements:
+            if e["type"] == "text":
+                assert e.get("style", {}).get(outer_key) is True, e
+        code = next(e for e in elements if e.get("style", {}).get("code"))
+        assert code["style"]["bold"] is True
+
+    def test_italic_span_containing_bold_has_no_literal_marker(self):
+        # regression: _ITALIC_RE opened with `*` and closed with `_`, truncating
+        # the span at the first `*` of the inner bold pair.
+        elements = self._bullet_elements("- *body **plain** tail*")
+        self._assert_no_delimiters(elements)
+        assert self._texts(elements) == "body plain tail"
+
+    def test_leading_double_star_is_bold_not_italic(self):
+        # italic also accepts `**` as an opener; on a tie bold must win, else a
+        # leading bold span would be reported as italic (regression from the
+        # "longest match wins" selection).
+        elements = self._bullet_elements("- **a **b** c**")
+        self._assert_no_delimiters(elements)
+        assert self._texts(elements) == "a b c"
+        texts = [e for e in elements if e["type"] == "text"]
+        assert all("italic" not in (e.get("style") or {}) for e in texts)
+        assert texts[0]["style"]["bold"] is True
+
+    def test_nested_delimiters_keep_outer_style_around_code(self):
+        elements = self._bullet_elements("- *a **b `c` d** e*")
+        assert self._texts(elements) == "a b c d e"
+        self._assert_no_delimiters(elements)
+        assert all(e.get("style", {}).get("italic") for e in elements if e["type"] == "text")
+        code = next(e for e in elements if e.get("style", {}).get("code"))
+        assert code["style"]["bold"] is True and code["style"]["italic"] is True
+
+        elements = self._bullet_elements("- **a *b `c` d* e**")
+        assert self._texts(elements) == "a b c d e"
+        self._assert_no_delimiters(elements)
+        assert all(e.get("style", {}).get("bold") for e in elements if e["type"] == "text")
+        code = next(e for e in elements if e.get("style", {}).get("code"))
+        assert code["style"]["italic"] is True and code["style"]["bold"] is True
+
+    def test_italic_delimiters_must_match(self):
+        from plugins.platforms.slack.block_kit import _ITALIC_RE
+
+        # a `*` opener must not close on an `_` (or vice versa)
+        assert _ITALIC_RE.search("*a_ b_") is None
+        m = _ITALIC_RE.search("_a_ b_")
+        assert m is not None and m.group("body") == "a"
+
+    def test_italic_underscore_still_works(self):
+        elements = self._bullet_elements("- this is _italic_ and **bold**")
+        assert self._texts(elements) == "this is italic and bold"
+        assert next(e for e in elements if e.get("style", {}).get("italic"))["text"] == "italic"
+        assert next(e for e in elements if e.get("style", {}).get("bold"))["text"] == "bold"
+
+    def test_issue_150322_bullet_code_keeps_bold(self):
+        elements = self._bullet_elements(
+            "- **Upstream Chromium / `browser_exec` bug filed:** "
+            "<https://example.com/issues/1|example#1>"
+        )
+        assert self._texts(elements) == "Upstream Chromium / browser_exec bug filed: example#1"
+        code = next(e for e in elements if e.get("style", {}).get("code"))
+        assert code["text"] == "browser_exec"
+        assert code["style"]["bold"] is True
+        link = next(e for e in elements if e["type"] == "link")
+        assert link["url"] == "https://example.com/issues/1"
+        assert link["text"] == "example#1"
+        # the bold span closed before the link, so the link stays unstyled
+        assert "bold" not in link.get("style", {})
+
+    def test_issue_150322_bullet_two_links_in_bold(self):
+        elements = self._bullet_elements(
+            "- **Bold wrapping a [markdown link](https://example.com) or "
+            "<https://example.com|Slack link>:** details"
+        )
+        assert self._texts(elements) == "Bold wrapping a markdown link or Slack link: details"
+        links = [e for e in elements if e["type"] == "link"]
+        assert [(e["url"], e["text"]) for e in links] == [
+            ("https://example.com", "markdown link"),
+            ("https://example.com", "Slack link"),
+        ]
+        assert all(e["style"]["bold"] is True for e in links)
+        # the bold span closed before the trailing sentence
+        trailing = [e for e in elements if e["type"] == "text" and e["text"] == " details"]
+        assert trailing, elements
+        assert "bold" not in trailing[0].get("style", {})
+
+    def test_quote_preserves_style_around_code(self):
+        blocks = render_blocks("> **bold `code` tail**")
+        rich = next(b for b in blocks if b["type"] == "rich_text")
+        quote = rich["elements"][0]
+        assert quote["type"] == "rich_text_quote"
+        elements = quote["elements"]
+        assert self._texts(elements) == "bold code tail"
+        self._assert_no_delimiters(elements)
+        code = next(e for e in elements if e.get("style", {}).get("code"))
+        assert code["style"]["bold"] is True
+
+    def test_table_cell_preserves_style_around_code(self):
+        blocks = render_blocks("| **bold `code`** | x |\n| --- | --- |")
+        table = next(b for b in blocks if b["type"] == "table")
+        cell = table["rows"][0][0]
+        assert cell["type"] == "rich_text"
+        elements = cell["elements"][0]["elements"]
+        assert self._texts(elements) == "bold code"
+        self._assert_no_delimiters(elements)
+        code = next(e for e in elements if e.get("style", {}).get("code"))
+        assert code["style"]["bold"] is True
+
+    def test_mention_in_emphasis_stays_unstyled(self):
+        elements = self._bullet_elements("- **ping <@U123> now**")
+        assert self._texts(elements) == "ping  now"
+        users = [e for e in elements if e["type"] == "user"]
+        assert len(users) == 1 and users[0]["user_id"] == "U123"
+        # Slack rejects styled mention elements
+        assert all("style" not in e for e in users)
+        for e in elements:
+            if e["type"] == "text":
+                assert e["style"]["bold"] is True
+
+    def test_link_label_with_code_is_single_flattened_link(self):
+        # Slack's link element carries one string; flatten the code span in the
+        # label instead of destroying the link (old output leaked "](url)").
+        assert _inline_elements("[`code`](https://example.com)") == [
+            {"type": "link", "url": "https://example.com", "text": "code"}
+        ]
+
+    def test_unmatched_markup_stays_literal(self):
+        assert _inline_elements("**bold tail") == [{"type": "text", "text": "**bold tail"}]
+
+    def test_plain_text_is_unchanged(self):
+        assert _inline_elements("plain text, no markup") == [
+            {"type": "text", "text": "plain text, no markup"}
+        ]
 
 
