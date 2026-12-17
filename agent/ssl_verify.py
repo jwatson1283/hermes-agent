@@ -50,8 +50,11 @@ def install_truststore() -> bool:
         return _installed
     try:
         import truststore
-    except ImportError as exc:
-        return _degrade(f"unavailable: {exc}")
+    except Exception as exc:
+        # A package that fails while loading (truncated wheel, broken
+        # extension) is not an ImportError, but it still means no platform
+        # verifier: degrade rather than raise before the process can serve.
+        return _degrade(f"unavailable or unusable: {exc}")
 
     try:
         truststore.inject_into_ssl()

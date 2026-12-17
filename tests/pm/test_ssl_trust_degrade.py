@@ -9,7 +9,13 @@ The stub below is synthetic. Genuine truststore 0.10.4 from PyPI does export
 ``inject_into_ssl``; the stub models a runtime where the attribute is absent —
 a stripped or misbuilt build, or a version older than 0.6.0, when the API did
 not exist yet. That is the failure shape to guard against, not a claim about
-any particular released wheel.
+any particular released wheel. The same stub also models builds that are
+invalid in other ways: a package that raises while importing (a truncated
+wheel or a broken extension — not an ``ImportError``), an
+``inject_into_ssl`` that exists but is not callable, and one with the wrong
+signature. The liveness tests drive a worker through several requests after a
+degraded startup, so "still running" is observed between requests rather than
+inferred from one answer.
 
 These tests drive the real entry points in subprocesses, with a stub
 ``truststore`` ahead of the real package on ``PYTHONPATH``.
@@ -31,7 +37,9 @@ LAUNCH = REPO / "pm" / "launch.py"
 
 
 def _stub(tmp_path: Path, *, inject: bool = False, missing: bool = False,
-          not_callable: bool = False, raises: str | None = None) -> Path:
+          not_callable: bool = False, raises: str | None = None,
+          broken_import: bool = False, bad_signature: bool = False,
+          marker: Path | None = None) -> Path:
     """A ``truststore`` package placed ahead of the real one on PYTHONPATH.
 
     ``inject=False`` models a build where the module imports but exposes no
@@ -40,17 +48,29 @@ def _stub(tmp_path: Path, *, inject: bool = False, missing: bool = False,
     ``raises='RuntimeError'`` models a callable that rejects the call at runtime
     — a misbuild or a platform rejection — instead of raising on attribute
     access. ``missing=True`` models no usable truststore at all: the import
-    itself fails.
+    itself fails. ``broken_import=True`` models a package whose *import* fails
+    with something other than ``ImportError`` — a truncated or misbuilt wheel
+    that blows up while loading. ``bad_signature=True`` models an API that is
+    callable but not the one this runtime calls (it requires an argument).
+    ``marker=path`` makes a successful injection drop a file, so a test can see
+    that the process under test really ran it.
     """
-    shape = ("missing" if missing else "not_callable" if not_callable
+    shape = ("missing" if missing else "broken_import" if broken_import
+             else "bad_signature" if bad_signature else "not_callable" if not_callable
              else "raises" if raises else "inject" if inject else "bare")
     root = tmp_path / f"fake_truststore_{shape}"
     package = root / "truststore"
     package.mkdir(parents=True)
     if missing:
         (package / "__init__.py").write_text('raise ImportError("no truststore available")\n')
+    elif broken_import:
+        (package / "__init__.py").write_text(
+            'raise RuntimeError("broken build: not importable at all")\n'
+        )
     else:
         body = "__version__ = '0.10.4-shaped-stub-150097'\n"
+        if marker is not None:
+            body += "from pathlib import Path as _Path\n"
         if inject:
             # Behave enough like truststore 0.10.5 that the success path is real:
             # patching ssl.SSLContext is the observable effect of injection.
@@ -67,8 +87,12 @@ def _stub(tmp_path: Path, *, inject: bool = False, missing: bool = False,
                 "    _calls += 1\n"
                 "    _ssl.SSLContext = _PatchedSSLContext\n"
             )
+            if marker is not None:
+                body += f"    _Path({str(marker)!r}).write_text('injected\\n')\n"
         elif not_callable:
             body += "inject_into_ssl = 'not callable'\n"
+        elif bad_signature:
+            body += "def inject_into_ssl(required):\n    pass\n"
         elif raises:
             body += (
                 "def inject_into_ssl():\n"
@@ -86,14 +110,14 @@ def _child_env(stub: Path | None) -> dict[str, str]:
     return env
 
 
-def _worker_request() -> dict:
+def _worker_request(request_id: int = 1) -> dict:
     """One well-formed request that never reaches a network call.
 
     The operation name is deliberately unknown: the worker must still answer it,
     which proves it got past startup and into the request loop.
     """
     return {
-        "id": 1,
+        "id": request_id,
         "context": {"repo": str(REPO), "lockfile": str(REPO / "pm" / "lock.json")},
         "operation": "no_such_operation_for_test",
         "arguments": {},
@@ -120,6 +144,47 @@ def _answer(proc: subprocess.CompletedProcess[str]) -> dict:
     lines = [line for line in proc.stdout.splitlines() if line.strip()]
     assert lines, f"entry produced no result; stderr: {proc.stderr}"
     return json.loads(lines[0])
+
+
+def _run_worker_requests(stub: Path, count: int) -> tuple[list[dict], int, str]:
+    """Drive *count* requests through one worker process, keeping it shared.
+
+    A request without an ``environment`` ends the worker after one answer (a
+    worker of its own); a shared worker carries it and loops, which is how the
+    client keeps one process alive for a block of requests. Driving that path
+    makes "the worker is still running" observable between requests instead of
+    inferred from a single answer.
+    """
+    proc = subprocess.Popen(
+        [sys.executable, "-B", str(WORKER)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=REPO,
+        env=_child_env(stub),
+    )
+    answers: list[dict] = []
+    try:
+        for index in range(1, count + 1):
+            request = _worker_request(index)
+            request["environment"] = {}
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write(json.dumps(request) + "\n")
+            proc.stdin.flush()
+            line = proc.stdout.readline()
+            assert line.strip(), f"worker gave no answer for request {index}"
+            answers.append(json.loads(line))
+            assert proc.poll() is None, f"worker exited before serving request {index}"
+        assert proc.stdin is not None
+        proc.stdin.close()
+        proc.wait(timeout=30)
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=10)
+    stderr = proc.stderr.read() if proc.stderr is not None else ""
+    return answers, proc.returncode, stderr
 
 
 # --- the shared installer --------------------------------------------------
@@ -322,9 +387,10 @@ def test_launch_survives_a_non_callable_inject_into_ssl(tmp_path):
     assert "Traceback" not in proc.stderr
 
 
-def test_worker_survives_injection_raising_at_runtime(tmp_path):
+@pytest.mark.parametrize("exc_type", ["RuntimeError", "OSError", "ValueError"])
+def test_worker_survives_injection_raising_at_runtime(tmp_path, exc_type):
     """A failing callable at startup must still serve: log, degrade, answer."""
-    proc = _run_entry(WORKER, stub=_stub(tmp_path, raises="RuntimeError"),
+    proc = _run_entry(WORKER, stub=_stub(tmp_path, raises=exc_type),
                       stdin=json.dumps(_worker_request()) + "\n")
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -337,9 +403,10 @@ def test_worker_survives_injection_raising_at_runtime(tmp_path):
     assert "AttributeError" not in proc.stderr
 
 
-def test_launch_survives_injection_raising_at_runtime(tmp_path):
+@pytest.mark.parametrize("exc_type", ["RuntimeError", "OSError", "ValueError"])
+def test_launch_survives_injection_raising_at_runtime(tmp_path, exc_type):
     """Same failure through the launcher: it must still print usage and exit 0."""
-    proc = _run_entry(LAUNCH, stub=_stub(tmp_path, raises="RuntimeError"),
+    proc = _run_entry(LAUNCH, stub=_stub(tmp_path, raises=exc_type),
                       stdin="", args=("--help",))
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -350,9 +417,125 @@ def test_launch_survives_injection_raising_at_runtime(tmp_path):
 
 
 def test_launch_still_installs_a_healthy_truststore():
-    """The launcher's happy path is unchanged: no warning, CLI still answers."""
+    """The launcher's happy path is unchanged: no warning, CLI still answers.
+
+    Silence is the success signal here: any failed install logs a warning, so a
+    clean stderr proves the injection ran rather than was skipped. (The stub's
+    fake SSLContext is not a usable context for this entry point, which builds
+    one at import, so the healthy launcher check uses the real truststore.)
+    """
     proc = _run_entry(LAUNCH, stub=None, stdin="", args=("--help",))
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "usage" in proc.stdout.lower()
     assert proc.stderr == "", f"healthy runtime logged: {proc.stderr}"
+
+
+# --- shapes the first pass did not cover -------------------------------------
+# A truststore build can be invalid in ways that are not "no API": the module
+# can fail while importing (truncated wheel, broken extension) or expose an
+# inject_into_ssl with the wrong signature. Both used to escape the guard and
+# take the entry point down before it read a single request.
+
+def test_install_degrades_when_the_truststore_package_is_broken_at_import(tmp_path):
+    """An import-time failure that is not ImportError is still 'no usable truststore'."""
+    proc = _run_install_probe(stub=_stub(tmp_path, broken_import=True))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "install returned: False" in proc.stdout
+    assert "ssl context patched: False" in proc.stdout
+    assert "truststore unavailable or unusable" in proc.stderr
+    assert "broken build: not importable at all" in proc.stderr
+    assert "Traceback" not in proc.stderr
+
+
+def test_install_degrades_when_inject_into_ssl_has_the_wrong_signature(tmp_path):
+    """Callable but not the API this runtime calls is an invalid truststore."""
+    proc = _run_install_probe(stub=_stub(tmp_path, bad_signature=True))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "install returned: False" in proc.stdout
+    assert "ssl context patched: False" in proc.stdout
+    assert "truststore injection failed" in proc.stderr
+    assert "missing 1 required positional argument" in proc.stderr
+    assert "Traceback" not in proc.stderr
+
+
+def test_worker_survives_a_truststore_package_that_raises_at_import(tmp_path):
+    """Acceptance: the worker starts and runs; the broken build is logged, not fatal."""
+    proc = _run_entry(WORKER, stub=_stub(tmp_path, broken_import=True),
+                      stdin=json.dumps(_worker_request()) + "\n")
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    answer = _answer(proc)
+    assert answer["id"] == 1, "the worker must answer on the protocol, not die at startup"
+    assert "no_such_operation_for_test" in answer["error"]["message"]
+    assert "truststore unavailable or unusable" in proc.stderr
+    assert "broken build: not importable at all" in proc.stderr
+    assert "Traceback" not in proc.stderr
+    assert "RuntimeError" not in proc.stderr
+
+
+def test_launch_survives_a_truststore_package_that_raises_at_import(tmp_path):
+    """The launcher must survive the same invalid build before it parses arguments."""
+    proc = _run_entry(LAUNCH, stub=_stub(tmp_path, broken_import=True),
+                      stdin="", args=("--help",))
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "usage" in proc.stdout.lower()
+    assert "truststore unavailable or unusable" in proc.stderr
+    assert "broken build: not importable at all" in proc.stderr
+    assert "Traceback" not in proc.stderr
+    assert "RuntimeError" not in proc.stderr
+
+
+def test_worker_survives_a_non_callable_inject_into_ssl(tmp_path):
+    """An API that exists but is not callable is still an injection failure."""
+    proc = _run_entry(WORKER, stub=_stub(tmp_path, not_callable=True),
+                      stdin=json.dumps(_worker_request()) + "\n")
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    answer = _answer(proc)
+    assert answer["id"] == 1, "the worker must answer on the protocol, not die at startup"
+    assert "no_such_operation_for_test" in answer["error"]["message"]
+    assert "truststore injection failed" in proc.stderr
+    assert "not callable" in proc.stderr
+    assert "Traceback" not in proc.stderr
+
+
+def test_worker_survives_a_misbuilt_inject_into_ssl_signature(tmp_path):
+    """An API with the wrong signature is as unusable as a missing one."""
+    proc = _run_entry(WORKER, stub=_stub(tmp_path, bad_signature=True),
+                      stdin=json.dumps(_worker_request()) + "\n")
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    answer = _answer(proc)
+    assert answer["id"] == 1, "the worker must answer on the protocol, not die at startup"
+    assert "truststore injection failed" in proc.stderr
+    assert "missing 1 required positional argument" in proc.stderr
+    assert "Traceback" not in proc.stderr
+
+
+def test_worker_serves_repeated_requests_after_degraded_injection(tmp_path):
+    """Acceptance: a degraded startup is not fatal — the worker keeps serving."""
+    answers, code, stderr = _run_worker_requests(_stub(tmp_path), count=3)
+
+    assert code == 0, stderr
+    assert [answer["id"] for answer in answers] == [1, 2, 3]
+    for answer in answers:
+        assert "error" in answer
+        assert "no_such_operation_for_test" in answer["error"]["message"]
+    # The degradation is reported once, at startup, and there is no crash.
+    assert stderr.count("truststore injection failed") == 1
+    assert "Traceback" not in stderr
+    assert "AttributeError" not in stderr
+
+
+def test_worker_installs_a_healthy_truststore_and_keeps_serving(tmp_path):
+    """The success path is observable in the worker: the injection really ran."""
+    marker = tmp_path / "worker-injected"
+    answers, code, stderr = _run_worker_requests(
+        _stub(tmp_path, inject=True, marker=marker), count=2)
+
+    assert marker.exists(), "the worker must run the successful injection, not skip it"
+    assert code == 0, stderr
+    assert [answer["id"] for answer in answers] == [1, 2]
+    assert stderr == "", f"healthy runtime logged: {stderr}"

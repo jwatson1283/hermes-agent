@@ -27,12 +27,12 @@ logger = logging.getLogger(__name__)
 def install() -> bool:
     """Install the platform trust store. True when truststore is in force.
 
-    Never raises. On any failure — an import error, a stripped/misbuilt API, a
-    callable that rejects the call, or an application installer that itself
-    blows up — it logs a warning with the underlying error and returns False;
-    the caller continues on OpenSSL's default trust paths, where certificate
-    verification still runs — only OS-only roots (a corporate MDM root, say)
-    stop verifying.
+    Never raises. On any failure — an import error, a truststore package that
+    fails while loading, a stripped/misbuilt API, a callable that rejects the
+    call, or an application installer that itself blows up — it logs a warning
+    with the underlying error and returns False; the caller continues on
+    OpenSSL's default trust paths, where certificate verification still runs —
+    only OS-only roots (a corporate MDM root, say) stop verifying.
     """
     try:
         from agent import ssl_verify as _ssl_verify
@@ -75,11 +75,14 @@ def _install_directly() -> bool:
     """Guarded injection for trees that ship ``pm/`` without ``agent/``."""
     try:
         import truststore
-    except ImportError as exc:
+    except Exception as exc:
+        # A package that fails while loading — a truncated wheel, a broken
+        # extension — is not an ImportError, but it is still "no usable
+        # truststore". Let it degrade instead of taking the entry point down.
         logger.warning(
-            "truststore unavailable (%s); falling back to OpenSSL's default trust "
-            "paths. Certificates trusted only by the OS store — a corporate root, "
-            "for instance — will not verify.",
+            "truststore unavailable or unusable (%s); falling back to OpenSSL's "
+            "default trust paths. Certificates trusted only by the OS store — "
+            "a corporate root, for instance — will not verify.",
             exc,
         )
         return False
