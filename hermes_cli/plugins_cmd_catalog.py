@@ -809,6 +809,8 @@ def _capability_counts(entry: PluginCatalogEntry) -> str:
                                   (caps.provides_middleware, "middleware")) if items]
     if caps.requires_env:
         parts.append(f"{len(caps.requires_env)} env")
+    if caps.optional_env:
+        parts.append(f"{len(caps.optional_env)} optional env")
     return ", ".join(parts) or "—"
 
 
@@ -868,12 +870,19 @@ def cmd_info(name: str) -> None:
             ("Image", entry.image),
             ("Maintainer", entry.maintainer), ("Requires", f"hermes {entry.requires_hermes}" if entry.requires_hermes else ""),
             ("Platforms", ", ".join(entry.platforms)), ("Docs", entry.docs_url)]
+    env_rows = [("Env vars (required)", ", ".join(caps.requires_env) or "(none)")]
+    if caps.optional_env:
+        env_rows.append(("Env vars (optional)", ", ".join(caps.optional_env)))
+    rows += env_rows
     for label, value in rows:
         if value:
             console.print(f"[dim]{label + ':':<12}[/dim] {value}")
     console.print()
     for label, items in (("Tools", caps.provides_tools), ("Hooks", caps.provides_hooks),
-                         ("Middleware", caps.provides_middleware), ("Env vars", caps.requires_env)):
+                         ("Middleware", caps.provides_middleware), ("Env vars (required)", caps.requires_env),
+                         ("Env vars (optional)", caps.optional_env)):
+        if label == "Env vars (optional)" and not items:
+            continue
         console.print(f"[dim]{label + ':':<12}[/dim] {', '.join(items) or '(none)'}")
     console.print()
     removed = find_removed(entry.name) or find_removed(entry.repo)

@@ -243,6 +243,38 @@ def test_capabilities_list_of_non_strings_fails(tmp_path):
     )
 
 
+def test_optional_env_passes_when_a_list_of_strings(tmp_path):
+    entry = {
+        **VALID_ENTRY,
+        "capabilities": {
+            "provides_tools": ["example_tool"],
+            "provides_hooks": [],
+            "provides_middleware": [],
+            "requires_env": [],
+            "optional_env": ["OPTIONAL_KEY"],
+        },
+    }
+    path = write_entry(tmp_path, entry)
+    result = run_validator(str(path))
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_optional_env_non_string_list_fails(tmp_path):
+    _expect_error(
+        tmp_path,
+        {
+            "capabilities": {
+                "provides_tools": ["example_tool"],
+                "provides_hooks": [],
+                "provides_middleware": [],
+                "requires_env": [],
+                "optional_env": [1, 2],
+            }
+        },
+        "optional_env",
+    )
+
+
 def test_bad_requires_hermes_spec_fails(tmp_path):
     _expect_error(tmp_path, {"requires_hermes": "banana"}, "requires_hermes")
 

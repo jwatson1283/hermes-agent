@@ -72,6 +72,7 @@ def test_valid_entry_is_extracted_with_install_command(mod, tmp_path):
             "provides_hooks": ["on_start"],
             "provides_middleware": [],
             "requires_env": ["EXAMPLE_TOKEN"],
+            "optional_env": ["EXAMPLE_OPTIONAL_TOKEN"],
         },
     )
 
@@ -91,7 +92,21 @@ def test_valid_entry_is_extracted_with_install_command(mod, tmp_path):
     assert e["capabilities"]["providesTools"] == ["do_thing"]
     assert e["capabilities"]["providesHooks"] == ["on_start"]
     assert e["capabilities"]["requiresEnv"] == ["EXAMPLE_TOKEN"]
+    # Optional credentials survive the camelCase feed so the CLI/UI can render them distinctly.
+    assert e["capabilities"]["optionalEnv"] == ["EXAMPLE_OPTIONAL_TOKEN"]
     assert e["installCommand"] == "hermes plugins install example-plugin"
+
+
+def test_optional_env_absent_yields_empty_list(mod, tmp_path):
+    catalog = tmp_path / "plugin-catalog"
+    catalog.mkdir()
+    _write_entry(catalog, "no-optional-env")
+
+    entries = mod.load_catalog_entries(catalog)
+
+    assert len(entries) == 1
+    assert entries[0]["capabilities"]["optionalEnv"] == []
+    assert entries[0]["capabilities"]["requiresEnv"] == []
 
 
 def test_entries_missing_required_fields_are_skipped(mod, tmp_path, capsys):

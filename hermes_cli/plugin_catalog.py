@@ -109,6 +109,9 @@ class CatalogCapabilities:
     provides_hooks: list[str] = field(default_factory=list)
     provides_middleware: list[str] = field(default_factory=list)
     requires_env: list[str] = field(default_factory=list)
+    # Optional credentials: declared but not required to load or to start. Rendered
+    # separately from requires_env so a user never mistakes an optional key for a gate.
+    optional_env: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -170,6 +173,7 @@ class PluginCatalogEntry:
             "capabilities": {
                 "provides_tools": list(caps.provides_tools), "provides_hooks": list(caps.provides_hooks),
                 "provides_middleware": list(caps.provides_middleware), "requires_env": list(caps.requires_env),
+                "optional_env": list(caps.optional_env),
             },
             "known_issues": list(self.known_issues),
         }
@@ -278,7 +282,8 @@ def entry_from_mapping(data: Any, label: str) -> Optional[PluginCatalogEntry]:
         capabilities=CatalogCapabilities(
             provides_tools=_str_list(caps.get("provides_tools")), provides_hooks=_str_list(caps.get("provides_hooks")),
             provides_middleware=_str_list(caps.get("provides_middleware")),
-            requires_env=_str_list(caps.get("requires_env"))),
+            requires_env=_str_list(caps.get("requires_env")),
+            optional_env=_str_list(caps.get("optional_env"))),
     )
 
 
@@ -744,7 +749,8 @@ def entry_capability_summary(entry: PluginCatalogEntry) -> str:
     caps = entry.capabilities
     parts = [f"{label} {', '.join(items)}" for label, items in (
         ("registers tool(s):", caps.provides_tools), ("hook(s):", caps.provides_hooks),
-        ("middleware:", caps.provides_middleware), ("requires env var(s):", caps.requires_env)) if items]
+        ("middleware:", caps.provides_middleware), ("requires env var(s):", caps.requires_env),
+        ("optional env var(s):", caps.optional_env)) if items]
     bits = [f"{entry.name} ({entry.tier}, maintained by {entry.maintainer})"]
     if entry.description:
         bits.append(entry.description)

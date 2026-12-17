@@ -25,3 +25,5 @@ capabilities:
   provides_hooks: []
   provides_middleware: []
   requires_env: []
+  optional_env:
+    - NEURALWATT_API_KEY
