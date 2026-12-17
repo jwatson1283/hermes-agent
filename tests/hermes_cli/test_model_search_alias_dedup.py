@@ -41,3 +41,32 @@ class TestPickerMergeAliasDedup:
         # Live-only entries with no curated twin still surface.
         assert "kimi-for-coding" in out
 
+    def test_live_bare_k3_1_pro_ids_fold_to_curated_slugs(self):
+        """The live Coding Plan wire ids for the new flagship/256k tiers fold onto their curated
+        slugs instead of rendering as duplicate rows."""
+        with (
+            patch(
+                "hermes_cli.auth.resolve_api_key_provider_credentials",
+                return_value={
+                    "api_key": "sk-kimi-x",
+                    "base_url": "https://api.kimi.com/coding",
+                },
+            ),
+            patch(
+                "providers.base.ProviderProfile.fetch_models",
+                return_value=[
+                    "k3.1-pro",
+                    "k3.1-pro-highspeed",
+                    "k3-256k",
+                    "kimi-for-coding",
+                ],
+            ),
+        ):
+            out = provider_model_ids("kimi-coding")
+
+        assert [m for m in out if model_alias_canonical(m) == "kimi-k3.1-pro"] == ["kimi-k3.1-pro"], out
+        assert [m for m in out if model_alias_canonical(m) == "kimi-k3.1-pro-highspeed"] == [
+            "kimi-k3.1-pro-highspeed"
+        ], out
+        assert [m for m in out if model_alias_canonical(m) == "kimi-k3-256k"] == ["kimi-k3-256k"], out
+
