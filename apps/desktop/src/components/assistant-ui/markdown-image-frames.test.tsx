@@ -93,6 +93,11 @@ describe('cold transcript image frames (#154409)', () => {
     expect(frame.className).toContain('relative')
     expect(containerEl.className).toContain('absolute')
     expect(containerEl.className).toContain('h-full')
+    // `w-fit` makes the container hug the image, so the download button and
+    // shadow sit on the picture rather than on a letterbox. It is the one
+    // link in the chain a geometry assertion cannot see: dropping it leaves
+    // every other class and the frame size unchanged.
+    expect(containerEl.className).toContain('w-fit')
     expect(button.className).toContain('flex')
     expect(button.className).toContain('h-full')
     expect(button.className).toContain('items-start')
@@ -117,21 +122,23 @@ describe('cold transcript image frames (#154409)', () => {
     first.unmount()
 
     const warm = render(<MarkdownImage alt="warm" src={path} />)
-    // A warm mount still resolves the source through the same read path; the
-    // frame, though, comes from the dimensions remembered by the first mount.
+    // The warm mount re-reads the source through the same path, but its frame
+    // is pinned by the dimensions the first mount resolved and remembered, so
+    // that pending read is not what shapes the envelope.
     const pending = reads.shift()
     if (pending) {
       await act(async () => pending.resolve(data))
     }
 
-    const { button, frame, img } = chainOf(warm.container)
+    const { button, containerEl, frame, img } = chainOf(warm.container)
 
-    // Warm mount: the frame takes the image's own 3:4 ratio and its measured
+    // Warm mount: the frame takes the image's own 1:2 ratio and its measured
     // width, so containment cannot need a letterbox.
     expect(parseFloat(frame.style.aspectRatio)).toBeCloseTo(0.5, 6)
     expect(frame.style.width).toContain('600px')
     expect(img.className).toContain('max-h-full')
     // The same definite-height chain holds on the warm path.
+    expect(containerEl.className).toContain('w-fit')
     expect(button.className).toContain('flex')
     expect(button.className).toContain('h-full')
     expect(button.className).toContain('items-start')

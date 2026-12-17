@@ -30,6 +30,11 @@ import { startScriptedProvider } from './provider'
 const PROMPT = 'U1-imageframe'
 const AFTER = 'A1-imageframe'
 
+// Test 1 opens the gallery and reloads it, and took ~156 s against a 180 s
+// per-test cap with retries disabled. This spec owns the heavy gallery, so it
+// gets headroom; the lane itself stays retries: 0 and workers: 1.
+test.setTimeout(240_000)
+
 const IMAGES = {
   portrait: [600, 1200],
   landscape: [600, 300],
@@ -50,29 +55,31 @@ interface FrameBox {
 }
 
 async function measure(img: Locator): Promise<FrameBox> {
-  return img.evaluate((element: HTMLImageElement) => {
+  const rects = await img.evaluate((element: HTMLImageElement) => {
     const frame = element.closest('[data-slot="aui_markdown-image"]')!.getBoundingClientRect()
-
-    const download = element
-      .closest('[data-slot="aui_zoomable-image"]')!
-      .querySelector(':scope > button:last-child')!
-      .getBoundingClientRect()
-
     const image = element.getBoundingClientRect()
-
-    return {
-      downloadInside:
-        download.top >= image.top &&
-        download.bottom <= image.bottom &&
-        download.left >= image.left &&
-        download.right <= image.right,
-      frameRatio: frame.width / frame.height,
-      frameWidth: frame.width,
-      imageBottomGap: frame.bottom - image.bottom,
-      imageRatio: image.width / image.height,
-      imageTopGap: image.top - frame.top
-    }
+    return { frame, image }
   })
+
+  // The download button is located by its accessible name, not by its position,
+  // so adding another button cannot retarget this assertion.
+  const download = await img
+    .locator('xpath=ancestor::*[@data-slot="aui_zoomable-image"]')
+    .getByRole('button', { name: 'Download image', exact: true })
+    .evaluate(el => el.getBoundingClientRect())
+
+  return {
+    downloadInside:
+      download.top >= rects.image.top &&
+      download.bottom <= rects.image.bottom &&
+      download.left >= rects.image.left &&
+      download.right <= rects.image.right,
+    frameRatio: rects.frame.width / rects.frame.height,
+    frameWidth: rects.frame.width,
+    imageBottomGap: rects.frame.bottom - rects.image.bottom,
+    imageRatio: rects.image.width / rects.image.height,
+    imageTopGap: rects.image.top - rects.frame.top
+  }
 }
 
 function expectInside(box: FrameBox, name: string, width: number, height: number) {
