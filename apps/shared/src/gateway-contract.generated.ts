@@ -5722,6 +5722,7 @@ export interface CanonicalSessionListRow {
   started_at: number | null
   message_count: number
   running: boolean
+  status?: LiveSessionStatus | null
   model?: string | null
   resolved_id?: string | null
   root_title?: string | null

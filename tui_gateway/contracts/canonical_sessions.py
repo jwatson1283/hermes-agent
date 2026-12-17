@@ -9,7 +9,7 @@ from pydantic import Field, RootModel
 from .base import JsonValue, Params, Result
 from .common import CanonicalClientIdentity, ProfileParams, TranscriptMessage, VoiceAside
 from .connectors_operation import ConnectionRequestPayload
-from .sessions import OpenRequestEntry, TodoState
+from .sessions import LiveSessionStatus, OpenRequestEntry, TodoState
 from .canonical import (AdmissionStatus, CanonicalClientLabel, CanonicalSessionRef, PromptResponseResult,
                         SessionInventoryFields)
 from .registry import canonical_method
@@ -210,6 +210,12 @@ class CanonicalSessionListRow(Result):
     started_at: float | None
     message_count: int
     running: bool
+    # The turn's live status on the live feed, computed by the same ``_status`` the
+    # ``session.active_list`` verb reports (gateway/session_active_list.py): what the TUI's
+    # ``/indicator word`` reads from a canonical ``session.list`` roster, so a canonical owner
+    # needs no second call. None on stored scope and on the title lookup, which answer with DB
+    # rows rather than live turns.
+    status: LiveSessionStatus | None = None
     model: str | None = None
     resolved_id: str | None = None
     root_title: str | None = None

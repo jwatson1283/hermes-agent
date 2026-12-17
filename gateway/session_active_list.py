@@ -33,6 +33,15 @@ def _statuses(entries) -> list[str]:
     return [_status(entry.live, entry.handle, entry.pending) for entry in entries]
 
 
+def statuses_for(entries) -> list[str]:
+    """``active_list``'s statuses for a ready-made entry list, computed in a worker thread.
+
+    ``session.list``'s live branch reuses it so a canonical roster can carry the same live status
+    the active verb reports: the TUI's ``/indicator word`` reads it from ``session.list`` on a
+    canonical gateway (its roster path), and desktop reads it without a second poll."""
+    return _statuses(entries)
+
+
 async def active_list(connection, ref, params):
     if set(params) - {'profile', 'current_session_id'}:
         raise AuthorityRefusal('invalid_params')
@@ -48,7 +57,7 @@ async def active_list(connection, ref, params):
                if entry.row.get('source') not in INTERNAL_LISTING_SOURCES and not entry.closed]
     if not entries:
         return {'sessions': []}
-    statuses = await asyncio.to_thread(_statuses, entries)
+    statuses = await asyncio.to_thread(statuses_for, entries)
     if authority.retiring or authority.retired:
         return {'sessions': []}  # parked or unserved during the read, as ``live_entries`` answers
     rows = []

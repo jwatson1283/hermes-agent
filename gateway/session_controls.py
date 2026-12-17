@@ -740,19 +740,22 @@ class AuthorityConnection:
                     'scope': 'stored'}
         from persistence.conversation.sessions import INTERNAL_LISTING_SOURCES
         from gateway.session_live_listing import live_entries
+        from gateway.session_active_list import statuses_for
+        # The same population as the active verb, filtered the same way: hidden chats included only
+        # on request, and the closed/unlisted sources excluded. Statuses are computed in one worker
+        # hop so the loop does no per-session lock reads (see session_active_list.statuses_for).
+        entries = [entry for entry in await live_entries(self.authority, self.actor)
+                   if entry.row.get('source') not in INTERNAL_LISTING_SOURCES and not entry.closed
+                   and (params.get('include_hidden')
+                        or not (entry.row.get('hidden') or entry.row.get('archived')))]
+        statuses = await asyncio.to_thread(statuses_for, entries)
         sessions = []
-        for entry in await live_entries(self.authority, self.actor):
+        for entry, status in zip(entries, statuses):
             row = entry.row
-            # The human picker feed (TUI switcher): kanban workers, `--source tool` integrations and
-            # finite one-shot runs are not conversations, as on every other picker. Closed by its last
-            # viewer and idle: main lists it as resumable (the stored feed), not as a live session.
-            if row.get('source') in INTERNAL_LISTING_SOURCES or entry.closed or (
-                    not params.get('include_hidden') and (row.get('hidden') or row.get('archived'))):
-                continue
             sessions.append({'session_id': entry.session_id, 'id': entry.session_id, 'title': row.get('title') or '',
                              'source': row.get('source'), 'started_at': row.get('started_at'),
                              'message_count': row.get('message_count', 0), 'model': row.get('model'),
-                             'running': entry.handle.execution_state == 'running'})
+                             'running': entry.handle.execution_state == 'running', 'status': status})
         sessions.sort(key=lambda row: row['started_at'] or 0, reverse=True)
         from gateway.session_picker_fields import live_picker_page
         return {'sessions': await asyncio.to_thread(live_picker_page, self.authority, sessions, limit, workspace, picker),

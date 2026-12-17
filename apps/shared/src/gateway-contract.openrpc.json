@@ -11374,6 +11374,17 @@
             "title": "Running",
             "type": "boolean"
           },
+          "status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LiveSessionStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "model": {
             "anyOf": [
               {
