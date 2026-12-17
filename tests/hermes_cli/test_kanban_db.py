@@ -166,6 +166,15 @@ def test_connect_migrates_legacy_db_before_optional_column_indexes(tmp_path):
     assert "idx_tasks_tenant" in indexes
     assert "idx_tasks_idempotency" in indexes
     assert "idx_events_run" in indexes
+    # The additive external_ref column and its non-unique index, on a board
+    # that predates both. The column is last so the trailing order matches a
+    # fresh SCHEMA_SQL; the index is created after the ALTER, never before.
+    assert "external_ref" in task_columns
+    assert "idx_tasks_external_ref" in indexes
+    ddl = migrated.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='tasks'"
+    ).fetchone()[0]
+    assert "external_ref TEXT COLLATE NOCASE" in ddl
 
 
 # ---------------------------------------------------------------------------

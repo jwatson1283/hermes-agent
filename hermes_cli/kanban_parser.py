@@ -181,6 +181,12 @@ _SPECS = [
         _arg("--idempotency-key",
              help="Dedup key. If a non-archived task with this key exists, "
                   "its id is returned instead of creating a duplicate."),
+        _arg("--external-ref",
+             help="External tracker ref, '<provider>:<locator>' (e.g. "
+                  "'gh:NousResearch/hermes-agent#issue-150472', 'linear:ENG-123'). "
+                  "Independent of --idempotency-key: it never defaults either, "
+                  "and many cards may share one ref. '' / omitted means none. "
+                  "Bare URLs are rejected — pass 'url:<href>'."),
         _arg("--max-runtime",
              help="Per-task runtime cap. Accepts seconds (300) or durations (90s, "
                   "30m, 2h, 1d). When exceeded, the dispatcher SIGTERMs (then "
@@ -238,6 +244,10 @@ _SPECS = [
         _arg("--tenant"),
         _arg("--session",
              help="Filter by originating chat/agent session id (set on tasks created from inside an ACP loop)"),
+        _arg("--external-ref",
+             help="Filter by exact external_ref ('<provider>:<locator>'), e.g. 'gh:o/r#issue-1'"),
+        _arg("--external-ref-prefix",
+             help="Filter by external_ref prefix, e.g. 'gh:o/r#issue-'"),
         _arg("--archived", action="store_true", help="Include archived tasks"),
         _json_flag(),
         _arg("--sort", choices=sorted(kb.VALID_SORT_ORDERS.keys()),
@@ -309,6 +319,11 @@ _SPECS = [
         _arg("--title", help="Replace the task title"),
         _arg("--body", help="Replace the task body"),
         _arg("--priority", type=int, help="Replace the task priority"),
+        _arg("--external-ref",
+             help="Replace the card's external tracker ref ('<provider>:<locator>'); "
+                  "'' clears it"),
+        _arg("--clear-external-ref", action="store_true",
+             help="Set the card's external_ref to NULL"),
         _arg("--result", help="Backfilled task result text for a done task"),
         *_STEP_HANDOFF,
     ], help="Edit task fields or recovery fields on an already-completed task"),

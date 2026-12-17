@@ -913,6 +913,9 @@ _LATER_TASK_COLUMNS = (
     ("worker_started_at", "worker_started_at INTEGER"),
     # Wake deadline (epoch) of a ``scheduled`` park; NULL = woken only by unblock.
     ("scheduled_until", "scheduled_until INTEGER"),
+    # External tracker / issue ref ('<provider>:<locator>'), NULL = none. Added
+    # last so legacy boards get the same trailing column order as fresh ones.
+    ("external_ref", "external_ref TEXT COLLATE NOCASE"),
 )
 
 _NOTIFY_SUB_COLUMNS = (
@@ -981,6 +984,12 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_tenant ON tasks(tenant)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_idempotency ON tasks(idempotency_key)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_session_id ON tasks(session_id)")
+    # The external_ref index is created here, not in SCHEMA_SQL: SCHEMA_SQL runs
+    # before _migrate_add_optional_columns on legacy boards (missing column),
+    # and CREATE INDEX over a missing column aborts init. The column's DDL stays
+    # byte-identical to SCHEMA_SQL (ALTER stores it verbatim); the index follows
+    # the column in both paths, via IF NOT EXISTS.
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_external_ref ON tasks(external_ref)")
 
     # task_events.run_id back-fills as NULL for historical events (they predate
     # runs and can't be attributed).

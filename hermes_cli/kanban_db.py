@@ -615,6 +615,11 @@ class Task:
     project_id: Optional[str] = None
     result: Optional[str] = None
     idempotency_key: Optional[str] = None
+    # External tracker / issue reference: ``<provider>:<locator>`` (e.g.
+    # ``gh:NousResearch/hermes-agent#issue-150472``). One ref per card; several
+    # cards may share one. NULL = no external object. Independent of
+    # ``idempotency_key``, which stays a pure create-once token.
+    external_ref: Optional[str] = None
     # Column semantics: see SCHEMA_SQL.
     consecutive_failures: int = 0
     worker_pid: Optional[int] = None
@@ -669,13 +674,15 @@ _TASK_REQUIRED_COLUMNS = (
 _TASK_EPOCH_COLUMNS = ("created_at", "started_at", "completed_at", "claim_expires", "last_heartbeat_at", "scheduled_until")
 # Later-added columns read as NULL when absent from the row.
 _TASK_OPTIONAL_COLUMNS = (
-    "branch_name", "project_id", "tenant", "result", "idempotency_key", "worker_pid",
+    "branch_name", "project_id", "tenant", "result", "idempotency_key",
+    "worker_pid",
     "max_runtime_seconds", "current_run_id", "workflow_template_id",
     "current_step_key", "max_retries", "session_id", "completion_contract",
 )
 # Text columns where "" is stored/read as "not set".
 _TASK_EMPTY_IS_NULL_COLUMNS = (
     "model_override", "provider_override", "reasoning_effort", "goal_max_turns", "block_kind",
+    "external_ref",
 )
 
 
@@ -880,7 +887,14 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- Wake deadline (epoch) set by ``schedule_task`` from ``--until`` / a
     -- SCHEDULED_UNTIL marker; the dispatcher tick wakes due parks. NULL =
     -- event-park, woken only by unblock.
-    scheduled_until      INTEGER
+    scheduled_until       INTEGER          -- epoch wake deadline of a ``scheduled`` park
+    -- External tracker / issue reference: ``<provider>:<locator>`` (e.g.
+    -- ``gh:NousResearch/hermes-agent#issue-150472``). One ref per card; many
+    -- cards may share one (split work / follow-ups). NULL = no external object.
+    -- Independent of ``idempotency_key``, which stays a pure create-once token.
+    -- COLLATE NOCASE so equality/prefix lookups are case-insensitive; the index
+    -- is non-unique for the same reason.
+    external_ref         TEXT COLLATE NOCASE
 );
 
 CREATE TABLE IF NOT EXISTS task_links (
@@ -1014,6 +1028,54 @@ def _host_prefix() -> str:
 
 # --- Task creation / mutation ---
 
+_EXTERNAL_REF_MAX_LEN = 512
+_EXTERNAL_REF_RE = re.compile(r"^(?P<provider>[A-Za-z][A-Za-z0-9+._-]*):(?P<locator>[^\s:][^\s]*)$")
+_GH_REF_RE = re.compile(
+    r"^(?P<owner>[^/#\s]+)/(?P<repo>[^/#\s]+)#(?P<kind>issue|pr|advisory)-"
+    r"(?P<id>[A-Za-z0-9][A-Za-z0-9._-]*)$",
+    re.IGNORECASE,
+)
+
+
+def normalize_external_ref(raw: Optional[str]) -> Optional[str]:
+    """Canonicalize an external tracker reference, or None for "no ref".
+
+    Shape is ``<provider>:<locator>``; ``gh`` additionally requires the locator
+    to be ``owner/repo#issue-<id>`` / ``#pr-<id>`` / ``#advisory-<id>`` (kind is
+    lowercased, owner/repo/id kept verbatim). A bare URL is refused — callers
+    pass ``url:<href>`` explicitly so the ref is never ambiguous about which
+    object it names. ``""``/whitespace-only normalizes to NULL rather than
+    raising, matching the "empty means unset" convention of the other text
+    columns. ``ValueError`` for anything malformed.
+    """
+    if raw is None:
+        return None
+    ref = str(raw).strip()
+    if not ref:
+        return None
+    if len(ref) > _EXTERNAL_REF_MAX_LEN:
+        raise ValueError(f"external_ref longer than {_EXTERNAL_REF_MAX_LEN} chars")
+    if ref.lower().startswith(("http://", "https://")):
+        raise ValueError(
+            "pass tracker refs as '<provider>:<locator>' (e.g. 'gh:o/r#issue-1'), "
+            "or 'url:<href>' for a bare link"
+        )
+    m = _EXTERNAL_REF_RE.match(ref)
+    if not m:
+        raise ValueError(f"external_ref must look like '<provider>:<locator>' (got {raw!r})")
+    provider = m["provider"].lower()
+    locator = m["locator"]
+    if provider == "gh":
+        g = _GH_REF_RE.match(locator)
+        if not g:
+            raise ValueError(
+                "gh refs must be 'gh:owner/repo#issue-N', '#pr-N' or '#advisory-ID' "
+                f"(got {raw!r})"
+            )
+        locator = f"{g['owner']}/{g['repo']}#{g['kind'].lower()}-{g['id']}"
+    return f"{provider}:{locator}"
+
+
 def _validate_model_override(model: Optional[str], provider: Optional[str]) -> tuple[Optional[str], Optional[str]]:
     """Strip both; a provider without a model is rejected (a bare ``--provider``
     would re-resolve the profile's model against another backend — exactly
@@ -1120,6 +1182,7 @@ def create_task(
     workspace_kind: Optional[str] = None, workspace_path: Optional[str] = None,
     branch_name: Optional[str] = None, tenant: Optional[str] = None, priority: int = 0,
     parents: Iterable[str] = (), triage: bool = False, idempotency_key: Optional[str] = None,
+    external_ref: Optional[str] = None,
     max_runtime_seconds: Optional[int] = None, skills: Optional[Iterable[str]] = None,
     max_retries: Optional[int] = None, model_override: Optional[str] = None,
     provider_override: Optional[str] = None, reasoning_effort: Optional[str] = None,
@@ -1134,7 +1197,9 @@ def create_task(
     Status: ``ready`` unless a parent is not ``done`` (``todo``); ``triage=True``
     forces ``triage``; ``initial_status="blocked"`` parks it for human ops.
     ``idempotency_key``: an existing non-archived task with the key is returned
-    instead of a duplicate. ``max_runtime_seconds``: cap before the dispatcher
+    instead of a duplicate. ``external_ref``: an independent optional
+    ``<provider>:<locator>`` link to an external tracker object (NULL = none);
+    it never defaults the idempotency key or vice versa. ``max_runtime_seconds``: cap before the dispatcher
     SIGTERMs and re-queues. ``model_override``/``provider_override`` pin the
     worker model (provider requires model); ``reasoning_effort`` is independent.
     ``creator_task_id``: inherit durable session/subscriptions independently of
@@ -1151,6 +1216,7 @@ def create_task(
     completion_contract = validate_contract(completion_contract)
     model_override, provider_override = _validate_model_override(model_override, provider_override)
     reasoning_effort = normalize_reasoning_effort(reasoning_effort)
+    external_ref = normalize_external_ref(external_ref)
     assignee = _canonical_assignee(assignee)
     if not title or not title.strip():
         raise ValueError("title is required")
@@ -1222,17 +1288,23 @@ def create_task(
                     INSERT INTO tasks (
                         id, title, body, assignee, status, priority,
                         created_by, created_at, workspace_kind, workspace_path,
-                        branch_name, project_id, tenant, idempotency_key,
+                        branch_name, project_id, tenant, idempotency_key, external_ref,
                         max_runtime_seconds,
                         skills, max_retries, model_override, provider_override,
                         reasoning_effort,
                         goal_mode, goal_max_turns, session_id, completion_contract
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (
+                        ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?
+                    )
                     """,
                     (
                         task_id, title.strip(), body, assignee, task_status, priority,
                         created_by, now, workspace_kind, workspace_path,
-                        branch_name, project_id, tenant, idempotency_key,
+                        branch_name, project_id, tenant, idempotency_key, external_ref,
                         _opt_int(max_runtime_seconds),
                         json.dumps(skills_list) if skills_list is not None else None,
                         _opt_int(max_retries), model_override, provider_override, reasoning_effort,
@@ -1259,6 +1331,7 @@ def create_task(
                         "goal_mode": bool(goal_mode) or None,
                         "model_override": model_override,
                         "provider_override": provider_override,
+                        "external_ref": external_ref,
                     },
                 )
                 if task_status == "blocked":
@@ -1383,7 +1456,13 @@ def list_tasks(
     tenant: Optional[str] = None, session_id: Optional[str] = None, include_archived: bool = False,
     limit: Optional[int] = None, order_by: Optional[str] = None,
     workflow_template_id: Optional[str] = None, current_step_key: Optional[str] = None,
+    external_ref: Optional[str] = None, external_ref_prefix: Optional[str] = None,
 ) -> list[Task]:
+    # ``""`` means "no ref" on the write path; treat it the same way here so a
+    # caller passing an empty string gets the unfiltered-by-ref result rather
+    # than a silent zero-row match on NULL.
+    if external_ref == "":
+        external_ref = None
     if status is not None and status not in VALID_STATUSES:
         raise ValueError(f"status must be one of {sorted(VALID_STATUSES)}")
     query = "SELECT * FROM tasks WHERE 1=1"
@@ -1391,11 +1470,17 @@ def list_tasks(
     for col, val in (
         ("assignee", _canonical_assignee(assignee)), ("status", status), ("tenant", tenant),
         ("session_id", session_id), ("workflow_template_id", workflow_template_id),
-        ("current_step_key", current_step_key),
+        ("current_step_key", current_step_key), ("external_ref", external_ref),
     ):
         if val is not None:
             query += f" AND {col} = ?"
             params.append(val)
+    if external_ref_prefix is not None:
+        # LIKE metacharacters are literal in the prefix; the pattern still starts
+        # with a non-wildcard so the idx_tasks_external_ref range scan applies.
+        escaped = external_ref_prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        query += " AND external_ref LIKE ? ESCAPE '\\'"
+        params.append(escaped + "%")
     if not include_archived and status != "archived":
         query += " AND status != 'archived'"
     if order_by is not None:
@@ -3012,12 +3097,21 @@ def edit_task(
     body: Optional[str] = None, priority: Optional[int] = None,
     result: Optional[str] = None, summary: Optional[str] = None,
     metadata: Optional[dict] = None, board: Optional[str] = None,
+    external_ref: Optional[str] = None, clear_external_ref: bool = False,
 ) -> bool:
-    """Edit task fields, optionally backfilling a completed task's result."""
+    """Edit task fields, optionally backfilling a completed task's result.
+
+    ``external_ref`` sets the card's tracker ref (normalized; ``""`` clears it)
+    and ``clear_external_ref`` forces NULL. ``None`` means "don't touch", so a
+    caller holding an Optional can distinguish the two.
+    """
+    external_ref_value = None if clear_external_ref else normalize_external_ref(external_ref)
     changed_fields = [
         field for field, value in (("title", title), ("body", body), ("priority", priority))
         if value is not None
     ]
+    if clear_external_ref or external_ref is not None:
+        changed_fields.append("external_ref")
     with write_txn(conn):
         status = _task_status(conn, task_id)
         if status is None or (result is not None and status != "done"):
@@ -3032,6 +3126,9 @@ def edit_task(
             assignments.append("result = ?")
             params.append(result)
             changed_fields.append("result")
+        if clear_external_ref or external_ref is not None:
+            assignments.append("external_ref = ?")
+            params.append(external_ref_value)
         if not assignments:
             return False
         conn.execute(
@@ -3074,7 +3171,8 @@ def edit_task(
             _append_event(
                 conn, task_id, "edited",
                 {
-                    "fields": ["result", "summary"] + (["metadata"] if metadata is not None else []),
+                    "fields": ["result", "summary"] + (["metadata"] if metadata is not None else [])
+                + (["external_ref"] if clear_external_ref or external_ref is not None else []),
                     "result_len": len(result) if result else 0,
                     "summary": _first_line(handoff_summary, 400) or None,
                 },

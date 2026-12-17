@@ -435,17 +435,17 @@ def _opt_int(value: Any, default: Optional[int] = None) -> Optional[int]:
 
 _TASK_FIELDS = tuple(
     "id title body assignee status tenant priority workspace_kind workspace_path created_by "
-    "created_at started_at completed_at result current_run_id model_override "
+    "created_at started_at completed_at result external_ref current_run_id model_override "
     "provider_override completion_contract last_failure_error".split())
 _TASK_SUMMARY_FIELDS = tuple(
     "id title assignee status priority tenant workspace_kind workspace_path project_id created_by "
-    "created_at started_at completed_at current_run_id model_override provider_override".split())
+    "created_at started_at completed_at external_ref current_run_id model_override provider_override".split())
 _RUN_FIELDS = tuple("id profile status outcome summary error metadata started_at ended_at".split())
 _COMMENT_FIELDS = ("author", "body", "created_at")
 _EVENT_FIELDS = ("kind", "payload", "created_at", "run_id")
 _ATTACHMENT_FIELDS = tuple(
     "id filename content_type size uploaded_by stored_path created_at".split())
-_CREATED_FIELDS = ("status", "workspace_kind", "workspace_path", "project_id")
+_CREATED_FIELDS = ("status", "workspace_kind", "workspace_path", "project_id", "external_ref")
 
 
 def _fields(obj: Any, names: tuple[str, ...]) -> dict[str, Any]:
@@ -483,7 +483,8 @@ _GOAL_GATE_MESSAGES = {
     "kanban_complete": {
         "blocked": (
             "Goal completion rejected: judge ruled the goal unachievable — {reason}. The task "
-            "will NOT complete silently. Either re-scope the task with kanban_edit, or record "
+            "will NOT complete silently. Either re-scope it with `hermes kanban edit <id> "
+            "--title/--body/--priority/--external-ref`, or record "
             "the block with kanban_block and hand the decision to a human / reviewer."),
         "continue": (
             "Goal completion rejected by judge: {reason}. To proceed, either: (1) provide "
@@ -740,7 +741,9 @@ def _handle_list(args: dict, **kw) -> str:
         # One extra row lets the output report truncation without dumping the board.
         rows = kb.list_tasks(
             conn, assignee=args.get("assignee"), status=args.get("status"),
-            tenant=args.get("tenant"), include_archived=include_archived, limit=limit + 1)
+            tenant=args.get("tenant"), include_archived=include_archived, limit=limit + 1,
+            external_ref=args.get("external_ref"),
+            external_ref_prefix=args.get("external_ref_prefix"))
         truncated = len(rows) > limit
         tasks = rows[:limit]
         return json.dumps({
@@ -1179,6 +1182,7 @@ def _handle_create(args: dict, **kw) -> str:
             project_source_task_id=project_source_task_id, triage=triage,
             creator_task_id=self_tid,
             idempotency_key=args.get("idempotency_key"),
+            external_ref=args.get("external_ref"),
             max_runtime_seconds=_opt_int(args.get("max_runtime_seconds")), skills=skills,
             model_override=model_override, provider_override=provider_override,
             goal_mode=goal_mode, goal_max_turns=_opt_int(args.get("goal_max_turns")),

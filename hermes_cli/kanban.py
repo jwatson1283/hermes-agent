@@ -368,7 +368,8 @@ def _cmd_create(args: argparse.Namespace) -> int:
             project_id=getattr(args, "project", None), tenant=args.tenant, priority=args.priority,
             parents=tuple(args.parent or ()), triage=bool(getattr(args, "triage", False)),
             idempotency_key=getattr(args, "idempotency_key", None),
-            max_runtime_seconds=max_runtime, skills=getattr(args, "skills", None) or None,
+            external_ref=getattr(args, "external_ref", None), max_runtime_seconds=max_runtime,
+            skills=getattr(args, "skills", None) or None,
             max_retries=max_retries, model_override=getattr(args, "model_override", None),
             provider_override=getattr(args, "provider_override", None),
             goal_mode=bool(getattr(args, "goal_mode", False)),
@@ -427,6 +428,8 @@ def _cmd_list(args: argparse.Namespace) -> int:
             conn, assignee=assignee, status=args.status, tenant=args.tenant, session_id=args.session,
             include_archived=args.archived, order_by=getattr(args, "sort", None),
             workflow_template_id=args.workflow_template_id, current_step_key=args.current_step_key,
+            external_ref=getattr(args, "external_ref", None),
+            external_ref_prefix=getattr(args, "external_ref_prefix", None),
         )
     if _json_out(args, [_task_to_dict(t) for t in tasks]):
         return 0
@@ -951,10 +954,15 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     title = getattr(args, "title", None)
     body = getattr(args, "body", None)
     priority = getattr(args, "priority", None)
+    external_ref = getattr(args, "external_ref", None)
+    clear_external_ref = bool(getattr(args, "clear_external_ref", False))
+    if external_ref is not None and clear_external_ref:
+        return _err("kanban edit: --external-ref and --clear-external-ref are mutually exclusive", 2)
     if result is None and (summary is not None or raw_metadata is not None):
         return _err("kanban edit: --summary and --metadata require --result", 2)
-    if all(value is None for value in (title, body, priority, result)):
-        return _err("kanban edit: provide --title, --body, --priority, or --result", 2)
+    if all(value is None for value in (title, body, priority, result, external_ref)) \
+            and not clear_external_ref:
+        return _err("kanban edit: provide --title, --body, --priority, --external-ref, or --result", 2)
     metadata, rc = _parse_metadata_flag(raw_metadata)
     if rc:
         return rc
@@ -962,6 +970,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         ok = kb.edit_task(
             conn, args.task_id, title=title, body=body, priority=priority,
             result=result, summary=summary, metadata=metadata,
+            external_ref=external_ref, clear_external_ref=clear_external_ref,
         )
     return _ok_or_err(
         ok,

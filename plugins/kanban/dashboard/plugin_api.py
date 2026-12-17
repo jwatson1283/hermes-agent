@@ -467,6 +467,8 @@ class CreateTaskBody(BaseModel):
     parents: list[str] = Field(default_factory=list)
     triage: bool = False
     idempotency_key: Optional[str] = None
+    # External tracker ref, '<provider>:<locator>' (independent of idempotency_key).
+    external_ref: Optional[str] = None
     max_runtime_seconds: Optional[int] = None
     skills: Optional[list[str]] = None
     goal_mode: bool = False
@@ -596,6 +598,10 @@ class UpdateTaskBody(BaseModel):
     clear_model_override: bool = False
     reasoning_effort: Optional[str] = None
     clear_reasoning_effort: bool = False
+    # External tracker ref (independent of idempotency_key). In a PATCH None
+    # means "not sent"; "" or clear_external_ref=True sets it to NULL.
+    external_ref: Optional[str] = None
+    clear_external_ref: bool = False
 
 
 class BulkTaskBody(BaseModel):
@@ -755,6 +761,11 @@ def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Qu
                 _require_ok(ok)
         if payload.priority is not None:
             _set_priority(conn, task_id, payload.priority, board)
+        if payload.external_ref is not None or payload.clear_external_ref:
+            # None = not sent, ""/clear_external_ref = NULL (edit_task's tri-state).
+            _require_ok(kanban_db.edit_task(
+                conn, task_id, external_ref=payload.external_ref,
+                clear_external_ref=payload.clear_external_ref, board=board))
         if payload.title is not None or payload.body is not None:
             _patch_title_body(conn, task_id, payload, board)
         updated = kanban_db.get_task(conn, task_id)

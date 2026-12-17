@@ -83,6 +83,13 @@ KANBAN_LIST_SCHEMA = _schema(
             "description": "Optional task status filter.",
         },
         "tenant": _prop("string", "Optional tenant/project namespace filter."),
+        "external_ref": _prop("string", (
+                "Optional exact external_ref filter, "
+                "'<provider>:<locator>'."
+        )),
+        "external_ref_prefix": _prop("string", (
+                "Optional external_ref prefix filter (e.g. 'gh:NousResearch/hermes-agent#')."
+        )),
         "include_archived": {**_prop("boolean", "Include archived tasks."), "default": False},
         "limit": {**_prop("integer", "Optional maximum rows to return."),
                   "default": KANBAN_LIST_DEFAULT_LIMIT, "maximum": KANBAN_LIST_MAX_LIMIT},
@@ -462,6 +469,15 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "If a non-archived task with this key already "
                 "exists, return that task's id instead of creating "
                 "a duplicate. Useful for retry-safe automation."
+        )),
+        "external_ref": _prop("string", (
+                "Optional external tracker link, '<provider>:<locator>' "
+                "(e.g. 'gh:NousResearch/hermes-agent#issue-150472' or "
+                "'linear:ENG-123'). Independent of idempotency_key and "
+                "never defaults either: NULL means no external object. "
+                "gh refs must be 'gh:owner/repo#issue-N', '#pr-N' or "
+                "'#advisory-ID'; bare URLs are rejected — pass "
+                "'url:<href>' instead."
         )),
         "max_runtime_seconds": _prop("integer", (
                 "Per-task runtime cap. When exceeded, the "
