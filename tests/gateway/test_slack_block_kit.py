@@ -396,6 +396,60 @@ class TestStyleWrappingCodeAndLinks:
             if e["type"] == "text"
         ), [e for e in elements if e["type"] == "text"]
 
+    def _expected_bullet_block(
+        self, style_key: str, target: str, label: str
+    ) -> list[dict]:
+        """Exact Block Kit for a single bullet item.
+
+        Built from the documented rich_text shape rather than from the parser,
+        so segmentation and element order are pinned too, not just the style
+        flags of each element.
+        """
+        text_style = {style_key: True}
+        if target == "code":
+            content = [
+                {"type": "text", "text": "alpha ", "style": text_style},
+                {"type": "text", "text": "code", "style": {**text_style, "code": True}},
+                {"type": "text", "text": " tail", "style": text_style},
+            ]
+        else:
+            content = [
+                {"type": "text", "text": "alpha ", "style": text_style},
+                {
+                    "type": "link",
+                    "url": "https://example.com",
+                    "text": label,
+                    "style": text_style,
+                },
+                {"type": "text", "text": " tail", "style": text_style},
+            ]
+        return [
+            {
+                "type": "rich_text",
+                "elements": [
+                    {
+                        "type": "rich_text_list",
+                        "style": "bullet",
+                        "indent": 0,
+                        "elements": [
+                            {"type": "rich_text_section", "elements": content}
+                        ],
+                    }
+                ],
+            }
+        ]
+
+    @pytest.mark.parametrize("style_key,open_delim", [(s, o) for s, o, _ in STYLES])
+    @pytest.mark.parametrize("target,source,plain", TARGETS)
+    def test_exact_block_kit_structure(
+        self, style_key, open_delim, target, source, plain
+    ):
+        label = "label" if target == "md_link" else "slack"
+        md = f"- {open_delim}alpha {source} tail{open_delim}"
+        assert render_blocks(md) == self._expected_bullet_block(
+            style_key, target, label
+        )
+
     @pytest.mark.parametrize("style,open_delim,close_delim", STYLES)
     @pytest.mark.parametrize("target,source,plain", TARGETS)
     def test_style_wraps_inline_code_and_links(
@@ -528,6 +582,29 @@ class TestStyleWrappingCodeAndLinks:
         code = next(e for e in elements if e.get("style", {}).get("code"))
         assert code["style"]["bold"] is True
 
+    def test_exact_quote_block_structure(self):
+        # One bullet's worth of nesting is covered above; the quote container is
+        # pinned exactly so a shape change there cannot slip through.
+        assert render_blocks("> **bold `code` tail**") == [
+            {
+                "type": "rich_text",
+                "elements": [
+                    {
+                        "type": "rich_text_quote",
+                        "elements": [
+                            {"type": "text", "text": "bold ", "style": {"bold": True}},
+                            {
+                                "type": "text",
+                                "text": "code",
+                                "style": {"bold": True, "code": True},
+                            },
+                            {"type": "text", "text": " tail", "style": {"bold": True}},
+                        ],
+                    }
+                ],
+            }
+        ]
+
     def test_table_cell_preserves_style_around_code(self):
         blocks = render_blocks("| **bold `code`** | x |\n| --- | --- |")
         table = next(b for b in blocks if b["type"] == "table")
@@ -538,6 +615,46 @@ class TestStyleWrappingCodeAndLinks:
         self._assert_no_delimiters(elements)
         code = next(e for e in elements if e.get("style", {}).get("code"))
         assert code["style"]["bold"] is True
+
+    def test_exact_table_cell_structure(self):
+        assert render_blocks("| **bold `code`** | x |\n| --- | --- |") == [
+            {
+                "type": "table",
+                "rows": [
+                    [
+                        {
+                            "type": "rich_text",
+                            "elements": [
+                                {
+                                    "type": "rich_text_section",
+                                    "elements": [
+                                        {
+                                            "type": "text",
+                                            "text": "bold ",
+                                            "style": {"bold": True},
+                                        },
+                                        {
+                                            "type": "text",
+                                            "text": "code",
+                                            "style": {"bold": True, "code": True},
+                                        },
+                                    ],
+                                }
+                            ],
+                        },
+                        {
+                            "type": "rich_text",
+                            "elements": [
+                                {
+                                    "type": "rich_text_section",
+                                    "elements": [{"type": "text", "text": "x"}],
+                                }
+                            ],
+                        },
+                    ]
+                ],
+            }
+        ]
 
     def test_mention_in_emphasis_stays_unstyled(self):
         elements = self._bullet_elements("- **ping <@U123> now**")
