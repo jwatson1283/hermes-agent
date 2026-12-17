@@ -107,10 +107,15 @@ export function filterCatalog(
   )
 }
 
+/** Sort by the displayed name in the display locale, tying back to the English name so a tie
+ *  in one language stays stable instead of jumbling on refetch. */
+const compareByName = (a: CatalogEntry, b: CatalogEntry, locale: string) =>
+  a.name.localeCompare(b.name, locale) || a.nameEn.localeCompare(b.nameEn, 'en')
+
 /** Returns a new array; `discover` keeps the feed's curated order. `relevance` is most starred
  *  first, keeping feed order among equal or unknown stars; rankCatalogMatches puts the name-first
  *  search tiers on top of whichever order is chosen. */
-export function sortCatalog(entries: CatalogEntry[], sort: CatalogSort, kind: CatalogKind) {
+export function sortCatalog(entries: CatalogEntry[], sort: CatalogSort, kind: CatalogKind, locale = 'en') {
   if (sort === 'discover') {
     return entries
   }
@@ -124,21 +129,21 @@ export function sortCatalog(entries: CatalogEntry[], sort: CatalogSort, kind: Ca
   }
 
   if (sort === 'usage') {
-    return [...entries].sort((a, b) => (b.usage ?? -1) - (a.usage ?? -1) || a.name.localeCompare(b.name))
+    return [...entries].sort((a, b) => (b.usage ?? -1) - (a.usage ?? -1) || compareByName(a, b, locale))
   }
 
   if (sort === 'name') {
-    return [...entries].sort((a, b) => a.name.localeCompare(b.name))
+    return [...entries].sort((a, b) => compareByName(a, b, locale))
   }
 
   if (sort === 'stars') {
-    return [...entries].sort((a, b) => (b.stars ?? -1) - (a.stars ?? -1) || a.name.localeCompare(b.name))
+    return [...entries].sort((a, b) => (b.stars ?? -1) - (a.stars ?? -1) || compareByName(a, b, locale))
   }
 
   const field = sort === 'newest' ? 'addedAt' : 'updatedAt'
   const time = new Map(entries.map(entry => [entry.id, Date.parse(entry[field] ?? '') || 0]))
 
-  return [...entries].sort((a, b) => time.get(b.id)! - time.get(a.id)! || a.name.localeCompare(b.name))
+  return [...entries].sort((a, b) => time.get(b.id)! - time.get(a.id)! || compareByName(a, b, locale))
 }
 
 // Relevance tiers, best first. A displayed name beats metadata; free-text mentions come last.

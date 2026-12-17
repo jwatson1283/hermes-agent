@@ -65,7 +65,7 @@ import { useSettingsGatewayRequest } from '../../settings/settings-owner-request
 import { useDeepLinkHighlight } from '../../settings/use-deep-link-highlight'
 import { CatalogAlert } from '../catalog/catalog-alert'
 import { CatalogBrowser } from '../catalog/catalog-browser'
-import { type CatalogEntry, parseCatalog } from '../catalog/catalog-data'
+import { type CatalogEntry, catalogQueryKey, parseCatalog } from '../catalog/catalog-data'
 import { CatalogSwitch } from '../catalog/catalog-switch'
 
 import { DesktopHalfMismatchNotice, DesktopHalfRefusalNotice } from './desktop-half-mismatch'
@@ -151,7 +151,7 @@ function installAgentHalfHere(record: PluginRecord, profile: null | string) {
   // generic Verified badge.
   const tier = origin.catalogName
     ? queryClient
-        .getQueryData<CatalogEntry[]>(['public-catalog', 'plugins'])
+        .getQueryData<CatalogEntry[]>(catalogQueryKey('plugins'))
         ?.find(entry => entry.name === origin.catalogName)?.source
     : undefined
 

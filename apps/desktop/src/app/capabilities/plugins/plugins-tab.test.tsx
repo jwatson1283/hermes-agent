@@ -71,7 +71,7 @@ const weatherEntry = {
 }
 
 function seedCatalog(entries = [weatherEntry]) {
-  queryClient.setQueryData(['public-catalog', 'plugins'], parseCatalog('plugins', entries))
+  queryClient.setQueryData(['public-catalog', 'plugins', 'en'], parseCatalog('plugins', entries))
 }
 
 async function selectCatalogEntry(name: string) {
@@ -1024,9 +1024,9 @@ describe('PluginsTab catalog UX', () => {
     })
 
     it('does not show the library\'s failure: it never asked for the library', async () => {
-      queryClient.setQueryData(['public-catalog', 'plugins'], undefined)
+      queryClient.setQueryData(['public-catalog', 'plugins', 'en'], undefined)
       await queryClient
-        .fetchQuery({ queryKey: ['public-catalog', 'plugins'], queryFn: () => Promise.reject(new Error('catalog down')), retry: false })
+        .fetchQuery({ queryKey: ['public-catalog', 'plugins', 'en'], queryFn: () => Promise.reject(new Error('catalog down')), retry: false })
         .catch(() => undefined)
       $agentPlugins.set([])
       requestGateway.mockImplementation(async () => ({ plugins: [] }))

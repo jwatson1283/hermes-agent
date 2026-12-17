@@ -169,8 +169,8 @@ beforeEach(() => {
   // Single profile by default → the scope selector stays hidden (>1 gate),
   // so existing tests see unchanged single-profile behavior.
   getProfiles.mockResolvedValue({ profiles: [{ name: 'default', is_default: true }] })
-  queryClient.setQueryData(['public-catalog', 'skills'], [])
-  queryClient.setQueryData(['public-catalog', 'plugins'], [])
+  queryClient.setQueryData(['public-catalog', 'skills', 'en'], [])
+  queryClient.setQueryData(['public-catalog', 'plugins', 'en'], [])
 })
 
 afterEach(() => {
@@ -308,7 +308,7 @@ describe('CapabilitiesView tabs', { timeout: 60_000 }, () => {
     const git = TRANSLATIONS.en.settings.plugins.installModal.installFromGit
 
     const pinned = async (props: ComponentProps<typeof CapabilitiesView>) => {
-      queryClient.setQueryData(['public-catalog', 'plugins'], parseCatalog('plugins', [library]))
+      queryClient.setQueryData(['public-catalog', 'plugins', 'en'], parseCatalog('plugins', [library]))
       await act(async () => {
         render(
           <QueryClientProvider client={queryClient}>
@@ -665,7 +665,7 @@ describe('CapabilitiesView toolset management', { timeout: 60_000 }, () => {
       { name: 'web-research', description: 'Research', enabled: true, category: 'research' }
     ])
     queryClient.setQueryData(
-      ['public-catalog', 'skills'],
+      ['public-catalog', 'skills', 'en'],
       parseCatalog('skills', [
         { name: 'web-research', source: 'official', identifier: 'official/research/web-research' },
         { name: 'gif-search', source: 'official', identifier: 'official/gifs/gif-search' }
@@ -941,7 +941,7 @@ describe('CapabilitiesView toolset management', { timeout: 60_000 }, () => {
       }
     ])
     queryClient.setQueryData(
-      ['public-catalog', 'skills'],
+      ['public-catalog', 'skills', 'en'],
       parseCatalog('skills', [
         { name: 'docx', source: 'ClawHub', identifier: 'wordpro' },
         { name: 'gif-search', source: 'ClawHub', identifier: 'gif-raccoon' }
@@ -991,7 +991,7 @@ describe('CapabilitiesView toolset management', { timeout: 60_000 }, () => {
       ['agent-git-oracle', 'pdf'].map(name => ({ name, description: name, enabled: true, usage: 0, provenance: 'hub' }))
     )
     queryClient.setQueryData(
-      ['public-catalog', 'skills'],
+      ['public-catalog', 'skills', 'en'],
       parseCatalog('skills', [
         { name: 'Agent Git Oracle', source: 'ClawHub', identifier: 'agent-git-oracle' },
         { name: 'My Pdf', source: 'ClawHub', identifier: 'my-pdf' }
@@ -1229,7 +1229,7 @@ describe('Hermes Market two-row header (HADESK-336)', { timeout: 60_000 }, () =>
   }))
 
   it('puts the tab actions on the tab row and the query toolbar on the row below', async () => {
-    queryClient.setQueryData(['public-catalog', 'plugins'], parseCatalog('plugins', library))
+    queryClient.setQueryData(['public-catalog', 'plugins', 'en'], parseCatalog('plugins', library))
     await renderCapabilities()
 
     await waitFor(() => expect(screen.getByRole('textbox', { name: 'Search plugins' })).toBeTruthy())
@@ -1342,7 +1342,7 @@ describe('Hermes Market two-row header (HADESK-336)', { timeout: 60_000 }, () =>
 
   it('keeps both rows in place and stays in card view when a saved list layout exists', async () => {
     $catalogCardView.set(false)
-    queryClient.setQueryData(['public-catalog', 'plugins'], parseCatalog('plugins', library))
+    queryClient.setQueryData(['public-catalog', 'plugins', 'en'], parseCatalog('plugins', library))
     const { container } = await renderCapabilities()
     const bar = slot('page-sticky-bar')!
     const tabRow = slot('page-sticky-row')!
@@ -1365,7 +1365,7 @@ describe('Hermes Market two-row header (HADESK-336)', { timeout: 60_000 }, () =>
 
   it('stands Sort beside Filters on Skills, never inside the Filters popover', async () => {
     queryClient.setQueryData(
-      ['public-catalog', 'skills'],
+      ['public-catalog', 'skills', 'en'],
       parseCatalog(
         'skills',
         ['alpha-skill', 'beta-skill'].map(name => ({

@@ -173,8 +173,8 @@ beforeEach(() => {
   editLearningNode.mockResolvedValue({ message: 'updated', ok: true })
   setSkillLocked.mockImplementation(async (name: string, locked: boolean) => ({ locked, name, ok: true }))
   setSkillEnabled.mockImplementation(async (name: string, enabled: boolean) => ({ enabled, name, ok: true }))
-  queryClient.setQueryData(['public-catalog', 'skills'], [])
-  queryClient.setQueryData(['public-catalog', 'plugins'], [])
+  queryClient.setQueryData(['public-catalog', 'skills', 'en'], [])
+  queryClient.setQueryData(['public-catalog', 'plugins', 'en'], [])
 })
 
 afterEach(() => {

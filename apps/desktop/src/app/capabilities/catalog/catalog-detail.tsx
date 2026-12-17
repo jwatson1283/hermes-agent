@@ -110,6 +110,20 @@ export function CatalogDetail({
       <p className="whitespace-pre-wrap break-words text-[length:var(--conversation-caption-font-size)] leading-relaxed text-(--ui-text-secondary)">
         {entry.description}
       </p>
+      {entry.locale !== 'en' &&
+        (entry.nameEn !== entry.name || entry.descriptionEn !== entry.description) && (
+          // Language names are not prose: the label stays "English" in every UI language,
+          // so this needs no new translation key (the i18n parity suite rejects additions).
+          <details className="text-[length:var(--conversation-caption-font-size)]">
+            <summary className="cursor-pointer text-(--ui-text-tertiary) hover:text-(--ui-text)">English</summary>
+            <div className="mt-2 space-y-2">
+              {entry.nameEn !== entry.name && (
+                <p className="whitespace-pre-wrap break-words text-(--ui-text-tertiary)">{entry.nameEn}</p>
+              )}
+              <p className="whitespace-pre-wrap break-words text-(--ui-text-tertiary)">{entry.descriptionEn}</p>
+            </div>
+          </details>
+        )}
       {entry.overview &&
         entry.overview !== entry.description &&
         (redesign ? (

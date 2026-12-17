@@ -36,7 +36,7 @@ beforeEach(() => {
   $agentPlugins.set([])
   $agentPluginsStatus.set('ready')
   $catalogCardView.set(true)
-  queryClient.setQueryData(['public-catalog', 'plugins'], parseCatalog('plugins', [ACCENT]))
+  queryClient.setQueryData(['public-catalog', 'plugins', 'en'], parseCatalog('plugins', [ACCENT]))
 })
 
 afterEach(() => {

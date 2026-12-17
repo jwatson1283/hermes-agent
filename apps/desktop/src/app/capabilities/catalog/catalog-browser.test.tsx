@@ -53,7 +53,7 @@ function setup(
       }))
     )
 
-  queryClient.setQueryData(['public-catalog', kind], entries)
+  queryClient.setQueryData(['public-catalog', kind, 'en'], entries)
   const onInstall = vi.fn()
 
   function Harness() {

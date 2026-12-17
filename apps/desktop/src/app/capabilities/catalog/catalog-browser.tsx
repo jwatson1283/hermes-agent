@@ -134,8 +134,13 @@ const NO_ROWS: CatalogEntry[] = []
 /** Deriving the page from the ~100k-row feed is the costly render. Deferred, the page frame
  *  commits in the click's own frame and the shelves follow in an interruptible render; until
  *  then the page reads as loading (or keeps its previous rows on a refetch). */
-function useDeferredCatalog(kind: CatalogKind, installedEntries: CatalogEntry[] | undefined, installedOnly: boolean) {
-  const feed = useCatalog(kind, !installedOnly)
+function useDeferredCatalog(
+  kind: CatalogKind,
+  installedEntries: CatalogEntry[] | undefined,
+  installedOnly: boolean,
+  locale: string
+) {
+  const feed = useCatalog(kind, !installedOnly, locale)
   // Installed only: the library is neither fetched nor read, even where another page has cached it.
   const fetched = installedOnly ? undefined : feed.data
   const isPending = !installedOnly && feed.isPending
@@ -231,11 +236,12 @@ const catalogResults = memoArgs(
     query: string,
     isInstalled: (entry: CatalogEntry) => boolean,
     kind: CatalogKind,
-    sort: CatalogSort
+    sort: CatalogSort,
+    locale: string
   ) => {
     // Searching always ranks by name first (exact, prefix, contains, then metadata and prose); the
     // chosen order (Relevance = most starred) only orders rows inside each tier.
-    const ordered = sortCatalog(filterCatalog(visible, facets, query, isInstalled, kind), sort, kind)
+    const ordered = sortCatalog(filterCatalog(visible, facets, query, isInstalled, kind), sort, kind, locale)
 
     return query ? rankCatalogMatches(ordered, query, isInstalled) : ordered
   }
@@ -1199,7 +1205,7 @@ function CatalogClassicList({
   pane,
   selectedId
 }: CatalogClassicListProps) {
-  const { t } = useI18n()
+  const { t, locale } = useI18n()
 
   return (
     <div
@@ -1281,11 +1287,13 @@ export const CatalogBrowser = memo(function CatalogBrowser({
   // classic keeps that stored choice for itself.
   const { cardView, savedCardView } = useCatalogCardView(twoRow)
   const inDialog = Boolean(agentLayout || cardView)
+  const { locale } = useI18n()
 
   const { data, fetched, installed, isPending, error, refetch } = useDeferredCatalog(
     kind,
     installedEntries,
-    Boolean(installedOnly)
+    Boolean(installedOnly),
+    locale
   )
 
   const normalizedQuery = (query ?? '').trim().toLowerCase()
@@ -1368,7 +1376,7 @@ export const CatalogBrowser = memo(function CatalogBrowser({
   const { entries, visible, updateCount } = catalogRows(data ?? NO_ROWS, installed, matchInstalled, isSuperseded)
 
   const installedCount = useMemo(() => visible.filter(isInstalled).length, [visible, isInstalled])
-  const filtered = catalogResults(visible, facets, deferredQuery, isInstalled, kind, sort)
+  const filtered = catalogResults(visible, facets, deferredQuery, isInstalled, kind, sort, locale)
   const visibleById = memoCatalogById(visible)
   const categories = memoCatalogCategories(visible)
   const sources = memoCatalogSources(visible, kind)
