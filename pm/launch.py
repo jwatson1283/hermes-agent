@@ -2,14 +2,16 @@
 from pathlib import Path
 import sys
 
-import truststore
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 def main() -> int:
     # PM's import closure constructs HTTPS clients; install platform trust
     # before importing it, but never mutate SSL merely by importing launch.
-    truststore.inject_into_ssl()
+    # A runtime with a stripped/misbuilt truststore degrades instead of
+    # aborting: see pm/ssl_trust.py.
+    from pm.ssl_trust import install as install_trust
+
+    install_trust()
     from pm.cli import main as cli_main
     from pm.runtime import lease_current_runtime
 

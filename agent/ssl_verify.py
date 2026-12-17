@@ -39,9 +39,9 @@ def install_truststore() -> bool:
     """Point every default SSLContext at the OS trust store. Idempotent.
 
     Returns True when the platform verifier is in force. A False return
-    means truststore could not load (an unsupported platform, or a
-    stripped payload); TLS still works off OpenSSL's compiled-in paths,
-    it just won't see certificates the OS trusts.
+    means truststore could not load (an unsupported platform, a missing or
+    misbuilt API, or a stripped payload); TLS still works off OpenSSL's
+    compiled-in paths, it just won't see certificates the OS trusts.
 
     Call before the first HTTPS client is constructed.
     """
@@ -50,19 +50,35 @@ def install_truststore() -> bool:
         return _installed
     try:
         import truststore
+    except ImportError as exc:
+        return _degrade(f"unavailable: {exc}")
 
+    try:
         truststore.inject_into_ssl()
-        _memoize_openssl_bundle_reload()
-        _installed = True
-        logger.debug("TLS trust: platform store (truststore)")
     except Exception as exc:
-        _installed = False
-        logger.warning(
-            "truststore unavailable (%s); falling back to OpenSSL's default "
-            "trust paths. Certificates trusted only by the OS store — a "
-            "corporate root, for instance — will not verify.",
-            exc,
-        )
+        # Injection is best-effort: a stripped, misbuilt, or platform-rejecting
+        # truststore must not take the process down before it can serve a
+        # request. Any failure here means "use OpenSSL's default trust paths",
+        # so degrade and let the caller continue; _degrade logs the error.
+        version = getattr(truststore, "__version__", "unknown")
+        return _degrade(f"injection failed (version {version}): {exc}")
+
+    _memoize_openssl_bundle_reload()
+    _installed = True
+    logger.debug("TLS trust: platform store (truststore)")
+    return _installed
+
+
+def _degrade(reason: str) -> bool:
+    """Record that truststore is not in force and log why, once."""
+    global _installed
+    _installed = False
+    logger.warning(
+        "truststore %s; falling back to OpenSSL's default trust paths. "
+        "Certificates trusted only by the OS store — a corporate root, for "
+        "instance — will not verify.",
+        reason,
+    )
     return _installed
 
 

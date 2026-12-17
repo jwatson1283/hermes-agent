@@ -298,9 +298,26 @@ def native_cache_path(cache: Path, env: Mapping[str, str]) -> Path:
 
 if __name__ == "__main__":
     import runpy
-    import truststore
 
     # Like pm/launch.py: initialize platform trust before PM creates HTTPS clients.
-    truststore.inject_into_ssl()
+    # A stripped or misbuilt truststore must not abort a bundle build; verification
+    # continues on OpenSSL's default trust paths.
+    try:
+        import truststore
+    except ImportError as exc:
+        print(f"warning: truststore unavailable ({exc}); continuing with OpenSSL's "
+              "default trust paths", file=sys.stderr)
+    else:
+        inject = getattr(truststore, "inject_into_ssl", None)
+        if inject is None:
+            print("warning: truststore has no inject_into_ssl (stripped, misbuilt, "
+                  "or older than 0.6.0); continuing with OpenSSL's default trust "
+                  "paths", file=sys.stderr)
+        else:
+            try:
+                inject()
+            except Exception as exc:
+                print(f"warning: truststore injection failed ({exc}); continuing with "
+                      "OpenSSL's default trust paths", file=sys.stderr)
     sys.argv = sys.argv[1:]
     runpy.run_path(sys.argv[0], run_name="__main__")

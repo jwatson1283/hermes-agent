@@ -1,0 +1,358 @@
+"""Truststore injection must degrade, never abort a PM entry point.
+
+The reported failure (issue #150097): a PM worker and launcher died at startup
+with ``AttributeError`` on ``truststore.inject_into_ssl``, before answering a
+single request. Both entry points now route through :func:`pm.ssl_trust.install`,
+which falls back to OpenSSL's default trust paths and keeps going.
+
+The stub below is synthetic. Genuine truststore 0.10.4 from PyPI does export
+``inject_into_ssl``; the stub models a runtime where the attribute is absent —
+a stripped or misbuilt build, or a version older than 0.6.0, when the API did
+not exist yet. That is the failure shape to guard against, not a claim about
+any particular released wheel.
+
+These tests drive the real entry points in subprocesses, with a stub
+``truststore`` ahead of the real package on ``PYTHONPATH``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[2]
+WORKER = REPO / "pm" / "worker.py"
+LAUNCH = REPO / "pm" / "launch.py"
+
+
+def _stub(tmp_path: Path, *, inject: bool = False, missing: bool = False,
+          not_callable: bool = False, raises: str | None = None) -> Path:
+    """A ``truststore`` package placed ahead of the real one on PYTHONPATH.
+
+    ``inject=False`` models a build where the module imports but exposes no
+    ``inject_into_ssl`` (stripped, misbuilt, or older than 0.6.0).
+    ``not_callable=True`` models an attribute that exists but is not a callable.
+    ``raises='RuntimeError'`` models a callable that rejects the call at runtime
+    — a misbuild or a platform rejection — instead of raising on attribute
+    access. ``missing=True`` models no usable truststore at all: the import
+    itself fails.
+    """
+    shape = ("missing" if missing else "not_callable" if not_callable
+             else "raises" if raises else "inject" if inject else "bare")
+    root = tmp_path / f"fake_truststore_{shape}"
+    package = root / "truststore"
+    package.mkdir(parents=True)
+    if missing:
+        (package / "__init__.py").write_text('raise ImportError("no truststore available")\n')
+    else:
+        body = "__version__ = '0.10.4-shaped-stub-150097'\n"
+        if inject:
+            # Behave enough like truststore 0.10.5 that the success path is real:
+            # patching ssl.SSLContext is the observable effect of injection.
+            body += (
+                "import ssl as _ssl\n"
+                "\n"
+                "_calls = 0\n"
+                "\n"
+                "class _PatchedSSLContext:\n"
+                "    pass\n"
+                "\n"
+                "def inject_into_ssl():\n"
+                "    global _calls\n"
+                "    _calls += 1\n"
+                "    _ssl.SSLContext = _PatchedSSLContext\n"
+            )
+        elif not_callable:
+            body += "inject_into_ssl = 'not callable'\n"
+        elif raises:
+            body += (
+                "def inject_into_ssl():\n"
+                f"    raise {raises}('simulated injection failure')\n"
+            )
+        (package / "__init__.py").write_text(body)
+    return root
+
+
+def _child_env(stub: Path | None) -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("PYTHON", "UV_"))}
+    if stub is not None:
+        env["PYTHONPATH"] = str(stub)
+    return env
+
+
+def _worker_request() -> dict:
+    """One well-formed request that never reaches a network call.
+
+    The operation name is deliberately unknown: the worker must still answer it,
+    which proves it got past startup and into the request loop.
+    """
+    return {
+        "id": 1,
+        "context": {"repo": str(REPO), "lockfile": str(REPO / "pm" / "lock.json")},
+        "operation": "no_such_operation_for_test",
+        "arguments": {},
+        "callbacks": [],
+        "packages": [],
+    }
+
+
+def _run_entry(entry: Path, *, stub: Path | None, stdin: str = "",
+               args: tuple[str, ...] = ()) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-B", str(entry), *args],
+        input=stdin,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+        cwd=REPO,
+        env=_child_env(stub),
+    )
+
+
+def _answer(proc: subprocess.CompletedProcess[str]) -> dict:
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    assert lines, f"entry produced no result; stderr: {proc.stderr}"
+    return json.loads(lines[0])
+
+
+# --- the shared installer --------------------------------------------------
+# In-process this would patch ssl.SSLContext for the whole session, so each case
+# runs in a child — the same reason tests/agent/test_ssl_verify.py does.
+
+INSTALL_PROBE = """
+import ssl
+import sys
+
+try:
+    import truststore
+except Exception as exc:  # no truststore at all
+    truststore = None
+    print("truststore import failed:", exc)
+else:
+    print("truststore:", truststore.__file__)
+
+original = ssl.SSLContext
+from pm.ssl_trust import install
+
+ok = install()
+print("install returned:", ok)
+print("ssl context patched:", ssl.SSLContext is not original)
+"""
+
+
+def _broken_agent_prefix() -> str:
+    """Make ``import agent`` fail at the finder level, as a broken tree would."""
+    return (
+        "import sys\n"
+        "class _BlockAgent:\n"
+        "    def find_spec(self, name, path=None, target=None):\n"
+        "        if name == 'agent' or name.startswith('agent.'):\n"
+        "            raise RuntimeError('agent package is broken on purpose')\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, _BlockAgent())\n"
+    )
+
+
+def _run_install_probe(*, stub: Path | None, block_agent: bool = False,
+                       prefix: str = "") -> subprocess.CompletedProcess[str]:
+    header = ""
+    if block_agent:
+        header = ("import sys\n"
+                  "sys.modules['agent'] = None  # a staged tree ships pm/ without the application\n")
+    code = header + prefix + INSTALL_PROBE
+    return subprocess.run(
+        [sys.executable, "-B", "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+        cwd=REPO,
+        env=_child_env(stub),
+    )
+
+
+def test_install_degrades_when_truststore_has_no_inject_into_ssl(tmp_path):
+    """The absent-API shape: module imports, no inject_into_ssl — warn, fall back, keep going."""
+    proc = _run_install_probe(stub=_stub(tmp_path))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "install returned: False" in proc.stdout
+    assert "ssl context patched: False" in proc.stdout
+    # The application tier reports the API mismatch itself; the guard catches it.
+    assert "truststore injection failed" in proc.stderr
+    assert "has no attribute 'inject_into_ssl'" in proc.stderr
+    assert "falling back to OpenSSL's default trust paths" in proc.stderr
+    assert "Traceback" not in proc.stderr
+
+
+def test_install_degrades_when_truststore_is_absent(tmp_path):
+    """Same guard, other failure mode: no importable truststore at all."""
+    proc = _run_install_probe(stub=_stub(tmp_path, missing=True))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "install returned: False" in proc.stdout
+    assert "ssl context patched: False" in proc.stdout
+    assert "truststore unavailable" in proc.stderr
+
+
+def test_install_degrades_when_inject_into_ssl_is_not_callable(tmp_path):
+    """An API that exists but is not callable is still an API mismatch: degrade."""
+    proc = _run_install_probe(stub=_stub(tmp_path, not_callable=True))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "install returned: False" in proc.stdout
+    assert "ssl context patched: False" in proc.stdout
+    assert "truststore injection failed" in proc.stderr
+    assert "not callable" in proc.stderr
+    assert "falling back to OpenSSL's default trust paths" in proc.stderr
+
+
+@pytest.mark.parametrize("exc_type", ["RuntimeError", "OSError", "ValueError"])
+def test_install_degrades_when_injection_raises(tmp_path, exc_type):
+    """A callable that rejects the call at runtime is still an injection failure."""
+    proc = _run_install_probe(stub=_stub(tmp_path, raises=exc_type))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "install returned: False" in proc.stdout
+    assert "ssl context patched: False" in proc.stdout
+    assert "truststore injection failed" in proc.stderr
+    assert "simulated injection failure" in proc.stderr
+    assert "falling back to OpenSSL's default trust paths" in proc.stderr
+    assert "Traceback" not in proc.stderr
+
+
+def test_install_falls_back_when_the_application_tier_is_broken(tmp_path):
+    """A broken agent/ssl_verify must not take the worker down: direct guard takes over."""
+    proc = _run_install_probe(stub=_stub(tmp_path, inject=True),
+                              prefix=_broken_agent_prefix())
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "install returned: True" in proc.stdout
+    assert "ssl context patched: True" in proc.stdout
+    assert "application trust installer is broken" in proc.stderr
+    assert "Traceback" not in proc.stderr
+
+
+def test_install_succeeds_and_patches_the_default_context(tmp_path):
+    """The success path: real 0.10.5 installs and patches ssl.SSLContext."""
+    proc = _run_install_probe(stub=None)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "install returned: True" in proc.stdout
+    assert "ssl context patched: True" in proc.stdout
+    assert "falling back" not in proc.stderr
+
+
+def test_staged_tree_without_agent_uses_the_direct_guard(tmp_path):
+    """A staged PM tree ships only pm/ — the direct guarded call still installs."""
+    proc = _run_install_probe(stub=_stub(tmp_path, inject=True), block_agent=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "install returned: True" in proc.stdout
+    assert "ssl context patched: True" in proc.stdout
+    assert proc.stderr == "", f"staged runtime logged: {proc.stderr}"
+
+
+def test_staged_tree_without_agent_degrades_on_a_broken_truststore(tmp_path):
+    proc = _run_install_probe(stub=_stub(tmp_path), block_agent=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "install returned: False" in proc.stdout
+    assert "ssl context patched: False" in proc.stdout
+    assert "truststore has no inject_into_ssl" in proc.stderr
+
+
+# --- the entry points -------------------------------------------------------
+
+def test_worker_survives_a_truststore_without_inject_into_ssl(tmp_path):
+    """Acceptance: the worker starts and runs; the failure is logged, not fatal."""
+    proc = _run_entry(WORKER, stub=_stub(tmp_path), stdin=json.dumps(_worker_request()) + "\n")
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    answer = _answer(proc)
+    assert answer["id"] == 1, "the worker must answer on the protocol, not die at startup"
+    assert "error" in answer or "result" in answer
+    assert "no_such_operation_for_test" in answer["error"]["message"]
+    # The degradation is observable, and there is no traceback to crash on.
+    assert "truststore injection failed" in proc.stderr
+    assert "has no attribute 'inject_into_ssl'" in proc.stderr
+    assert "falling back to OpenSSL's default trust paths" in proc.stderr
+    assert "Traceback" not in proc.stderr
+    assert "AttributeError" not in proc.stderr
+
+
+def test_worker_survives_truststore_being_absent(tmp_path):
+    """Same guard, other failure mode: no importable truststore at all."""
+    proc = _run_entry(WORKER, stub=_stub(tmp_path, missing=True),
+                      stdin=json.dumps(_worker_request()) + "\n")
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _answer(proc)["id"] == 1
+    assert "truststore unavailable" in proc.stderr
+    assert "Traceback" not in proc.stderr
+
+
+def test_worker_still_installs_a_healthy_truststore(tmp_path):
+    """No regression: with the pinned 0.10.5 the worker installs and stays quiet."""
+    proc = _run_entry(WORKER, stub=None, stdin=json.dumps(_worker_request()) + "\n")
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _answer(proc)["id"] == 1
+    assert proc.stderr == "", f"healthy runtime logged: {proc.stderr}"
+
+
+def test_launch_survives_a_truststore_without_inject_into_ssl(tmp_path):
+    """The launcher dies at the same call site before pm.cli is even imported."""
+    proc = _run_entry(LAUNCH, stub=_stub(tmp_path), stdin="", args=("--help",))
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "usage" in proc.stdout.lower()
+    assert "truststore injection failed" in proc.stderr
+    assert "has no attribute 'inject_into_ssl'" in proc.stderr
+    assert "Traceback" not in proc.stderr
+
+
+def test_launch_survives_a_non_callable_inject_into_ssl(tmp_path):
+    """The API can also be present but unusable; that must not abort the CLI."""
+    proc = _run_entry(LAUNCH, stub=_stub(tmp_path, not_callable=True), stdin="",
+                      args=("--help",))
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "usage" in proc.stdout.lower()
+    assert "truststore injection failed" in proc.stderr
+    assert "Traceback" not in proc.stderr
+
+
+def test_worker_survives_injection_raising_at_runtime(tmp_path):
+    """A failing callable at startup must still serve: log, degrade, answer."""
+    proc = _run_entry(WORKER, stub=_stub(tmp_path, raises="RuntimeError"),
+                      stdin=json.dumps(_worker_request()) + "\n")
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    answer = _answer(proc)
+    assert answer["id"] == 1, "the worker must answer on the protocol, not die at startup"
+    assert "no_such_operation_for_test" in answer["error"]["message"]
+    assert "truststore injection failed" in proc.stderr
+    assert "simulated injection failure" in proc.stderr
+    assert "Traceback" not in proc.stderr
+    assert "AttributeError" not in proc.stderr
+
+
+def test_launch_survives_injection_raising_at_runtime(tmp_path):
+    """Same failure through the launcher: it must still print usage and exit 0."""
+    proc = _run_entry(LAUNCH, stub=_stub(tmp_path, raises="RuntimeError"),
+                      stdin="", args=("--help",))
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "usage" in proc.stdout.lower()
+    assert "truststore injection failed" in proc.stderr
+    assert "simulated injection failure" in proc.stderr
+    assert "Traceback" not in proc.stderr
+
+
+def test_launch_still_installs_a_healthy_truststore():
+    """The launcher's happy path is unchanged: no warning, CLI still answers."""
+    proc = _run_entry(LAUNCH, stub=None, stdin="", args=("--help",))
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "usage" in proc.stdout.lower()
+    assert proc.stderr == "", f"healthy runtime logged: {proc.stderr}"
