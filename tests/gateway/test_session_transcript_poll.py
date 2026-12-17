@@ -13,7 +13,7 @@ from persistence.conversation.lineage import CompressionChild
 from persistence.conversation.messages import ConversationRequest, NewMessage, RewindTargetUnavailable
 from tests.fixtures.storage_read import conversation
 from tests.gateway.test_session_stored_reads import (
-    _append, _call, _compact_carrying_tail, _legacy_owner, _native, _summary,
+    _append, _call, _compact_carrying_tail, _legacy_owner, _native, _owner_native, _summary,
 )
 
 
@@ -146,7 +146,7 @@ async def test_a_rotation_between_polls_resets_the_poller_onto_the_new_segment(t
 
     store, db, runner = _legacy_owner(tmp_path, monkeypatch)
     authority = await initialize_session_authority(runner, profile_id=str(tmp_path), instance_id='owner')
-    native = _native(authority, tmp_path, 'native')
+    native = _owner_native(authority, tmp_path)
     try:
         reader = Reader(native, 'old-tui')
         await reader.poll()

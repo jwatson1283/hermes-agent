@@ -8,7 +8,7 @@ import pytest
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import conversation
 from tests.fixtures.storage_seed import seed_messages
-from tests.gateway.test_session_stored_reads import _append, _call, _compact, _legacy_owner, _native
+from tests.gateway.test_session_stored_reads import _append, _call, _compact, _legacy_owner, _native, _owner_native
 from tests.gateway.test_session_stored_reads_bounds import _session
 from tests.gateway.test_session_transcript_poll import Reader, _rotate, _shape
 
@@ -131,7 +131,7 @@ async def test_deleting_an_earlier_segments_rows_resets_the_poller(tmp_path, mon
     from gateway.session_authority import initialize_session_authority
     store, db, runner = _legacy_owner(tmp_path, monkeypatch)
     authority = await initialize_session_authority(runner, profile_id=str(tmp_path), instance_id='owner')
-    native = _native(authority, tmp_path, 'native')
+    native = _owner_native(authority, tmp_path)
     try:
         reader = Reader(native, 'old-tui')
         await reader.poll()
@@ -152,7 +152,7 @@ async def test_a_reaction_on_an_earlier_segments_row_resets_the_poller(tmp_path,
     from gateway.session_authority import initialize_session_authority
     store, db, runner = _legacy_owner(tmp_path, monkeypatch)
     authority = await initialize_session_authority(runner, profile_id=str(tmp_path), instance_id='owner')
-    native = _native(authority, tmp_path, 'native')
+    native = _owner_native(authority, tmp_path)
     try:
         reader = Reader(native, 'old-tui')
         await reader.poll()
@@ -312,7 +312,7 @@ async def test_an_append_past_the_resume_guard_leaves_the_poller_on_a_fresh_read
 
     store, db, runner = _legacy_owner(tmp_path, monkeypatch)
     authority = await initialize_session_authority(runner, profile_id=str(tmp_path), instance_id='owner')
-    native = _native(authority, tmp_path, 'native')
+    native = _owner_native(authority, tmp_path)
     try:
         count = db.messages.assert_resume_safe('tui-tip', max_messages=10 ** 6)
         monkeypatch.setattr(storage_limits, 'resolved_max_resume_messages', lambda: count + 1)
@@ -340,7 +340,7 @@ async def test_a_newest_first_walk_restarts_when_the_lineage_crosses_the_resume_
 
     store, db, runner = _legacy_owner(tmp_path, monkeypatch)
     authority = await initialize_session_authority(runner, profile_id=str(tmp_path), instance_id='owner')
-    native = _native(authority, tmp_path, 'native')
+    native = _owner_native(authority, tmp_path)
     try:
         count = db.messages.assert_resume_safe('tui-tip', max_messages=10 ** 6)
         monkeypatch.setattr(storage_limits, 'resolved_max_resume_messages', lambda: count + 1)
@@ -416,7 +416,7 @@ async def test_a_newest_first_walk_of_a_tip_restarts_when_a_compaction_rotates_i
 
     store, db, runner = _legacy_owner(tmp_path, monkeypatch)
     authority = await initialize_session_authority(runner, profile_id=str(tmp_path), instance_id='owner')
-    native = _native(authority, tmp_path, 'native')
+    native = _owner_native(authority, tmp_path)
     try:
         for n in range(3):
             _append(db, 'tui-tip', 'user', f'tip question {n}')

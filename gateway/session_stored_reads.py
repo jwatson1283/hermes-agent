@@ -3,8 +3,10 @@ both ways, polled forward from a cursor, with its compaction handoffs as rows; w
 same read of a delegated child of the session (``gateway/session_transcript_subagent.py``).
 
 A picker previews a conversation before it opens it. ``session.resume`` would subscribe the caller,
-and ``session.history`` / ``session.events.since`` serve an attached session. This read builds no
-agent, subscribes no viewer and writes no row.
+and ``session.history`` / ``session.events.since`` serve an attached session. This read builds no agent
+and subscribes no viewer; a well-formed id that names no stored session writes no row (no route entry,
+no LiveSession, no display row), while a receipt-bearing or restored row may get its lifecycle entry
+or an incomplete display index backfilled as part of making it readable.
 
 A page is bounded three ways: ``limit`` rows, handoff rows included (plus at most ``_TOOL_RUN`` tool
 results kept with the call that made them), ``PAGE_BYTES`` of projected JSON, and the store work behind

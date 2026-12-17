@@ -8,7 +8,8 @@ import json
 
 from persistence.core.errors import AuthorityRefusal
 from session_rules.legacy_local import (
-    binding_names, bindings_agree, legacy_account_label, legacy_history_row, login_owned_by, owners_agree,
+    binding_names, bindings_agree, legacy_account_label, legacy_history_row, login_owned_by,
+    owners_agree, same_owner,
 )
 
 
@@ -52,7 +53,17 @@ def authorize_history(conn, actor, session_id, *, claim=False, owner=None):
         return True
     if not _history_row(row, owner):
         return False
-    if _owner_user(row, owner) and not login_owned_by(dict(row), actor.subject, owner):
+    row_owner = _owner_user(row, owner)
+    if row_owner in (None, ''):
+        # Unstamped legacy history predates owner stamps. The authorizer cannot attribute it to a
+        # person, so it is the machine owner's by default, not any native client bound to the
+        # profile: a foreign reader gets no history over a NULL/empty stamp just for being a local
+        # transport. With no rule there is no owner to compare, so the strict reading denies it.
+        if owner is None:
+            return False
+        if not same_owner(actor.subject, owner.host_subject, owner):
+            raise AuthorityRefusal('permission_denied')
+    elif not login_owned_by(dict(row), actor.subject, owner):
         raise AuthorityRefusal('permission_denied')
     if not actor.may_create:
         raise AuthorityRefusal('permission_denied')

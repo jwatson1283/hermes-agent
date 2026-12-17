@@ -268,6 +268,12 @@ def _native(authority, tmp_path, user):
         'profile_id': str(tmp_path), 'instance_id': 'owner'})
 
 
+def _owner_native(authority, tmp_path):
+    """The machine owner's native transport: the only reader allowed on an unstamped legacy row."""
+    from gateway.owner_identity import host_owner_subject
+    return _native(authority, tmp_path, host_owner_subject())
+
+
 @pytest.mark.asyncio
 async def test_an_old_compressed_transcript_reads_across_its_lineage_without_adoption(tmp_path, monkeypatch):
     from gateway.session_authority import initialize_session_authority
@@ -276,7 +282,7 @@ async def test_an_old_compressed_transcript_reads_across_its_lineage_without_ado
 
     store, db, runner = _legacy_owner(tmp_path, monkeypatch)
     authority = await initialize_session_authority(runner, profile_id=str(tmp_path), instance_id='owner')
-    native = _native(authority, tmp_path, 'native')
+    native = _owner_native(authority, tmp_path)
     remote = AuthorityConnection(authority, object(), {'provider': 'remote', 'user_id': 'remote',
         'profile_id': str(tmp_path), 'instance_id': 'owner'}, operator=True)
     try:
@@ -315,4 +321,135 @@ async def test_an_old_row_is_judged_at_its_tip_whichever_lineage_id_is_asked(tmp
             assert refused['error']['data']['reason'] == 'not_found', (sid, refused)
     finally:
         await bob.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_a_null_owner_legacy_row_is_refused_to_a_foreign_native_reader(tmp_path, monkeypatch):
+    """An unstamped legacy row is the machine owner's, not any native client's: a foreign local
+    transport with the profile's instance cannot list or read the lineage (it never mounts it),
+    while the host owner still reads the same unstamped rows."""
+    from gateway.session_authority import initialize_session_authority
+
+    store, _db, runner = _legacy_owner(tmp_path, monkeypatch)
+    authority = await initialize_session_authority(runner, profile_id=str(tmp_path), instance_id='owner')
+    foreign = _native(authority, tmp_path, 'someone-else')
+    owner = _owner_native(authority, tmp_path)
+    try:
+        assert (await _call(foreign, 'session.list', scope='stored'))['result']['sessions'] == []
+        for sid in ('old-tui', 'tui-tip'):
+            refused = await _call(foreign, 'session.transcript', session_id=sid)
+            assert refused['error']['data']['reason'] in {'not_found', 'permission_denied'}, (sid, refused)
+        assert authority.sessions == {}  # the refusal never mounted the row
+        # Positive control: the host owner reads the same unstamped lineage.
+        assert _flat(await _pages(owner, 'tui-tip', 10)) == [
+            'before compression', 'old answer', 'after compression', 'new answer']
+    finally:
+        await foreign.close()
+        await owner.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_read_of_a_missing_session_is_not_found_and_writes_nothing(tmp_path, monkeypatch):
+    """A well-formed id that names no stored session and has no lineage tip is refused, and the refusal
+    writes nothing: no route entry, no LiveSession, no row (the read never adopts a target)."""
+    from gateway.session_authority import initialize_session_authority
+    from gateway.session_controls import AuthorityConnection
+
+    store, db, runner = _legacy_owner(tmp_path, monkeypatch)
+    authority = await initialize_session_authority(runner, profile_id=str(tmp_path), instance_id='owner')
+    native = _owner_native(authority, tmp_path)
+    try:
+        before = raw_holder(db)._conn.total_changes
+        refused = await _call(native, 'session.transcript', session_id='never-stored-session')
+        assert refused['error']['data']['reason'] == 'not_found', refused
+        assert raw_holder(db)._conn.total_changes == before  # nothing adopted, nothing written
+        assert authority.sessions == {}
+    finally:
+        await native.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.usefixtures('authority_cwd_in_tmp')
+@pytest.mark.asyncio
+async def test_reading_a_live_session_attaches_nothing_and_writes_nothing(tmp_path, monkeypatch):
+    """A live session is already mounted, so the read must leave it alone: no subscriber for the reader,
+    no replacement LiveSession, no new row and no write at all. The display index is warmed first because
+    the read path does build a stale index -- index maintenance, not a side effect of reading."""
+    from gateway.session_controls import AuthorityConnection
+
+    async def handle(event):
+        return 'ok'
+    store, db, authority, owner, ref = _owner(tmp_path, monkeypatch, handle)
+    viewer = None
+    try:
+        _append(db, ref.session_id, 'user', 'question 1')
+        _append(db, ref.session_id, 'assistant', 'answer 1')
+        assert _flat(await _pages(owner, ref.session_id, 10)) == ['question 1', 'answer 1']
+
+        live = authority.sessions[ref.session_id]
+        # Control: an attach verb does register a subscriber, so the assertions below are about the verb
+        # rather than about an attribute that happens to be empty.
+        viewer = AuthorityConnection(authority, object(), {'user_id': 'human'})
+        await viewer.dispatch({'id': 1, 'method': 'session.resume',
+                              'params': {'session_id': ref.session_id}})
+        assert live.subscribers
+        subscribers_before = set(live.subscribers)
+
+        holder = raw_holder(db)
+        before_changes = holder._conn.total_changes
+        before_row = holder._conn.execute('SELECT * FROM sessions WHERE id=?',
+                                         (ref.session_id,)).fetchone()
+        assert before_row is not None
+        messages_before = len(conversation(db, ref.session_id))
+
+        reply = await _call(owner, 'session.transcript', session_id=ref.session_id, limit=10)
+        assert reply['result']['session_id'] == ref.session_id, reply
+        assert [row['text'] for row in reply['result']['rows']] == ['question 1', 'answer 1']
+
+        assert owner.actor.transport_id not in live.subscribers, 'the reader must not attach to its own session'
+        assert authority.sessions[ref.session_id] is live, 'the read must not replace the mounted session'
+        assert set(live.subscribers) == subscribers_before, 'the read must not disturb the subscribers'
+        assert holder._conn.total_changes == before_changes, 'the read wrote'
+        assert holder._conn.execute('SELECT * FROM sessions WHERE id=?',
+                                   (ref.session_id,)).fetchone() == before_row, 'the read wrote the session row'
+        assert len(conversation(db, ref.session_id)) == messages_before, 'the read appended a message'
+    finally:
+        if viewer is not None:
+            await viewer.close()
+        await owner.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.parametrize('params', [
+    {},
+    {'session_id': ''},
+    {'session_id': 123},
+    {'session_id': None},
+    {'session_id': 'old-tui', 'bogus': 1},
+    {'session_id': 'old-tui', 'limit': 0},
+    {'session_id': 'old-tui', 'limit': 501},
+    {'session_id': 'old-tui', 'limit': '10'},
+    {'session_id': 'old-tui', 'order': 'sideways'},
+    {'session_id': 'old-tui', 'inline_images': 'yes'},
+    {'session_id': 'old-tui', 'cursor': 'not-a-cursor'},
+])
+@pytest.mark.asyncio
+async def test_a_malformed_transcript_request_refuses_before_any_write(tmp_path, monkeypatch, params):
+    """Argument errors are refused with invalid_params before authorization, so a malformed call mounts
+    nothing and writes nothing -- the API surface must not touch the session store to complain."""
+    from gateway.session_authority import initialize_session_authority
+
+    store, db, runner = _legacy_owner(tmp_path, monkeypatch)
+    authority = await initialize_session_authority(runner, profile_id=str(tmp_path), instance_id='owner')
+    native = _owner_native(authority, tmp_path)
+    try:
+        before = raw_holder(db)._conn.total_changes
+        refused = await _call(native, 'session.transcript', **params)
+        assert refused['error']['data']['reason'] == 'invalid_params', (params, refused)
+        assert raw_holder(db)._conn.total_changes == before, (params, 'the malformed request wrote')
+        assert authority.sessions == {}, (params, 'the malformed request mounted a session')
+    finally:
+        await native.close()
         store.close_all_db_handles()
