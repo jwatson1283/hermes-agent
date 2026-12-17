@@ -105,6 +105,21 @@ class GatewayTopicThreadsMixin:
             and bool(tid) and tid not in self._TELEGRAM_GENERAL_TOPIC_IDS
         )
 
+    def _is_telegram_forum_group_lane(self, source: SessionSource) -> bool:
+        """A group-chat forum topic lane: any non-General thread in a group Telegram chat.
+
+        The DM lane predicate above is deliberately narrower (renames and mid-turn binds are DM
+        concerns). A handoff carries the conversation off whatever topic held it, though, so the
+        handoff path also has to move forum-topic bindings: otherwise the old topic keeps routing
+        to the new session and two topics share one conversation.
+        """
+        return (
+            source.platform == Platform.TELEGRAM
+            and source.chat_type == "group"
+            and bool(source.thread_id)
+            and str(source.thread_id) not in self._TELEGRAM_GENERAL_TOPIC_IDS
+        )
+
     def _telegram_topic_cooldown_key(self, source: SessionSource) -> Optional[str]:
         """Cooldown key (profile, chat_id): profiles sharing a Telegram private chat_id under
         multiplex must not suppress each other's lobby reminders / capability hints.
@@ -213,7 +228,8 @@ class GatewayTopicThreadsMixin:
         return bool(token[0]) or self._telegram_topic_publication_token(source) != token
 
     async def _follow_telegram_topic_switch(self, source: SessionSource, session_entry, *, reason: str,
-                                            departed, move: bool = False) -> bool:
+                                            departed, move: bool = False,
+                                            allow_forum_group_lane: bool = False) -> bool:
         """A command that repoints a topic lane at another session (/branch --here, /resume, a
         handoff) rewrites the persisted topic binding, else the next message's binding heal switches
         the topic straight back to the old session (#58850). Call inside ``_telegram_topic_publication``
@@ -223,13 +239,20 @@ class GatewayTopicThreadsMixin:
         ``move`` (a handoff carries the conversation off whatever topic held it): the old topic's
         binding and route are released, so it starts afresh instead of sharing the session. Without
         it a session bound to another topic since the caller's conflict check is refused: the route
-        goes back to ``departed`` and ``TopicLinkedElsewhere`` carries the refusal text."""
-        if not await asyncio.to_thread(self._is_telegram_topic_lane, source):
+        goes back to ``departed`` and ``TopicLinkedElsewhere`` carries the refusal text.
+
+        ``allow_forum_group_lane`` (handoff only): include group forum topic lanes, which the DM
+        predicate excludes, so a handoff rebinds and releases them too."""
+        lane = await asyncio.to_thread(self._is_telegram_topic_lane, source)
+        if not lane and allow_forum_group_lane:
+            lane = await asyncio.to_thread(self._is_telegram_forum_group_lane, source)
+        if not lane:
             return True
         released = []
         try:
             holds = await asyncio.to_thread(self._bind_telegram_topic_if_route_holds, source, session_entry,
-                                            reason=reason, move=move, released=released)
+                                            reason=reason, move=move, released=released,
+                                            allow_forum_group_lane=allow_forum_group_lane)
         except ValueError:
             await asyncio.to_thread(self.session_store.restore_route, departed,
                                     expected_session_id=session_entry.session_id)
@@ -253,7 +276,8 @@ class GatewayTopicThreadsMixin:
                 await self._rename_telegram_topic_for_session_title(source, session_entry.session_id, title)
 
     def _bind_telegram_topic_if_route_holds(self, source: SessionSource, session_entry, *, reason: str,
-                                            move: bool = False, released: Optional[list] = None) -> bool:
+                                            move: bool = False, released: Optional[list] = None,
+                                            allow_forum_group_lane: bool = False) -> bool:
         """Bind only while the route still names ``session_entry``: commands dispatch concurrently, and
         an older /resume that resumes after a newer one switched and bound must not restore its own
         session. One lock spans check + write, so the newer switch (which happens before its own
@@ -266,7 +290,8 @@ class GatewayTopicThreadsMixin:
                 logger.info("Topic binding for %s not moved to %s (%s): the route switched again since",
                             session_entry.session_key, session_entry.session_id, reason)
                 return False
-            if not self._is_telegram_topic_lane(source):
+            if not (self._is_telegram_topic_lane(source)
+                   or (allow_forum_group_lane and self._is_telegram_forum_group_lane(source))):
                 return True
             session_db = self._sync_session_db() if move else None
             left = session_db.routing.get_topic_binding_for_session(session_id=session_entry.session_id) if (
@@ -296,7 +321,8 @@ class GatewayTopicThreadsMixin:
         with self._telegram_topic_publication(dest.source):
             entry = await self._handoff_repoint(dest, session_key, cli_session_id)
             holds = await self._follow_telegram_topic_switch(dest.source, entry, reason="handoff",
-                                                             departed=prior, move=True)
+                                                             departed=prior, move=True,
+                                                             allow_forum_group_lane=True)
         if not holds:
             raise RuntimeError("the destination topic switched to another session during the handoff")
 

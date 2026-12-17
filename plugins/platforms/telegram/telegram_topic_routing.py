@@ -113,31 +113,61 @@ class TelegramTopicRoutingMixin:
         """``allowed_topics`` / ``ignored_threads`` gates; False = blocked, None = undecided."""
         allowed_topics = self._telegram_allowed_topics()
         if allowed_topics and self._topic_id_or_general(thread_id) not in allowed_topics:
-            self._log_topic_gate_drop(message, thread_id, "allowed_topics", sorted(allowed_topics))
+            self._log_topic_gate_drop(
+                message, thread_id, "allowed_topics",
+                f"not in allowed_topics {sorted(allowed_topics)} "
+                "(a message without message_thread_id counts as the General topic 1)",
+            )
             return False
         if thread_id is not None:
+            ignored_threads = self._telegram_ignored_threads()
             try:
-                if int(thread_id) in self._telegram_ignored_threads():
+                if int(thread_id) in ignored_threads:
+                    self._log_topic_gate_drop(
+                        message, thread_id, "ignored_threads",
+                        f"topic {int(thread_id)} is in ignored_threads {sorted(ignored_threads)}",
+                    )
                     return False
             except (TypeError, ValueError):
                 if not warn_non_numeric:
+                    self._log_topic_gate_drop(
+                        message, thread_id, "non_numeric_thread_id",
+                        f"message_thread_id {thread_id!r} is not numeric, so the topic cannot be resolved",
+                    )
                     return False
-                logger.warning("[%s] Ignoring non-numeric Telegram message_thread_id: %r", self.name, thread_id)
+                logger.warning(
+                    "[%s] Telegram message_thread_id %r is not numeric (chat %s); routing without a topic",
+                    self.name, thread_id, self._chat_id_str(message),
+                )
         return None
 
-    def _log_topic_gate_drop(self, message: Any, thread_id: Any, gate: str, allowed: list) -> None:
-        """One INFO line per (chat, topic) the first time ``allowed_topics`` drops it: the drop is
-        otherwise silent, and a topic the operator meant to allow looks like a dead gateway (#52635).
-        A missing ``message_thread_id`` is the General topic ``1``."""
+    def _log_topic_gate_drop(self, message: Any, thread_id: Any, gate: str, detail: str) -> None:
+        """Log a gate drop once per (chat, topic, gate): INFO on the first drop, DEBUG on repeats.
+
+        The line carries the chat id, the topic id (or the raw unparsable ``message_thread_id``),
+        the gate name and the reason, so an operator can tell which gate dropped the update
+        instead of guessing from silence (#52635). A missing ``message_thread_id`` is the General
+        topic ``1``. Repeats stay visible at DEBUG without flooding INFO for a topic that keeps
+        receiving dropped messages.
+        """
         logged = self.__dict__.setdefault("_topic_gate_drops_logged", set())
-        key = (self._chat_id_str(message), self._topic_id_or_general(thread_id))
+        chat = self._chat_id_str(message)
+        try:
+            topic = str(int(thread_id))
+            shown = topic
+        except (TypeError, ValueError):
+            topic = f"non_numeric:{thread_id!r}"
+            shown = repr(thread_id)
+        key = (chat, topic, gate)
         if key in logged:
+            logger.debug("[%s] Ignoring messages in chat %s topic %s: %s (repeat drop; logged once)",
+                        self.name, chat, shown, detail)
             return
         if len(logged) >= self._NEW_TOPIC_OPENER_MAX_PENDING:
             logged.clear()
         logged.add(key)
-        logger.info("[%s] Ignoring messages in chat %s topic %s: not in %s %s (a message without "
-                    "message_thread_id counts as the General topic 1)", self.name, key[0], key[1], gate, allowed)
+        logger.info("[%s] Ignoring messages in chat %s topic %s: %s (gate: %s)",
+                    self.name, chat, shown, detail, gate)
 
     def _is_ignored_root_dm(self, message: Any, *, is_command: bool) -> bool:
         """``extra.ignore_root_dm``: a non-command root-DM message (no topic) from a chat with ``dm_topics``
