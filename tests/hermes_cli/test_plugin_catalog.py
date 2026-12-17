@@ -33,6 +33,60 @@ def test_shipped_catalog_entries_are_all_valid_and_pinned():
     assert all(e.install_identifier.startswith(e.repo) for e in entries)
 
 
+def test_optional_env_is_parsed_and_rendered_separately_from_required():
+    """optional_env is a distinct declaration: it must reach the parsed capabilities, the JSON shape
+    and the install summary without being folded into the required list (which would lie about the
+    gate)."""
+    data = _entry("both-envs", capabilities={"requires_env": ["REQUIRED_KEY"],
+                                            "optional_env": ["OPTIONAL_KEY"]})
+    entry = pc.entry_from_mapping(data, "synthetic")
+    assert entry.capabilities.requires_env == ["REQUIRED_KEY"]
+    assert entry.capabilities.optional_env == ["OPTIONAL_KEY"]
+    assert entry.to_dict()["capabilities"]["optional_env"] == ["OPTIONAL_KEY"]
+    summary = pc.entry_capability_summary(entry)
+    assert "requires env var(s): REQUIRED_KEY" in summary
+    assert "optional env var(s): OPTIONAL_KEY" in summary
+
+
+def test_entry_without_optional_env_keeps_the_legacy_summary():
+    """Entries written before optional_env existed must still load and render exactly as before."""
+    entry = pc.entry_from_mapping(_entry("legacy"), "synthetic")
+    assert entry.capabilities.optional_env == []
+    assert entry.to_dict()["capabilities"]["optional_env"] == []
+    assert "optional env" not in pc.entry_capability_summary(entry)
+
+
+def test_optional_env_non_list_is_dropped_not_raised():
+    entry = pc.entry_from_mapping(_entry("bad-opt", capabilities={"optional_env": "NOT_A_LIST"}),
+                                 "synthetic")
+    assert entry.capabilities.optional_env == []
+
+
+def test_capability_counts_separate_optional_env():
+    """The catalog table's Capabilities column must not collapse the optional key into the required count."""
+    from hermes_cli.plugins_cmd_catalog import _capability_counts
+
+    entry = pc.entry_from_mapping(
+        _entry("counts", capabilities={"provides_tools": ["t1"], "requires_env": ["REQ"],
+                                      "optional_env": ["OPT"]}),
+        "synthetic",
+    )
+    assert entry is not None
+    assert _capability_counts(entry) == "1 tool, 1 env, 1 optional env"
+
+
+def test_shipped_neuralwatt_renders_the_optional_key_not_a_requirement():
+    """The regression this catalog-policy gap was filed for: neuralwatt gates 6/9 tools behind the
+    key, but the key is optional_env in plugin.yaml — the catalog must show it as optional."""
+    entry = next((e for e in pc.load_catalog() if e.name == "neuralwatt"), None)
+    assert entry is not None
+    assert entry.capabilities.requires_env == []
+    assert entry.capabilities.optional_env == ["NEURALWATT_API_KEY"]
+    summary = pc.entry_capability_summary(entry)
+    assert "optional env var(s): NEURALWATT_API_KEY" in summary
+    assert "requires env var(s): NEURALWATT_API_KEY" not in summary
+
+
 
 def test_verified_tier_survives_load_and_unknown_tier_is_rejected(tmp_path):
     """``tier`` is official/verified/community (Nous-granted badges); anything else skips the entry."""

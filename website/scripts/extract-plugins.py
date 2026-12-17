@@ -126,6 +126,7 @@ def _normalize_capabilities(raw) -> dict:
         "providesHooks": _str_list(raw.get("provides_hooks")),
         "providesMiddleware": _str_list(raw.get("provides_middleware")),
         "requiresEnv": _str_list(raw.get("requires_env")),
+        "optionalEnv": _str_list(raw.get("optional_env")),
     }
 
 

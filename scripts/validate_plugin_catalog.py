@@ -55,6 +55,7 @@ CAPABILITY_KEYS = (
     "provides_hooks",
     "provides_middleware",
     "requires_env",
+    "optional_env",
 )
 # Top-level keys the contract knows about. Unknown keys WARN (forward
 # compatibility: newer catalogs must stay valid under older validators).

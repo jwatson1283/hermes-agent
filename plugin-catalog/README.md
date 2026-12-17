@@ -228,6 +228,7 @@ capabilities:
   provides_hooks: []
   provides_middleware: []
   requires_env: []           # uppercase variable names ([A-Z][A-Z0-9_]*), not plugin.yaml mappings
+  optional_env: []            # optional credentials ([A-Z][A-Z0-9_]*): shown, never required or prompted
 ```
 
 `tier` says who stands behind an entry. `official`: maintained by NousResearch.
