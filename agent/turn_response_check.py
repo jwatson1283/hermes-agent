@@ -213,6 +213,10 @@ def check_api_response(
             api_request_id=api_request_id, effective_task_id=effective_task_id,
             turn_id=turn_id,
         )
+        # Mirror the normal intake path: every completed response counts toward the
+        # reply-issue denominator, including a truncated one (#150324 review note).
+        from hermes_cli.observability.shared_metrics_harness import record_reply_content
+        record_reply_content(agent, response, _truncated_message)
         from agent import relay_llm
         relay_llm.complete_logical_call(api_request_id, outcome="success")
         _tv = recover_from_truncation(

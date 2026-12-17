@@ -259,6 +259,28 @@ class TestPostApiRequestOnLengthCutoff:
         assert length_post["assistant_content"] == stop_post["assistant_content"]
         assert length_post["assistant_content"] == "part one\npart two"
 
+    def test_length_cutoffs_record_reply_content_like_normal_path(self, agent):
+        """Every completed response, truncated or not, counts in the reply-issue metrics.
+
+        The normal intake path calls ``record_reply_content`` after the post hook;
+        the length branch previously returned before it, so truncated attempts were
+        missing from the reply-issue denominator.
+        """
+        with patch(
+            "hermes_cli.observability.shared_metrics_harness.record_reply_content"
+        ) as record:
+            run = _run_with_hooks(
+                agent,
+                [
+                    _mock_response(content="part one", finish_reason="length", usage=_usage()),
+                    _mock_response(content="part two", finish_reason="stop", usage=_usage()),
+                ],
+            )
+
+        assert len(run["posts"]) == 2
+        # One row per completed response: the truncated attempt and the continuation.
+        assert record.call_count == 2
+
     def test_repeated_length_cutoffs_each_post_once(self, agent):
         """Two cut-offs before the final stop: one post per attempt, distinct ids."""
         run = _run_with_hooks(
