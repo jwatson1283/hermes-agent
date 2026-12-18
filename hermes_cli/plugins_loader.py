@@ -180,6 +180,10 @@ def _serialized_replacement(method):
     return wrapped
 
 
+class ManifestRouteError(RuntimeError):
+    """A manifest-declared dashboard token route could not be bound, so the plugin must not run."""
+
+
 class PluginHomeMoved(RuntimeError):
     """No profile name leads to a plugin manager's directory any more: a linked profile was repointed, renamed out of
     its root or removed while the process ran (``PluginManager.owner_home``). Its plugin work is refused until a
@@ -684,6 +688,41 @@ class PluginLoaderMixin:
         for warning in validate_config_schema(plugin_id, manifest.config_schema, settings):
             logger.warning("Plugin %s config: %s", plugin_id, warning)
 
+    def _apply_manifest_token_routes(self, ctx: PluginContext, manifest: PluginManifest) -> None:
+        """Bind routes declared in the manifest's ``dashboard.token_routes`` (PR #151760).
+
+        Bound routes go through ``ctx.register_dashboard_token_route`` so the route is pinned to the
+        provider object this same plugin registered; unbound routes use the legacy
+        ``register_token_route``. A bound route that cannot be registered is an error, never a fallback:
+        falling back to unbound would let every provider authenticate the route, so the load fails instead.
+        """
+        routes = manifest.dashboard_token_routes
+        if not routes:
+            return
+        from hermes_cli.dashboard_auth.token_auth import register_token_route
+
+        registrar = getattr(ctx, "register_dashboard_token_route", None)
+        for route in routes:
+            path = route["path"]
+            provider = route.get("provider")
+            if not provider:
+                register_token_route(path)
+                continue
+            if registrar is None:
+                raise ManifestRouteError(
+                    f"Plugin {manifest.name!r}: dashboard route {path!r} is bound to provider "
+                    f"{provider!r}, but this Hermes version has no ctx.register_dashboard_token_route; "
+                    "upgrade Hermes or drop the 'provider' field for a legacy route"
+                )
+            if registrar(path, provider=provider,
+                         required_scopes=tuple(route.get("required_scopes") or ())) is None:
+                raise ManifestRouteError(
+                    f"Plugin {manifest.name!r}: dashboard route {path!r} is bound to provider "
+                    f"{provider!r}, but that provider was not registered by this plugin "
+                    "(or refused the route)"
+                )
+
+
     def _load_plugin(self, manifest: PluginManifest) -> None:
         """Import a plugin module and call its ``register(ctx)`` function."""
         with self._discovery_lock, _plugin_home_scope(self.owner_home):
@@ -752,6 +791,9 @@ class PluginLoaderMixin:
             if run_with_load_deadline(plugin_key, ctx, _import_and_register):
                 self._attribute_registrations(loaded, plugin_key, registration_start)
                 self._publish_staged_registrations(ctx)
+                # Manifest-declared dashboard token routes bind after register() so the plugin's
+                # providers exist; a bound route that can't be pinned fails the load (see above).
+                self._apply_manifest_token_routes(ctx, manifest)
                 loaded.enabled = True
                 from hermes_cli.plugins_ledger import _hook_source_of
 
