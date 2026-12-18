@@ -1,6 +1,6 @@
 import * as sdk from '@hermes/plugin-sdk'
 import { atom, Button, host, LruCache, randomUuid, useValue } from '@hermes/plugin-sdk'
-import { type ClipboardEvent, type DragEvent, useEffect, useRef, useState } from 'react'
+import { type ClipboardEvent, type DragEvent, useCallback, useEffect, useRef, useState } from 'react'
 
 import { type CanonicalDriverStatus, CanonicalGroupCycle, CanonicalGroupNotices, CanonicalGroupTyping, canonicalMemberName, useCanonicalRoomLive, useSameValue } from './canonical-group-activity'
 import { CanonicalGroupAttachments, type CanonicalGroupUploader } from './canonical-group-attachments'
@@ -339,6 +339,17 @@ function CanonicalRoomView({ binding: initialBinding, visible, onBack, onReplace
   // settle drops the read in flight (refreshAfterChange).
   // `answered`: its groups.state reply is in, so a reconnect from here on may have lost pushes it did not see.
   const reading = useRef<RoomRead | null>(null)
+  // The last committed room state, so an unchanged poll can skip the re-render instead of installing a
+  // fresh object every two seconds.
+  const stateRef = useRef<RoomState | null>(null)
+  // The room/context/driver status and the change_events flag are everything the view renders; the event
+  // log is not part of the state. Comparing a fingerprint (not object identity) is what lets an idle
+  // backstop poll return without re-rendering, and without handing new identities to the memoized rows.
+  const roomStateFingerprint = (state: RoomState | null): string =>
+    state ? JSON.stringify([state.room, state.context ?? null, state.driver_status ?? null, state.change_events === true]) : ''
+  // The log is replaced wholesale on a new authority epoch (or when the view is behind the room); seqs can
+  // repeat across that, so the history gets a revision to drop its cached rows for the old log.
+  const [logEpoch, setLogEpoch] = useState(0)
   // The shown view's poll timer: every read clears it when it starts and re-arms it when it ends.
   const pollTimer = useRef<{ started: () => void; ended: (failed: boolean) => void } | null>(null)
 
@@ -405,7 +416,8 @@ function CanonicalRoomView({ binding: initialBinding, visible, onBack, onReplace
     const base = applied.current
     // The log only grows within one authority epoch. A new epoch (the room re-hosted) or a log behind the view
     // starts it again, even when the new log is as long as the old.
-    let log = epoch !== base.epoch || (latest ?? Infinity) < (base.log.at(-1)?.seq ?? 0) ? [] : base.log
+    const reset = epoch !== base.epoch || (latest ?? Infinity) < (base.log.at(-1)?.seq ?? 0)
+    let log = reset ? [] : base.log
 
     // A state that names no event past the cursor (a status-only push, an idle backstop) reads no log page.
     // An append after the state read moves next_seq, so its own push (or the backstop) brings it.
@@ -419,7 +431,16 @@ function CanonicalRoomView({ binding: initialBinding, visible, onBack, onReplace
       // An unchanged log keeps its identity, so the derived history (handoffs, outcomes) is not recomputed.
       applied.current = { epoch, log }
       changeEvents.current = snapshot.change_events === true
-      setState(snapshot)
+
+      // A status-only poll (or an idle backstop) that brings back the same room keeps the committed
+      // object: installing a fresh one every two seconds re-rendered the header, composer and transcript
+      // and handed new identities to the memoized rows for nothing.
+      const unchanged = stateRef.current !== null && roomStateFingerprint(stateRef.current) === roomStateFingerprint(snapshot)
+
+      if (!unchanged) {
+        stateRef.current = snapshot
+        setState(snapshot)
+      }
 
       // The stop notice tells people to use Retry or Discard on kept turns: it stays while any wait.
       if (snapshot.driver_status && !snapshot.driver_status.working && !snapshot.driver_status.counts?.stopping &&
@@ -428,6 +449,7 @@ function CanonicalRoomView({ binding: initialBinding, visible, onBack, onReplace
       }
 
       setEvents(log)
+      if (reset) {setLogEpoch(value => value + 1)}
       setReadError('')
     }
   }
@@ -772,7 +794,7 @@ function CanonicalRoomView({ binding: initialBinding, visible, onBack, onReplace
   const { cycle, statuses, working } = useCanonicalRoomLive(events, driver, members, reply?.thread)
   const mentionMembers = members.map(member => ({ name: member.handle, handle: member.handle, display_name: member.display_name }))
   const memberById = new Map(members.map(member => [member.member_id, member]))
-  const avatarFor = (name: string, size: number, member?: CanonicalRoomMember) => <RoomBotAvatar connectionId={binding.connectionId} member={member} name={name} size={size} />
+  const avatarFor = useCallback((name: string, size: number, member?: CanonicalRoomMember) => <RoomBotAvatar connectionId={binding.connectionId} member={member} name={name} size={size} />, [binding.connectionId])
 
   // The Bots list row reads this room's live state while it is open, and forgets it once it closes.
   useEffect(() => holdCanonicalRoomLive(binding), [binding])
@@ -786,7 +808,9 @@ function CanonicalRoomView({ binding: initialBinding, visible, onBack, onReplace
   })
 
   // Hover Reply: continue that message's thread, addressed to the member who wrote it.
-  const replyTo = (member: CanonicalRoomMember | undefined, text: string, thread: string | undefined, author: string) => {
+  // `members` is identity-stable (useSameValue above) and `composerInput` is a ref, so this is stable
+  // across polls and the row memo can rely on it.
+  const replyTo = useCallback((member: CanonicalRoomMember | undefined, text: string, thread: string | undefined, author: string) => {
     setReply({ member, name: member ? canonicalMemberName(member) : author, quote: text.split('\n').map(line => line.trim()).find(Boolean) ?? '', thread })
 
     const activeMember = members.find(candidate => candidate.member_id === member?.member_id)
@@ -797,7 +821,7 @@ function CanonicalRoomView({ binding: initialBinding, visible, onBack, onReplace
     }
 
     focusComposerEnd(composerInput)
-  }
+  }, [members])
 
   // Text pastes stay in the composer; only files go through the picker's upload.
   const attachTransfer = (event: ClipboardEvent | DragEvent, data: DataTransfer | null) => {
@@ -867,8 +891,7 @@ function CanonicalRoomView({ binding: initialBinding, visible, onBack, onReplace
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4" data-room-transcript="" ref={scroller} role="log">
         {/* Anchored to the composer like a chat thread: a short room sits at the bottom, not the top. */}
         <div className="mx-auto flex min-h-full w-full max-w-[var(--portal-conversation-column,48rem)] flex-col justify-end gap-1.5 py-5" data-room-transcript-column="">
-          <CanonicalGroupHistory avatarFor={avatarFor} binding={binding} disabled={!visible} downloads={offersGroupMethod(methods, 'groups.attachment.download')} events={events} members={members} onReply={replyTo}
-            pause={{ busy, maxContinues: driver?.max_continues, onContinue: continueDiscussion, onStop: stop, stopping }} />
+          <CanonicalGroupHistory avatarFor={avatarFor} binding={binding} disabled={!visible} downloads={offersGroupMethod(methods, 'groups.attachment.download')} events={events} members={members} onReply={replyTo} pause={{ busy, maxContinues: driver?.max_continues, onContinue: continueDiscussion, onStop: stop, stopping }} revision={logEpoch} />
           <CanonicalGroupTyping connectionId={binding.connectionId} labels={labels} members={members} statuses={statuses} />
           {(driver?.pending_actions || []).map(action => {
             const member = memberById.get(action.member_id)

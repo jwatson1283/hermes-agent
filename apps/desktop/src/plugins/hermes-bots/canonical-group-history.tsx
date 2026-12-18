@@ -1,9 +1,9 @@
 import * as sdk from '@hermes/plugin-sdk'
 import { Codicon, Tip, type ToolRecord } from '@hermes/plugin-sdk'
-import { Fragment, type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 
 import { type CanonicalGroupAttachment, CanonicalGroupAttachments, fetchCanonicalGroupAttachment } from './canonical-group-attachments'
-import { useCanonicalGroupLabels } from './canonical-group-labels'
+import { type CanonicalGroupLabels, useCanonicalGroupLabels } from './canonical-group-labels'
 import { ASSIGNMENT_EVENT_KIND, CanonicalGroupAssignmentRow } from './canonical-group-lead'
 import { CanonicalGroupContinuedRow, CanonicalGroupPausedRow, type CanonicalGroupPausedRowProps, CanonicalGroupRoutedRow, CONTINUED_EVENT_KIND, isBoundedActivity, pausedDiscussions, ROUTED_EVENT_KIND } from './canonical-group-routed'
 import type { CanonicalGroupBinding, CanonicalRoomMember } from './canonical-groups'
@@ -27,18 +27,30 @@ interface RecordedTools {
   omitted?: number
 }
 
+/** A tools event's value, cached per event object so rebuilding the map for a longer log keeps the object identity. */
+const toolRecordCache = new WeakMap<CanonicalGroupEvent, RecordedTools | undefined>()
+
 /** ``message_event_id`` -> that reply's finished tool calls; an older gateway sends none. */
 function toolRecordsByMessage(events: readonly CanonicalGroupEvent[]): Map<string, RecordedTools> {
   const byMessage = new Map<string, RecordedTools>()
 
   for (const event of events) {
+    const cached = toolRecordCache.get(event)
+
+    if (cached !== undefined) {
+      if (event.kind === TOOLS_EVENT_KIND) {byMessage.set(event.payload.message_event_id as string, cached)}
+      continue
+    }
+
     const { message_event_id: messageId, omitted, tools } = event.payload
 
     if (event.kind === TOOLS_EVENT_KIND && typeof messageId === 'string' && Array.isArray(tools)) {
-      byMessage.set(messageId, {
+      const value: RecordedTools = {
         records: tools.filter((tool): tool is ToolRecord => typeof tool?.name === 'string'),
         ...(typeof omitted === 'number' && omitted > 0 ? { omitted } : {})
-      })
+      }
+      toolRecordCache.set(event, value)
+      byMessage.set(messageId, value)
     }
   }
 
@@ -66,6 +78,8 @@ interface CanonicalGroupHistoryProps {
   onReply?: (member: CanonicalRoomMember | undefined, text: string, thread: string | undefined, author: string) => void
   /** A member's face; the workspace passes the Bot Mode avatar. */
   avatarFor?: (name: string, size: number, member?: CanonicalRoomMember) => ReactNode
+  /** Bumped when the workspace replaces the whole log (new authority epoch), so cached rows are dropped. */
+  revision?: number
   /** Continue/Stop for a paused discussion; absent `maxContinues` (older runtime) keeps the plain limit notice. */
   pause?: Pick<CanonicalGroupPausedRowProps, 'busy' | 'stopping' | 'onContinue' | 'onStop'> & { maxContinues?: number }
 }
@@ -205,14 +219,46 @@ function ImagePreview({ binding, eventId, attachment, disabled }: {
   return previewable ? <div ref={box}>{src && <img alt={attachment.name} className="max-h-64 max-w-full rounded object-contain" src={src} />}</div> : null
 }
 
-export function CanonicalGroupHistory({ avatarFor, binding, events, members = [], disabled = false, downloads = true, onReply, pause }: CanonicalGroupHistoryProps) {
+/**
+ * Fingerprint of the string labels a row prints. Rows are cached per seq, so this must change when
+ * any shown string changes (a language switch does); function-valued labels are excluded because no
+ * row renders them and the i18n store rebuilds them together with the strings they read.
+ */
+function labelsFingerprint(labels: CanonicalGroupLabels): string {
+  let out = ''
+
+  for (const key in labels) {
+    const value: unknown = (labels as unknown as Record<string, unknown>)[key]
+    if (typeof value === 'string') {out += `${key}=${value};`}
+  }
+
+  return out
+}
+
+export function CanonicalGroupHistory({ avatarFor, binding, events, members = [], disabled = false, downloads = true, onReply, pause, revision = 0 }: CanonicalGroupHistoryProps) {
   const labels = useCanonicalGroupLabels()
   const b = botsText()
-  const historical = events.flatMap(event => event.kind === 'room.members_changed' && Array.isArray(event.payload.previous_members)
-    ? event.payload.previous_members as CanonicalRoomMember[] : [])
+  // The roster is the current members plus everyone a `room.members_changed` event removed. The log is
+  // append-only with a monotonic seq, so the last such seq fully determines it; keying the memo on that
+  // seq (instead of the whole log) keeps the map's identity stable when a message is appended, which is
+  // what lets every row that received no new props bail out of re-rendering.
+  const lastMembershipSeq = useMemo(() => {
+    let seq = 0
 
-  const roster = new Map([...historical, ...members].map(member => [member.member_id, member]))
-  const attributedMembers = [...roster.values()]
+    for (const event of events) {
+      if (event.kind === 'room.members_changed') { seq = event.seq }
+    }
+
+    return seq
+  }, [events])
+  const roster = useMemo(() => {
+    const historical = events.flatMap(event => event.kind === 'room.members_changed' && Array.isArray(event.payload.previous_members)
+      ? event.payload.previous_members as CanonicalRoomMember[] : [])
+
+    return new Map([...historical, ...members].map(member => [member.member_id, member]))
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `lastMembershipSeq` and `revision` determine the roster content (append-only log, or a replaced epoch)
+  }, [lastMembershipSeq, revision, members])
+  const attributedMembers = useMemo(() => [...roster.values()], [roster])
   const mentionText = useMemo(() => {
     if (!members.length) {return undefined}
 
@@ -242,7 +288,9 @@ export function CanonicalGroupHistory({ avatarFor, binding, events, members = []
 
  return member?.display_name || member?.handle || id }
 
-  const notices = new Map([
+  // Built from string labels so the map keeps its identity when a message is appended (the row memo
+  // compares it by reference).
+  const notices = useMemo(() => new Map([
     ['turn.failed', labels.turnFailed],
     ['turn.cancelled', labels.turnCancelled],
     ['turn.deferred', labels.turnDeferred],
@@ -250,32 +298,76 @@ export function CanonicalGroupHistory({ avatarFor, binding, events, members = []
     ['room.stop_requested', labels.roomStopped],
     ['room.disbanded', labels.roomDisbanded],
     ['authority.lost', labels.authorityLost]
-  ])
+  ]), [labels.turnFailed, labels.turnCancelled, labels.turnDeferred, labels.memberUnavailable, labels.roomStopped, labels.roomDisbanded, labels.authorityLost])
 
-  return <>{events.map(event => <Fragment key={event.seq}>
-    {event.kind === ASSIGNMENT_EVENT_KIND ? <CanonicalGroupAssignmentRow event={event} members={attributedMembers} />
-      : event.kind === ROUTED_EVENT_KIND ? <CanonicalGroupRoutedRow event={event} members={attributedMembers} />
-        : event.kind === CONTINUED_EVENT_KIND ? <CanonicalGroupContinuedRow />
+  // Rows close over the roster, the translated labels, the notices and the roster-derived names, so an
+  // element is only reused while those stay the same (a language change or a new membership drops the
+  // cache). The log is append-only, so an element for an earlier seq is never rebuilt when a new message
+  // lands: building 2900 elements per append was the O(rows) part of the cost, and reusing them makes
+  // an append O(new rows). Handoff lines and paused rows are left out of the cache on purpose — a member
+  // message that mentions someone adds a line after an *earlier* row, and paused rows close over the
+  // live pause handlers, whose identity changes on every render (the composer typing is one); those are
+  // rare, and rebuilding them keeps the click on the current handler.
+  interface RowCache { key: string; deps: unknown[]; nodes: Map<number, { eventId: string | undefined; node: ReactNode }> }
+  const rowCache = useRef<RowCache | null>(null)
+  const labelsKey = labelsFingerprint(labels)
+  const bindingKey = `${binding.connectionId}|${binding.profile}|${binding.roomId}`
+  const deps = [revision, disabled, downloads, labelsKey, roster, mentionText, notices, attributedMembers, onReply, bindingKey]
+  const rowKey = `${revision}|${bindingKey}|${disabled ? 1 : 0}${downloads ? 1 : 0}:${labelsKey}`
+  const cache = rowCache.current
+
+  if (!cache || cache.key !== rowKey || cache.deps.length !== deps.length || !cache.deps.every((d, i) => Object.is(d, deps[i]))) {
+    rowCache.current = { key: rowKey, deps, nodes: new Map() }
+  }
+
+  const store = rowCache.current!.nodes
+
+  /** One log entry as its row element, keyed by seq; handoff lines and paused rows are siblings rendered fresh. */
+  const renderRow = (event: CanonicalGroupEvent): ReactNode =>
+    event.kind === ASSIGNMENT_EVENT_KIND ? <CanonicalGroupAssignmentRow event={event} key={event.seq} members={attributedMembers} />
+      : event.kind === ROUTED_EVENT_KIND ? <CanonicalGroupRoutedRow event={event} key={event.seq} members={attributedMembers} />
+        : event.kind === CONTINUED_EVENT_KIND ? <CanonicalGroupContinuedRow key={event.seq} />
           : pause && pauses && isBoundedActivity(event)
-            ? <CanonicalGroupPausedRow busy={pause.busy} event={event} onContinue={pause.onContinue} onStop={pause.onStop} paused={pauses.get(event.seq) ?? { count: 0, actionable: false }} stopping={pause.stopping} />
-            : <HistoryRow avatarFor={avatarFor} binding={binding} decorateText={mentionText} disabled={disabled || !downloads} event={event} notices={notices} onReply={onReply} roster={roster} tools={event.event_id ? toolRecords?.get(event.event_id) : undefined} />}
-    {handoffsAfter.get(event.seq)?.map(handoff =>
-      <RoomActivityRow key={`handoff:${event.seq}:${handoff.to}`}>{fill(labels.handoff, { from: nameOf(handoff.from), to: nameOf(handoff.to) })}</RoomActivityRow>)}
-  </Fragment>)}</>
+            ? <CanonicalGroupPausedRow busy={pause.busy} event={event} key={event.seq} onContinue={pause.onContinue} onStop={pause.onStop} paused={pauses.get(event.seq) ?? { count: 0, actionable: false }} stopping={pause.stopping} />
+              : <HistoryRow avatarFor={avatarFor} binding={binding} decorateText={mentionText} disabled={disabled || !downloads} event={event} key={event.seq} labels={labels} notices={notices} onReply={onReply} roster={roster} tools={event.event_id ? toolRecords?.get(event.event_id) : undefined} />
+
+  const nodes: ReactNode[] = []
+  for (const event of events) {
+    // A paused row is rebuilt every render: its handlers are the live ones, and there are only a few of them.
+    const paused = !!pause && !!pauses && isBoundedActivity(event)
+    const hit = paused ? undefined : store.get(event.seq)
+    // seq is monotonic, but the event id is the identity: a stale entry for the same seq would render the
+    // wrong message.
+    const usable = hit && hit.eventId === event.event_id ? hit : undefined
+    let row = usable?.node
+
+    if (!row) {
+      row = renderRow(event)
+
+      if (!paused) {store.set(event.seq, { eventId: event.event_id, node: row })}
+    }
+
+    nodes.push(row)
+    for (const handoff of handoffsAfter.get(event.seq) ?? []) {
+      nodes.push(<RoomActivityRow key={`handoff:${event.seq}:${handoff.to}`}>{fill(labels.handoff, { from: nameOf(handoff.from), to: nameOf(handoff.to) })}</RoomActivityRow>)
+    }
+  }
+
+  return <>{nodes}</>
 }
 
 interface HistoryRowProps extends Pick<CanonicalGroupHistoryProps, 'avatarFor' | 'binding' | 'onReply'> {
   decorateText?: (children: ReactNode) => ReactNode
   disabled: boolean
   event: CanonicalGroupEvent
+  labels: CanonicalGroupLabels
   notices: Map<string, string>
   roster: Map<string, CanonicalRoomMember>
   /** The reply's finished tool calls (``turn.tools``). */
   tools?: RecordedTools
 }
 
-function HistoryRow({ avatarFor, binding, decorateText, disabled, event, notices, onReply, roster, tools }: HistoryRowProps) {
-  const labels = useCanonicalGroupLabels()
+function HistoryRowImpl({ avatarFor, binding, decorateText, disabled, event, labels, notices, onReply, roster, tools }: HistoryRowProps) {
 
   if (event.kind === 'room.members_changed') {
     const { previous_members: previous, members: next } = event.payload
@@ -311,15 +403,16 @@ function HistoryRow({ avatarFor, binding, decorateText, disabled, event, notices
     </RoomNoticeRow>
   }
 
-  return <MessageRow author={author} avatarFor={avatarFor} binding={binding} decorateText={decorateText} disabled={disabled} event={event} member={member} memberId={memberId} onReply={onReply} tools={tools} />
+  return <MessageRow author={author} avatarFor={avatarFor} binding={binding} decorateText={decorateText} disabled={disabled} event={event} labels={labels} member={member} memberId={memberId} onReply={onReply} tools={tools} />
 }
+
+const HistoryRow = memo(HistoryRowImpl)
 
 const MESSAGE_KINDS = new Set(['message', 'message.user', 'message.member'])
 
-function MessageRow({ author, avatarFor, binding, decorateText, disabled, event, member, memberId, onReply, tools }: Omit<HistoryRowProps, 'notices' | 'roster'> & {
+function MessageRow({ author, avatarFor, binding, decorateText, disabled, event, labels, member, memberId, onReply, tools }: Omit<HistoryRowProps, 'notices' | 'roster'> & {
   author?: string; member?: CanonicalRoomMember; memberId?: string
 }) {
-  const labels = useCanonicalGroupLabels()
   const isUser = event.actor?.kind !== 'member'
   const text = event.payload.text || event.payload.content || ''
   const canReply = !!onReply && !!text && (!!member || typeof event.payload.thread_id === 'string')
@@ -329,7 +422,7 @@ function MessageRow({ author, avatarFor, binding, decorateText, disabled, event,
     ? <span className="shrink-0 rounded bg-(--ui-surface-2) px-1 text-[length:calc(0.625rem*var(--conversation-meta-scale,1))] text-(--ui-text-secondary)">{labels.scheduledPost}</span>
     : undefined
 
-  return <RoomMessage actions={canReply ? <ReplyAction author={author ?? ''} event={event} member={isUser ? undefined : member} onReply={onReply!} text={text} /> : undefined}
+  return <RoomMessage actions={canReply ? <ReplyAction author={author ?? ''} event={event} labels={labels} member={isUser ? undefined : member} onReply={onReply!} text={text} /> : undefined}
     author={author} avatar={face} badge={badge} handle={isUser ? undefined : member?.handle} isUser={isUser} timestampMs={eventTimeMs(event.created_at)}>
     {!isUser && !!tools?.records.length && ToolRecordRows && <ToolRecordRows id={`${binding.roomId}:${event.event_id}`} omitted={tools.omitted} records={tools.records} />}
     <EventBody decorateText={decorateText} event={event} labels={labels} />
@@ -350,11 +443,10 @@ function EventFiles({ binding, disabled, event }: { binding: CanonicalGroupBindi
 }
 
 /** Hover Reply: continue this message's thread, addressed to its author. */
-function ReplyAction({ author, event, member, onReply, text }: {
-  author: string; event: CanonicalGroupEvent; member?: CanonicalRoomMember; text: string
+function ReplyAction({ author, event, labels, member, onReply, text }: {
+  author: string; event: CanonicalGroupEvent; labels: CanonicalGroupLabels; member?: CanonicalRoomMember; text: string
   onReply: NonNullable<CanonicalGroupHistoryProps['onReply']>
 }) {
-  const labels = useCanonicalGroupLabels()
   const label = fill(labels.replyTo, { name: author })
   const thread = typeof event.payload.thread_id === 'string' ? event.payload.thread_id : undefined
 
