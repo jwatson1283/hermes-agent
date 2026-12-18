@@ -1,5 +1,5 @@
 """A local row that holds the canonical "Bot Chat" title but no native open can ever adopt does not
-refuse every Bot Chat delivery for good (#141243, #143715).
+refuse every Bot Chat delivery for good (#141243, #143715, #152072).
 
 A crash or reconnect can leave a CLI/TUI/Desktop row titled "Bot Chat" with a route column but no
 local binding; another profile or (outside Desktop) another login may have stamped it.
@@ -264,3 +264,65 @@ async def test_a_refused_bot_chat_create_leaves_the_unadoptable_holder_in_place(
         assert session_row(db, old)['title'] == 'Bot Chat'
     finally:
         await owner.close()
+
+
+@pytest.mark.asyncio
+async def test_the_owners_bot_chat_open_moves_an_api_server_row_aside(headless, monkeypatch):
+    # #152072: an API-created Bot Chat (source api_server, no route, hidden) holds the title and
+    # no open can adopt it. Desktop/Webapp open: session.list title, then session.create title.
+    # The lookup answers absent (the row is unadoptable) and the create moves it aside under the
+    # titled-create lock before minting, so a fail-closed client is not stuck on not_found.
+    from tests.gateway.test_peer_dm_bot_chat_headless import _rpc
+    import gateway.session_worker_reservation as reservation
+    monkeypatch.setattr(reservation, 'owner_worker_subject', lambda: 'uid:1000')
+    db = headless.authority.persistence
+    old = _squatter(db, 'api_9_stale', column=None, value=None, source='api_server')
+    raw_holder(db)._execute_write(lambda conn: conn.execute(
+        "UPDATE sessions SET created_source='api_server', hidden=1, chat_id=NULL, session_key=NULL "
+        "WHERE id=?", (old,)))
+    seed_messages(db, old, {'role': 'user', 'content': 'earlier'})
+    owner = _local_owner(headless.authority)
+    try:
+        assert (await _rpc(owner, 'session.list', title='Bot Chat', include_hidden=True))['sessions'] == []
+        new = (await _rpc(owner, 'session.create', title='Bot Chat', hidden=True))['session_id']
+        assert new != old and str(session_row(db, new)['chat_id']).startswith('local-')
+        moved = session_row(db, old)
+        # The API row had no native chat to keep: it is renamed under a visible name with its
+        # history, which is what makes it findable instead of invisible.
+        assert (moved['title'], moved['chat_id'], moved['message_count']) == (
+            'Bot Chat (API api_9_stale)', None, 1)
+        listed = await _rpc(owner, 'session.list', title='Bot Chat', include_hidden=True)
+        assert [row['session_id'] for row in listed['sessions']] == [new]
+        # A second open reuses the minted chat: no second move, no second Bot Chat.
+        await _rpc(owner, 'session.create', title='Bot Chat', hidden=True)
+        assert db.sessions.get_by_title('Bot Chat').session_id == new
+        assert len(_session_ids(db)) == 2
+    finally:
+        await owner.close()
+
+
+@pytest.mark.asyncio
+async def test_a_foreign_actor_still_gets_not_found_for_an_api_server_bot_chat(headless, monkeypatch):
+    # The actor gate: only the host owner reads an unadoptable holder as absent. Anyone else
+    # gets the bare not_found and no row changes (no title confirmation, no move).
+    from tests.gateway.test_peer_dm_bot_chat_headless import _rpc
+    import gateway.session_worker_reservation as reservation
+    monkeypatch.setattr(reservation, 'owner_worker_subject', lambda: 'uid:1000')
+    db = headless.authority.persistence
+    old = _squatter(db, 'api_9_foreign', column=None, value=None, source='api_server')
+    raw_holder(db)._execute_write(lambda conn: conn.execute(
+        "UPDATE sessions SET created_source='api_server', hidden=1, chat_id=NULL, session_key=NULL "
+        "WHERE id=?", (old,)))
+    foreign = _local_owner(headless.authority, 'uid:1001')  # another OS user, not the host owner
+    try:
+        assert foreign.actor.subject != 'uid:1000'
+        for method, params in (
+                ('session.list', {'title': 'Bot Chat', 'include_hidden': True}),
+                ('session.create', {'title': 'Bot Chat', 'hidden': True})):
+            reply = await foreign.dispatch({'id': 1, 'method': method, 'params': params})
+            assert reply['error']['message'] == 'not_found', (method, reply)
+        assert db.sessions.get_by_title('Bot Chat').session_id == old
+        assert len(_session_ids(db)) == 1
+        assert session_row(db, old)['title'] == 'Bot Chat'
+    finally:
+        await foreign.close()
