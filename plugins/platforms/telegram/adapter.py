@@ -325,7 +325,8 @@ from plugins.platforms.telegram.telegram_split import _strip_mdv2, quotable_text
 # MarkdownV2 has no table syntax, so pipe tables become bullet groups via convert_table_to_bullets().
 from gateway.platforms.helpers import (
     TABLE_SEPARATOR_RE as _TABLE_SEPARATOR_RE, caption_is_command, compile_mention_patterns, hand_off_split, hash_for_log,
-    prompt_id_counter, tag_safe_display_name)
+    prompt_id_counter, reply_message_cap, tag_safe_display_name)
+from gateway.platforms.helpers import _REPLY_FILE_OFF
 
 # Internal safety bounds (not user knobs): no reconnect/teardown path may hang on a dead CLOSE-WAIT
 # socket PTB's polling task is blocked on in epoll.
@@ -3430,10 +3431,48 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             chunks = split_formatted_mdv2(self.format_message(content), self.MAX_MESSAGE_LENGTH, self.truncate_message, utf16_len)
             if as_file := await hand_off_split(self, chat_id, content, len(chunks), reply_to=reply_to, metadata=metadata):
                 return as_file  # a refused rich send re-split past the cap: one file instead (#152012)
+            cap = reply_message_cap(self)
+            if cap is not None and len(chunks) > cap and not _REPLY_FILE_OFF.get():
+                # The upload was refused and hand_off_split returned None: bound the send instead of
+                # posting every remaining chunk (a 2 MB reply used to be 571 messages).
+                return await self._send_split_bounded(chat_id, chunks, cap, reply_to, metadata)
             return await self._send_chunks(chat_id, chunks, delivered, reply_to, metadata, error_types)
         except Exception as e:
             classified = classify_send_exception(self, e)
             return self._with_partial_send(classified, chunks[len(delivered):], delivered, tail_certain=classified.retryable)
+
+    async def _send_split_bounded(
+        self, chat_id: str, chunks: list[str], cap: int, reply_to: Optional[str],
+        metadata: Optional[dict[str, Any]],
+    ) -> SendResult:
+        """Deliver a capped number of messages when a long reply's file upload was refused.
+
+        The first ``cap - 1`` chunks go out as usual, then one notice naming the undelivered tail.
+        Without this, a refused upload fell through to every remaining chunk and a single reply could
+        flood the chat (571 messages in a 2 MB repro); the cap is now a hard bound. The result marks
+        ``truncated`` (not ``partial_overflow``) so the consumer does not auto-resume and re-send the
+        head into duplicates.
+        """
+        undelivered = chunks[cap - 1:]
+        notice = (
+            "This reply is longer than one message can carry and could not be sent as a file "
+            "(the upload was refused), so only the first "
+            f"{cap - 1} messages were delivered. The remaining "
+            f"{sum(utf16_len(part) for part in undelivered):,} characters were not delivered."
+        )
+        delivered: list[str] = []
+        error_types = self._telegram_error_types()
+        result = await self._send_chunks(
+            chat_id, [*chunks[: cap - 1], notice], delivered, reply_to, metadata, error_types)
+        if not result.success:
+            return result
+        raw = dict(result.raw_response or {})
+        raw["truncated"] = True
+        raw["total_chunks"] = len(chunks)
+        raw["delivered_chunks"] = len(chunks[: cap - 1])  # the last message is the notice, not a chunk
+        raw["undelivered_chars"] = sum(utf16_len(part) for part in undelivered)
+        result.raw_response = raw
+        return result
 
     async def _send_chunks(
         self, chat_id: str, chunks: list[str], delivered: list[str], reply_to: Optional[str],

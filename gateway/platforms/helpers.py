@@ -1368,7 +1368,7 @@ async def _file_result(adapter: Any, chat_id: str, content: str, reply_to: Optio
                        metadata: Optional[dict]) -> Any:
     ids = await send_reply_as_file(adapter, chat_id, content, reply_to=reply_to, metadata=metadata)
     if ids is None:
-        logger.warning("Long reply could not be sent as a file; sending it as messages")
+        logger.warning("Long reply could not be sent as a file; delivering it without a file")
         return None
     from gateway.platforms.base import SendResult
     return SendResult(success=True, message_id=ids[0] if ids else None,
