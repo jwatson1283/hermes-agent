@@ -1414,6 +1414,28 @@ async def hand_off_split(adapter: Any, chat_id: str, content: str, messages: Any
     return result
 
 
+async def hand_off_edit_overflow(adapter: Any, chat_id: str, message_id: str, content: str, *,
+                                 metadata: Optional[dict] = None) -> Any:
+    """A final edit that needs more than ``MAX_SPLIT_MESSAGES`` messages goes out whole as one file.
+
+    ``edit_overflow_split`` would otherwise post one continuation per chunk (49 for a 170k edit) and
+    leave the chat pinned by that message; the preview is deleted once the upload is confirmed, so the
+    chat keeps a single message holding the exact text. Returns the file's ``SendResult``, or ``None``
+    when the reply fits the cap, the upload failed, or file sending is off — the caller then uses the
+    bounded split, so nothing is lost either way. A refused delete leaves the preview: the file is
+    additive and the old text is not lost.
+    """
+    cap = reply_message_cap(adapter)
+    if cap is None or _REPLY_FILE_OFF.get() or not content or not _over_reply_cap(adapter, content, metadata):
+        return None
+    result = await _file_result(adapter, chat_id, content, None, metadata)
+    if result is None:
+        return None
+    if not await adapter.delete_message(chat_id, str(message_id)):
+        logger.warning("Long edit: could not delete old message %s; the file is additive", message_id)
+    return result
+
+
 def consume_detached_handler_exception(task: asyncio.Task) -> None:
     """Done-callback for a detached fatal-error handler task (carrier cancelled in
     ``_notify_fatal_error``): retrieve its exception so asyncio never logs "never retrieved"."""

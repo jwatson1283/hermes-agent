@@ -3760,9 +3760,28 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         return None
 
     async def _edit_overflow_split(
-        self, chat_id: str, message_id: str, content: str, *, finalize: bool, metadata: Optional[dict[str, Any]] = None) -> SendResult:
-        """Edit chunk 1 into ``message_id``, send the rest as continuations (``telegram_overflow_edit``)."""
+        self, chat_id: str, message_id: str, content: str, *, finalize: bool,
+        metadata: Optional[dict[str, Any]] = None) -> SendResult:
+        """Edit chunk 1 into ``message_id``, send the rest as continuations (``telegram_overflow_edit``).
+
+        A final edit that needs more than ``MAX_SPLIT_MESSAGES`` messages is capped: the whole reply
+        goes out as one file and the preview is deleted (the send path's mechanism, so overflow never
+        opens dozens of messages), or, when the upload is refused, the primitive delivers at most
+        ``cap - 1`` chunks plus one notice. ``finalize=False`` is deliberately uncapped — a preview
+        still truncates to one message so the next progressive edit does not re-split (#48648).
+        """
         from plugins.platforms.telegram.telegram_overflow_edit import edit_overflow_split
+
+        if finalize:
+            from gateway.platforms.helpers import hand_off_edit_overflow
+
+            if as_file := await hand_off_edit_overflow(self, chat_id, message_id, content, metadata=metadata):
+                return as_file
+            cap = reply_message_cap(self)
+            if cap is not None:
+                # The upload was refused: bound the split instead of delegating to the uncapped primitive.
+                return await edit_overflow_split(
+                    self, chat_id, message_id, content, finalize=True, metadata=metadata, max_messages=cap)
         return await edit_overflow_split(self, chat_id, message_id, content, finalize=finalize, metadata=metadata)
 
     async def delete_message(self, chat_id: str, message_id: str) -> bool:
