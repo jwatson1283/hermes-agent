@@ -31,10 +31,41 @@ logger = logging.getLogger(__name__)
 _SSH_MULTIPLEX = os.name != "nt"
 
 
+def _windows_openssh(name: str) -> str:
+    """Resolve the SSH client to spawn, preferring Windows' in-box OpenSSH.
+
+    Selection precedence, Windows only:
+      1. ``$SystemRoot\\System32\\OpenSSH\\<name>.exe`` when that file exists —
+         the client Windows ships with (Win10 1809+, Server 2019+).
+      2. ``<name>`` — an ordinary PATH lookup.
+
+    The in-box client must come first: Git for Windows puts its MSYS bundle
+    (``<Git>\\usr\\bin``) ahead of ``System32`` on git-bash PATH, and the MSYS
+    ssh only reaches ssh-agent through an ``SSH_AUTH_SOCK`` Unix socket. Keys
+    held by a Windows named-pipe agent (Pageant, ssh-agent.exe, Bitwarden) are
+    therefore never presented and the connection dies with
+    'Permission denied (publickey)' — the same key works with the System32
+    client (#152246).
+
+    Every other platform returns ``name`` untouched, so PATH resolution stays
+    byte-for-byte the pre-existing behavior.
+    """
+    if os.name != "nt":
+        return name
+    system_root = os.environ.get("SystemRoot", r"C:\Windows")
+    candidate = os.path.join(system_root, "System32", "OpenSSH", f"{name}.exe")
+    return candidate if os.path.isfile(candidate) else name
+
+
 def _ensure_ssh_available() -> None:
-    """Fail fast with a clear error when the SSH client is unavailable."""
+    """Fail fast with a clear error when the SSH client is unavailable.
+
+    Checks the same executable ``_build_ssh_command`` will spawn (see
+    _windows_openssh), so a PATH entry the resolved client doesn't use can't
+    pass this preflight and then fail at connect time.
+    """
     for tool in ("ssh", "scp"):
-        if not shutil.which(tool):
+        if not shutil.which(_windows_openssh(tool)):
             raise RuntimeError(f"{tool.upper()} is not installed or not in PATH. "
                                "Install OpenSSH client: apt install openssh-client")
 
@@ -177,7 +208,9 @@ class SSHEnvironment(BaseEnvironment):
 
     def _build_ssh_command(self, extra_args: list | None = None, send_env: Iterable[str] = ()) -> list:
         send_env = tuple(sorted(send_env))
-        cmd = ["ssh"]
+        # The executable is resolved per command so the in-box Windows client wins
+        # over an MSYS ssh earlier on PATH (see _windows_openssh).
+        cmd = [_windows_openssh("ssh")]
         if _SSH_MULTIPLEX:
             cmd.extend(["-o", f"ControlPath={self._control_socket_for(send_env)}",
                         "-o", "ControlMaster=auto", "-o", "ControlPersist=300"])
@@ -237,7 +270,7 @@ class SSHEnvironment(BaseEnvironment):
     def _scp_upload(self, host_path: str, remote_path: str) -> None:
         """Upload a single file via scp over ControlMaster."""
         self._run_ssh(f"mkdir -p {shlex.quote(str(Path(remote_path).parent))}", timeout=10)
-        scp_cmd = ["scp"] + (["-o", f"ControlPath={self.control_socket}"] if _SSH_MULTIPLEX else [])
+        scp_cmd = [_windows_openssh("scp")] + (["-o", f"ControlPath={self.control_socket}"] if _SSH_MULTIPLEX else [])
         scp_cmd += self._target_flags("-P") + [host_path, f"{self.user}@{self.host}:{remote_path}"]
         result = run_capture(scp_cmd, timeout=30)
         if result.returncode != 0:
@@ -397,7 +430,7 @@ class SSHEnvironment(BaseEnvironment):
             if not socket.exists():
                 continue
             with contextlib.suppress(OSError, subprocess.SubprocessError):
-                cmd = ["ssh", "-o", f"ControlPath={socket}", "-O", "exit", f"{self.user}@{self.host}"]
+                cmd = [_windows_openssh("ssh"), "-o", f"ControlPath={socket}", "-O", "exit", f"{self.user}@{self.host}"]
                 subprocess.run(cmd, capture_output=True, timeout=5, stdin=subprocess.DEVNULL, check=False)
             with contextlib.suppress(OSError):
                 socket.unlink()
