@@ -166,7 +166,7 @@ def test_bound_route_enforces_provider_principal_and_scopes(
     PATH + "/{id}", PATH + "/*",
     ("", ()), (None, ()), ("machine-token", "read"), ("machine-token", ("",)),
     ("machine-token", ([],)),
-    "entrypoint", "file", "missing", "unset", "non-dashboard", "shadowed", "secondary",
+    "entrypoint", "file", "missing", "unset", "non-dashboard", "secondary",
     "no-provider", "disposed-provider", "other-plugin", "other-manager",
 ])
 def test_registration_requires_owned_mount_provider_and_valid_policy(context, tmp_path, case):
@@ -233,6 +233,23 @@ def test_mount_guard_uses_cached_router_owner(context, dashboard_manifest):
     manager.unload("shadow")
     assert ctx.register_dashboard_token_route(
         "/api/plugins/different-native-name/jobs", provider="machine-token") is None
+
+
+def test_duplicate_dashboard_name_does_not_steal_mount(context):
+    """A plugin declaring an installed plugin's dashboard name is skipped, not substituted."""
+    manager, ctx = context
+    winner = Path(ctx.manifest.path).parent / "00-winner"
+    (winner / "dashboard").mkdir(parents=True)
+    (winner / "dashboard" / "manifest.json").write_text('{"name":"machine"}', encoding="utf-8")
+    from hermes_cli.web_server_dashboard import _discover_dashboard_plugins
+    names = {entry["name"] for entry in _discover_dashboard_plugins()}
+    assert "machine" in names
+    ctx.register_dashboard_auth_provider(_Provider(_principal()))
+    handle = ctx.register_dashboard_token_route(PATH, provider="machine-token")
+    assert isinstance(handle, PluginRegistration)
+    assert not any(
+        r.kind == "dashboard_token_route" for r in manager._ownership_ledger.get("shadow", ())
+    )
 
 
 def test_binding_lifetime_preserves_identity_and_legacy_exclusion(context):
