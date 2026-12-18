@@ -1,0 +1,24 @@
+{
+  "files": {
+    "LICENSE": "f8a61c7d6161ec86add79e06bdd3b06482236d387f5e104660e83b04c8b1d612",
+    "README.md": "6d840e717443107e35c531d962d20f0edfab3dc41619f36b82542e87fb36995e",
+    "__init__.py": "0f1e468e58fff9e959eba5127ca530cb02edd4b350dd0b8609fca4d43f390fd2",
+    "dashboard/dist/index.js": "bf2bb982a839f8ec61d2a43737f894a024000670ba029868a51bb592f8834b56",
+    "dashboard/manifest.json": "f44bab87d89d9d60437590f36a1e7e511956dda338f6530258f464ed7e6f3db6",
+    "dashboard/plugin_api.py": "e3d89bc7a9c495c1c8af69ee1dcea75fb3773c5c1f6e6fcb2f2e691d81a691e3",
+    "desktop/plugin.js": "d8b3bd674441a5f4756ad9fe2ca961113f6075b13c988a2ebed36cbe85a45044",
+    "plugin.yaml": "6dffe8df29db2fc51362c9e6a1aa657433f656877f403793fdc1420bc8c6e742",
+    "undo_send/__init__.py": "d1aee52afcdb87b19e6c7778bfb4b23b860fb85287518bb1b414608d03111fc4",
+    "undo_send/classify.py": "d5401fdf471e3cf2f975bf6b0d7dca492260dad056e7f8ff2bd547c737daf461",
+    "undo_send/commands.py": "3287fe5c50400c85032169d088d3338bd69f3b10ff52abde321f282802dc1da8",
+    "undo_send/hold.py": "cdb093ef94f30efee4cdd101fc5262fdfe7a57338c62e5c12043318aef85e4f4",
+    "undo_send/origin.py": "6ab2fbb32e7a37f1af8e6b13e00b6c0e2fb7498a0b1e95439611b83eeb67fd1e",
+    "undo_send/store.py": "2fe2a4a701d04873a43e7e6b29cb81ee8c63df71c8c581ce112ff99c78c0d7e0"
+  },
+  "pin_sha": "10d388c951245ceeabc1101bb8ff65e75f4f6737",
+  "plugin": "undo-send",
+  "upstream": "https://github.com/helenn-szn/undo-send",
+  "vendored_at": "2026-12-18",
+  "vendored_from": "git archive 10d388c951245ceeabc1101bb8ff65e75f4f6737 (plugin.yaml, __init__.py, undo_send/, dashboard/, desktop/, LICENSE, README.md; excludes tests/)",
+  "version": "0.3.2"
+}
