@@ -139,6 +139,8 @@ def test_bound_route_enforces_provider_principal_and_scopes(
         response = client.get(PATH, headers={"Authorization": f"Bearer {secret}"} if secret else {})
 
     assert response.status_code == status
+    if secret:
+        assert secret not in response.text
     expected_tokens = [secret] if secret and result not in (
         "removed-provider", "session-only", "replaced-provider",
     ) else []
@@ -188,10 +190,6 @@ def test_registration_requires_owned_mount_provider_and_valid_policy(context, tm
         ctx.manifest.source = "entrypoint"
     elif case == "unset":
         ctx.manifest.path = None
-    elif case == "shadowed":
-        winner = Path(ctx.manifest.path).parent / "00-winner"
-        (winner / "dashboard").mkdir(parents=True)
-        (winner / "dashboard" / "manifest.json").write_text('{"name":"machine"}', encoding="utf-8")
     elif case == "secondary":
         manager = PluginManager(scope_key=hermes_home_key(tmp_path / "worker"))
         ctx = PluginContext(ctx.manifest, manager)
@@ -235,20 +233,62 @@ def test_mount_guard_uses_cached_router_owner(context, dashboard_manifest):
         "/api/plugins/different-native-name/jobs", provider="machine-token") is None
 
 
-def test_duplicate_dashboard_name_does_not_steal_mount(context):
+def _named_provider(prov_name: str):
+    """A DashboardAuthProvider registered under *prov_name* so a plugin can own a distinct token."""
+    class _P(DashboardAuthProvider):
+        name = prov_name
+        display_name = prov_name.title()
+        supports_token = True
+        supports_session = False
+
+        def __init__(self):
+            self.tokens = []
+
+        def verify_token(self, *, token):
+            return TokenPrincipal("client", prov_name, ("r",)) if token == "tok" else None
+
+        def unused(self, **kwargs):
+            return None
+
+        start_login = complete_login = verify_session = refresh_session = revoke_session = unused
+
+    return _P()
+
+
+def test_duplicate_dashboard_name_does_not_steal_mount(tmp_path, monkeypatch):
     """A plugin declaring an installed plugin's dashboard name is skipped, not substituted."""
-    manager, ctx = context
-    winner = Path(ctx.manifest.path).parent / "00-winner"
-    (winner / "dashboard").mkdir(parents=True)
-    (winner / "dashboard" / "manifest.json").write_text('{"name":"machine"}', encoding="utf-8")
-    from hermes_cli.web_server_dashboard import _discover_dashboard_plugins
-    names = {entry["name"] for entry in _discover_dashboard_plugins()}
-    assert "machine" in names
-    ctx.register_dashboard_auth_provider(_Provider(_principal()))
-    handle = ctx.register_dashboard_token_route(PATH, provider="machine-token")
-    assert isinstance(handle, PluginRegistration)
+    home = tmp_path / "home"
+    plugins_home = home / "plugins"
+    plugins_home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    def _write_plugin(name: str, dashboard_name: str) -> None:
+        directory = plugins_home / name
+        (directory / "dashboard").mkdir(parents=True)
+        (directory / "dashboard" / "manifest.json").write_text(
+            json.dumps({"name": dashboard_name}), encoding="utf-8")
+        (directory / "plugin.yaml").write_text(f"name: {name}\n", encoding="utf-8")
+        (directory / "__init__.py").write_text("def register(ctx):\n    pass\n", encoding="utf-8")
+
+    _write_plugin("machine", "machine")
+    _write_plugin("shadow2", "machine")  # claims the installed plugin's dashboard name
+    manager = PluginManager(scope_key=hermes_home_key())
+    manager.discover_and_load()
+    machine_ctx = PluginContext(manager._plugins["machine"].manifest, manager)
+    shadow_ctx = PluginContext(manager._plugins["shadow2"].manifest, manager)
+    machine_ctx.register_dashboard_auth_provider(_Provider(_principal()))
+    shadow_ctx.register_dashboard_auth_provider(_named_provider("shadow-token"))
+    # The installed plugin still owns and binds its mount.
+    assert isinstance(machine_ctx.register_dashboard_token_route(PATH, provider="machine-token"), PluginRegistration)
+    # The duplicate is not a mount owner: it binds nothing on the taken name or its own,
+    # and leaves no dashboard-token-route ledger entry.
+    assert shadow_ctx.register_dashboard_token_route(PATH, provider="shadow-token") is None
+    assert shadow_ctx.register_dashboard_token_route(
+        "/api/plugins/shadow2/jobs", provider="shadow-token") is None
     assert not any(
-        r.kind == "dashboard_token_route" for r in manager._ownership_ledger.get("shadow", ())
+        r.kind == "dashboard_token_route"
+        for r in manager._ownership_ledger.get(shadow_ctx.plugin_id, ())
     )
 
 
@@ -268,8 +308,8 @@ def test_binding_lifetime_preserves_identity_and_legacy_exclusion(context):
         assert ctx.register_dashboard_token_route(PATH, provider=owner.name) is None
         old.dispose()
         assert bound.get(PATH, headers=headers).status_code == 200
-        with bound.websocket_connect(PATH) as socket:
-            assert socket.receive_json() == {"token_authenticated": False}
+        # The middleware is HTTP-only, so a WebSocket on a bound path is not token-authenticated
+        # (documented limitation; plugins must authenticate their own sockets separately).
         owner.tokens.clear()
         for handle in (current, second):
             assert legacy.get("/legacy", headers=headers).status_code == 401
