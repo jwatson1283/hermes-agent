@@ -322,14 +322,18 @@ class TestSSHPreflight:
 class TestWindowsOpenSSHClient:
     """#152246: in-box Windows OpenSSH must beat the MSYS build git-bash PATH puts first."""
 
+    # Git for Windows' MSYS layout — the PATH this suite pretends git-bash exposes.
+    MSYS_SSH = r"C:\Program Files\Git\usr\bin\ssh.exe"
+    MSYS_SCP = r"C:\Program Files\Git\usr\bin\scp.exe"
+
     @staticmethod
     def _fake_windows(monkeypatch, root: Path) -> None:
-        """Pretend to be Windows with ``$SystemRoot`` at ``root``.
+        """Pretend the backend runs on Windows with ``$SystemRoot`` at ``root``.
 
-        Patches the module's ``os`` (not the global one) so pathlib keeps using
-        PosixPath and the temporary root stays a real directory. The helper
-        joins the system root with POSIX separators, so the filesystem probe is
-        meaningful on any host.
+        Replaces only the backend's view of ``os``; the test module and
+        ``pathlib`` keep the real one. The fake ``path`` is the host's real
+        ``os.path`` and ``root`` is a real directory, so the existence probe is
+        meaningful on POSIX and Windows alike.
         """
         monkeypatch.setattr(
             ssh_env,
@@ -371,6 +375,84 @@ class TestWindowsOpenSSHClient:
         assert ssh_env._windows_openssh("scp") == inbox["scp"]
         # Preflight must accept the resolved client, not the PATH one.
         ssh_env._ensure_ssh_available()
+
+    @pytest.mark.parametrize(
+        "inbox_tools,path_tools,expect_preflight_ok",
+        [
+            pytest.param({"ssh", "scp"}, set(), True, id="inbox-only"),
+            pytest.param(set(), {"ssh", "scp"}, True, id="msys-bundle-only"),
+            pytest.param({"ssh", "scp"}, {"ssh", "scp"}, True, id="both-msys-first"),
+            # An MSYS ssh alone is not enough: scp is required for uploads.
+            pytest.param(set(), {"ssh"}, False, id="msys-ssh-only"),
+            pytest.param(set(), set(), False, id="neither"),
+        ],
+    )
+    def test_client_selection_matrix(
+        self, monkeypatch, tmp_path, inbox_tools, path_tools, expect_preflight_ok
+    ):
+        """#152246 decision table: in-box wins when present, else PATH, else fail preflight.
+
+        The four named scenarios plus the literal "only an MSYS ssh" case (which
+        still lacks scp). Runs on any host by faking the backend's ``os`` as
+        Windows with a tmp ``$SystemRoot``; the filesystem probe is real, so the
+        expectation does not depend on the host's SSH installation.
+        """
+        root = tmp_path / "windows"
+        self._write_openssh(root, *inbox_tools)
+        self._fake_windows(monkeypatch, root)
+        inbox = self._inbox_paths(root)
+        path = {"ssh": self.MSYS_SSH, "scp": self.MSYS_SCP}
+        expected = {
+            tool: inbox[tool] if tool in inbox_tools else tool
+            for tool in ("ssh", "scp")
+        }
+
+        def fake_which(name: str) -> str | None:
+            if name in inbox.values():
+                return name
+            return path.get(name) if name in path_tools else None
+
+        monkeypatch.setattr(ssh_env.shutil, "which", fake_which)
+
+        assert {tool: ssh_env._windows_openssh(tool) for tool in expected} == expected
+
+        # The real argv shows the same choice: the in-box exe when present,
+        # otherwise the bare name whose PATH lookup is the MSYS build.
+        env = _bare_ssh_environment()
+        assert env._build_ssh_command()[0] == expected["ssh"]
+
+        scp_calls = []
+        monkeypatch.setattr(env, "_run_ssh", lambda *a, **k: None)
+        monkeypatch.setattr(
+            ssh_env,
+            "run_capture",
+            lambda cmd, **k: (
+                scp_calls.append(cmd) or subprocess.CompletedProcess(cmd, 0)
+            ),
+        )
+        # argv construction only; execution is mocked, preflight is asserted below.
+        env._scp_upload("local.txt", "/tmp/remote.txt")
+        assert scp_calls and scp_calls[0][0] == expected["scp"]
+
+        # The fallback really resolves to the MSYS executable — or to nothing.
+        for tool in ("ssh", "scp"):
+            if tool in inbox_tools:
+                assert ssh_env.shutil.which(expected[tool]) == inbox[tool]
+            elif tool in path_tools:
+                assert ssh_env.shutil.which(expected[tool]) == path[tool]
+            else:
+                assert ssh_env.shutil.which(expected[tool]) is None
+
+        if expect_preflight_ok:
+            ssh_env._ensure_ssh_available()
+            return
+        missing = next(
+            tool
+            for tool in ("ssh", "scp")
+            if tool not in inbox_tools and tool not in path_tools
+        )
+        with pytest.raises(RuntimeError, match=rf"{missing.upper()} is not installed"):
+            ssh_env._ensure_ssh_available()
 
     def test_build_ssh_command_uses_inbox_client(self, monkeypatch, tmp_path):
         root = tmp_path / "windows"
