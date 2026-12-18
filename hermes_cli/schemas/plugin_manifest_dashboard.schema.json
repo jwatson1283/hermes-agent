@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hermes-agent.nousresearch.com/schemas/plugin-manifest-dashboard.json",
+  "title": "Plugin manifest dashboard section",
+  "description": "Shape for the `dashboard` section of plugin.yaml/plugin.json: manifest-declared dashboard token routes. `hermes plugins validate` enforces this shape and additionally checks that every `provider` is registered by the same plugin at load time; the Python parser is authoritative for loading.",
+  "type": "object",
+  "properties": {
+    "token_routes": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/tokenRoute" },
+      "default": []
+    }
+  },
+  "$defs": {
+    "tokenRoute": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "description": "Exact absolute path under the plugin's dashboard mount: single slashes, no trailing slash unless '/', no . or .. segments, no query/hash/wildcards/backslash.",
+          "anyOf": [
+            { "const": "/" },
+            {
+              "pattern": "^/(?:[^/?#{}*\\\\]*/)*[^/?#{}*\\\\]+$",
+              "not": { "pattern": "(^|/)(?:\\.\\.?)(/|$)" }
+            }
+          ]
+        },
+        "provider": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+          "description": "Provider registered by the same plugin. Omit for the legacy unbound route."
+        },
+        "required_scopes": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "default": [],
+          "description": "Scopes the presenting token must carry. Defaults to none; a bare string is rejected, not split."
+        }
+      }
+    }
+  }
+}

@@ -37,6 +37,7 @@ _KNOWN_MANIFEST_FIELDS: set[str] = {
     "manifest_version", "api_version", "requires_plugins", "python_dependencies", "config_schema",
     "license", "homepage", "tags", "capabilities", "emits", "listens", "hermes", "depends",
     "requires_hermes", "python_runtime", "provides_locales", "requires_auth", "oauth", "config_keys",
+    "dashboard",
 }
 
 # Highest manifest schema version this Hermes understands.
@@ -160,6 +161,105 @@ def _config_schema_entries(key: str, raw: Any) -> dict[str, Any]:
     return schema
 
 
+# ── Manifest-declared dashboard token routes ───────────────────────────────────
+# ``dashboard.token_routes`` declares the dashboard routes a plugin owns and, optionally, which token
+# provider registered by the same plugin authenticates them (PR #151760). A route without ``provider``
+# is the legacy unbound form. Defaults: ``required_scopes`` is empty; a missing/null ``provider`` means
+# unbound. Parsing never fails a load — invalid entries are dropped and reported loudly, so a typo can
+# never silently bind a route to a different provider or fall back to an unbound route.
+_DASHBOARD_ROUTE_KEYS = frozenset({"path", "provider", "required_scopes"})
+_PROVIDER_ID_MAX = 64
+_SCOPE_MAX_LEN = 128
+_ROUTE_MAX_LEN = 512
+_PROVIDER_ID_MESSAGE = r"must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+
+
+def _is_provider_identifier(value: Any) -> bool:
+    """True for a provider id: ASCII, starts alphanumeric, then alnum/./_/- up to 64 chars."""
+    if not isinstance(value, str) or not value or len(value) > _PROVIDER_ID_MAX:
+        return False
+    first = value[0]
+    if not (first.isascii() and first.isalnum()):
+        return False
+    return all(ch.isascii() and (ch.isalnum() or ch in "._-") for ch in value)
+
+
+def validate_dashboard_token_route(
+    entry: Any, index: int = 0
+) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """Validate one ``dashboard.token_routes`` entry.
+
+    Returns ``(normalized_route, None)`` on success or ``(None, problem)`` with a message that names the
+    offending index and field. Never raises, so callers can use it for both logging and hard validation.
+    """
+    where = f"dashboard.token_routes[{index}]"
+    if not isinstance(entry, Mapping):
+        return None, f"{where}: expected a mapping with a 'path'"
+    unknown = sorted(str(key) for key in set(entry) - _DASHBOARD_ROUTE_KEYS)
+    if unknown:
+        return None, (f"{where}: unknown key(s) {', '.join(repr(key) for key in unknown)} "
+                     f"(allowed: path, provider, required_scopes)")
+    path = entry.get("path")
+    if not isinstance(path, str) or not path:
+        return None, f"{where}: 'path' must be a non-empty string"
+    if len(path) > _ROUTE_MAX_LEN:
+        return None, f"{where}: 'path' is longer than {_ROUTE_MAX_LEN} characters"
+    if not path.startswith("/"):
+        return None, f"{where}: 'path' must start with '/' (got {path!r})"
+    if any(ch in path for ch in "?#{}*\\"):
+        return None, (f"{where}: 'path' must be an exact path and may not contain '?', '#', '{{', "
+                     f"'}}', '*' or a backslash (got {path!r})")
+    if any(segment in (".", "..") for segment in path.split("/")):
+        return None, f"{where}: 'path' must not contain '.' or '..' segments (got {path!r})"
+    if len(path) > 1 and path.endswith("/"):
+        return None, f"{where}: 'path' must not end with '/' (got {path!r})"
+    provider = entry.get("provider")
+    if provider is not None and not _is_provider_identifier(provider):
+        return None, f"{where}: 'provider' {provider!r} {_PROVIDER_ID_MESSAGE}"
+    scopes = entry.get("required_scopes")
+    if scopes is None:
+        scopes = []
+    elif not isinstance(scopes, list):
+        return None, f"{where}: 'required_scopes' must be a list of scope strings (got {type(scopes).__name__})"
+    clean_scopes: list[str] = []
+    for scope in scopes:
+        if not isinstance(scope, str) or not scope:
+            return None, f"{where}: every 'required_scopes' entry must be a non-empty string (got {scope!r})"
+        if len(scope) > _SCOPE_MAX_LEN:
+            return None, f"{where}: scope {scope!r} is longer than {_SCOPE_MAX_LEN} characters"
+        if scope not in clean_scopes:
+            clean_scopes.append(scope)
+    return {"path": path, "provider": provider, "required_scopes": tuple(clean_scopes)}, None
+
+
+def parse_dashboard_token_routes(raw: Any) -> tuple[list[dict[str, Any]], list[str]]:
+    """Parse/dedupe ``dashboard.token_routes`` into normalized routes plus problems.
+
+    Invalid entries are dropped and reported; the first declaration of a path wins and repeats are
+    reported. Used by the manifest parser (warn + drop) and by ``hermes plugins validate`` (hard fail).
+    """
+    if raw is None:
+        return [], []
+    if not isinstance(raw, list):
+        return [], ["dashboard.token_routes must be a list of route mappings"]
+    routes: list[dict[str, Any]] = []
+    problems: list[str] = []
+    path_index: dict[str, int] = {}
+    for index, entry in enumerate(raw):
+        route, problem = validate_dashboard_token_route(entry, index)
+        if route is None:
+            problems.append(problem or f"dashboard.token_routes[{index}]: invalid entry")
+            continue
+        previous = path_index.get(route["path"])
+        if previous is not None:
+            problems.append(f"dashboard.token_routes[{index}]: duplicate path {route['path']!r} "
+                           f"(already declared at index {previous})")
+            continue
+        path_index[route["path"]] = index
+        routes.append(route)
+    return routes, problems
+
+
 def _parse_manifest_v2_fields(data: Mapping, key: str) -> dict[str, Any]:
     """Validate/normalize manifest v2 fields into PluginManifest kwargs (warnings, never failures).
 
@@ -190,6 +290,17 @@ def _parse_manifest_v2_fields(data: Mapping, key: str) -> dict[str, Any]:
     schema = _config_schema_entries(key, _manifest_field_of_type(data, key, "config_schema", Mapping, "a mapping"))
     tags = [str(t) for t in (_manifest_field_of_type(data, key, "tags", list, "a list") or [])]
     config_keys = manifest_config_keys(data, key)
+    # Manifest-declared dashboard token routes: parsed and normalized here; invalid entries are dropped
+    # and warned about (the load never fails, but a bad declaration must be visible).
+    dashboard = data.get("dashboard")
+    if dashboard is None:
+        routes, route_problems = [], []
+    elif isinstance(dashboard, Mapping):
+        routes, route_problems = parse_dashboard_token_routes(dashboard.get("token_routes"))
+    else:
+        routes, route_problems = [], ["dashboard must be a mapping"]
+    for problem in route_problems:
+        logger.warning("Plugin %s: %s (dropping that entry)", key, problem)
     # Forward compat: unknown fields warn (never fail); v1 manifests only at debug.
     unknown = sorted(set(data.keys()) - _KNOWN_MANIFEST_FIELDS)
     if unknown:
@@ -201,6 +312,7 @@ def _parse_manifest_v2_fields(data: Mapping, key: str) -> dict[str, Any]:
         "manifest_version": mv, "api_version": api, "requires_plugins": deps, "python_dependencies": pydeps,
         "config_schema": schema, "license": str(data.get("license") or ""),
         "homepage": str(data.get("homepage") or ""), "tags": tags, "config_keys": config_keys,
+        "dashboard_token_routes": tuple(routes),
     }
 
 
@@ -420,6 +532,11 @@ class PluginManifest:
     # Dotted paths in Hermes' own config sections the plugin reads (``memory.mem0``), so
     # ``hermes config get/set`` recognizes them while the plugin is active (hermes_cli/config_runtime_keys.py).
     config_keys: list[str] = field(default_factory=list)
+    # Manifest-declared dashboard routes (plugin.yaml: ``dashboard.token_routes``), normalized by
+    # parse_dashboard_token_routes. Each entry: path, optional provider (the token provider this same
+    # plugin registered), optional required_scopes (default empty). A route without provider is the
+    # legacy unbound form. Empty for manifests that don't declare routes — old manifests stay valid.
+    dashboard_token_routes: tuple[dict[str, Any], ...] = ()
 
 
 def parse_provides_locales(raw: Any, key: str = "") -> tuple[list[str], dict[str, dict[str, Any]]]:

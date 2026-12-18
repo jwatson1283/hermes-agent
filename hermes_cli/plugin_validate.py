@@ -28,7 +28,7 @@ from hermes_cli.plugin_validate_core_override import check_core_override
 from hermes_cli.plugin_validate_desktop import check_desktop_surface
 from hermes_cli.plugin_validate_private_imports import check_private_imports
 from hermes_cli.plugin_validate_locales import check_language_packs
-from hermes_cli.plugins_manifest import _CONFIG_SCHEMA_TYPES
+from hermes_cli.plugins_manifest import _CONFIG_SCHEMA_TYPES, parse_dashboard_token_routes
 from hermes_cli._startup_fast import project_root_str
 
 if TYPE_CHECKING:
@@ -115,6 +115,35 @@ def _check_manifest_fields(report: ValidationReport, manifest: dict) -> None:
         )
     else:
         report.add("manifest fields", True, "name, version, description present")
+
+
+def _check_dashboard_token_routes(report: ValidationReport, manifest: dict) -> None:
+    """Validate manifest-declared dashboard token routes (``dashboard.token_routes``).
+
+    A bound route pins a path to the token provider the same plugin registers; a route without a
+    provider is the legacy unbound form. A malformed declaration is a hard failure naming the index and
+    field, so a typo can never reach a load as a dropped route or an unbound one.
+    """
+    dashboard = manifest.get("dashboard")
+    if dashboard is None:
+        report.add("dashboard token routes", True, "not declared")
+        return
+    if not isinstance(dashboard, dict):
+        report.add("dashboard token routes", False, "'dashboard' must be a mapping")
+        return
+    routes, problems = parse_dashboard_token_routes(dashboard.get("token_routes"))
+    if problems:
+        report.add("dashboard token routes", False, "; ".join(problems))
+        return
+    if not routes:
+        report.add("dashboard token routes", True, "no routes declared")
+        return
+    bound = sum(1 for route in routes if route["provider"])
+    report.add(
+        "dashboard token routes",
+        True,
+        f"{len(routes)} route(s) declared ({bound} bound to a provider, {len(routes) - bound} legacy)",
+    )
 
 
 def _check_requires_hermes(report: ValidationReport, manifest: dict) -> None:
@@ -677,6 +706,7 @@ def validate_plugin_dir(
     report.add("manifest", True, "plugin.yaml parses")
 
     _check_manifest_fields(report, manifest)
+    _check_dashboard_token_routes(report, manifest)
     _check_requires_hermes(report, manifest)
     _check_config_spec(report, manifest)
     _check_requires_env(report, manifest)

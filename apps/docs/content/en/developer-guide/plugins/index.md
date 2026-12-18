@@ -3378,3 +3378,42 @@ def handler(args, **kwargs):
 # Good — model knows exactly when and how
 "description": "Evaluate a mathematical expression. Use for arithmetic, trig, logarithms. Supports: +, -, *, /, **, sqrt, sin, cos, log, pi, e."
 ```
+
+## Dashboard token routes
+
+A plugin can declare which dashboard routes it owns and, optionally, which token provider authenticates
+them, so a route is pinned to the provider the same plugin registered instead of being reachable by any
+provider (PR #151760). Declaring nothing keeps the legacy behaviour: every token provider is tried on the
+plugin's routes.
+
+```yaml
+name: demo
+version: 1.0.0
+description: Demo plugin
+dashboard:
+  token_routes:
+    - path: /api/plugins/demo/items        # exact path under the plugin mount
+      provider: demo-items                 # provider registered by this same plugin
+      required_scopes: [demo.read]         # optional; defaults to none
+    - path: /api/plugins/demo/legacy        # no provider = legacy unbound route
+```
+
+Rules:
+
+- `path` is exact and absolute: no wildcards, query, hash, backslashes, `//`, or `.`/`..` segments, and
+  no trailing slash (use `/` for the mount root).
+- `provider` must be the id of a token provider the same plugin registered with
+  `ctx.register_dashboard_auth_provider`. The route is pinned to that provider object; a provider that
+  isn't registered by this plugin, or a named provider that is replaced after registration, is refused
+  with `token_provider_replaced` (401) rather than falling back to another provider.
+- `required_scopes` defaults to `[]`; a token missing any of them gets 403 `insufficient_scope`.
+- A manifest-declared route that cannot be registered fails the plugin load. That is deliberate: falling
+  back to an unbound route would let every provider authenticate it.
+- Invalid entries are reported with their index and field by `hermes plugins validate` and dropped at
+  load, so a typo never binds a route to the wrong provider. The JSON Schema at
+  `hermes_cli/schemas/plugin_manifest_dashboard.schema.json` documents the shape; the Python parser
+  (`parse_dashboard_token_routes` in `hermes_cli/plugins_manifest.py`) is authoritative.
+
+Compatibility: manifests without a `dashboard` section, and plugins that never call the token-route APIs,
+are unaffected. Unbound routes still work exactly as before; only providers that own at least one bound
+route are excluded from the legacy token-auth loop.
