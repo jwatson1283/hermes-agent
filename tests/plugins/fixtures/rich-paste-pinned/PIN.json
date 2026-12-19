@@ -1,0 +1,20 @@
+{
+  "file_count": 9,
+  "files": {
+    "LICENSE": "70f6fa1c8029604a4509b4301c463ad9b37f81eff8d61ea20d489f7b428c8694",
+    "README.md": "939bbb232243d2c58f909b81939dd0791cc6d2c394f6c2d104293352b9cc5899",
+    "__init__.py": "933fa875acd92f1abe3fa2e55d4b41a233656ba74a660f3e14cb159ca1698481",
+    "dashboard/manifest.json": "fcf0e74c83e114ac04b4c550c6501598bc549c641b33f351c736179593112acd",
+    "dashboard/plugin_api.py": "ca803004c0446c48559c67e257464c67b30c7dcca28bdf15aa60dcd8ae8cfcd9",
+    "desktop/plugin.js": "cdab6a353b881352a428fb9c47ab04232a9533b18f098c2aa7537bd37b7fdb27",
+    "interleave.py": "a794bec169b2458429d46b1e59443cf3e544f4d2831118d73a81c90562c52f22",
+    "plugin.yaml": "77752cd49ad7594857f637c305fee9a586bd6d09914e2f7af2ffa262462f04f0",
+    "rp_cache.py": "77cdbe6f2d0eb78812dda3e8b78a192351a7185b590ad67551bdf295b4f6b22f"
+  },
+  "pin_sha": "bb7e8902de74f7ffbfde18cb1ddbba3cb0e16568",
+  "plugin": "rich-paste",
+  "repo": "https://github.com/ZhenningLang/rich-paste",
+  "vendored_at": "2026-12-19",
+  "vendored_by": "Hermes agent (t_6b322aa3), 2026-12-19",
+  "version": "0.3.2"
+}

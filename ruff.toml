@@ -514,6 +514,9 @@ select = [
 # US installs) and corrupts non-ASCII content. Tests exercise locale edge cases on purpose, and
 # skills and plugins follow their authors' conventions.
 "tests/**" = ["PLW1514"]
+# Vendored third-party trees are SHA-256 pinned (PIN.json) and must stay byte-identical to
+# their upstream commit, so formatting/lint rewrites are forbidden here.
+"tests/plugins/fixtures/**" = ["ALL"]
 "skills/**" = ["PLW1514"]
 "optional-skills/**" = ["PLW1514"]
 "plugins/**" = ["PLW1514"]
