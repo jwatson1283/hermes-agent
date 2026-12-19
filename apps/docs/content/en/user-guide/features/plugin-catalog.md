@@ -274,6 +274,7 @@ code or Desktop UI at runtime.
 |---|---|---|
 | 2026-11-11 | [MORPH](morph.md) — `morph` 1.0.0, `tools`, community tier | Approval gate between the agent and writable APIs: 7 tools, 3 hooks, a dashboard, and a `/morph` CLI. Pinned to `1a3a8bce10d5d5b14bd3ae3cddc908199fe2f90c` via [PR #152243](https://github.com/NousResearch/hermes-agent/pull/152243). |
 | 2026-11-11 | [hermes-phone-use](phone-use.md) — `hermes-phone-use` 0.2.0, `tools`, community tier | Drive a real iPhone or Android from any Hermes through Pinky: 14 `phone_*` tools, a skill, screenshots and files. No hooks or middleware. Pinned to `a2fc998c4a23351d8659654d8db3338a05a8b349` via [PR #152379](https://github.com/NousResearch/hermes-agent/pull/152379). |
+| 2026-11-11 | [Leash](leash.md) — `leash` 0.1.0, `tools`, community tier | OWASP Top 10 checks run by the agent against your own dev app: scope-gated recon, multi-identity access-control testing with canary leak detection, fuzzing, header/cookie audit and an evidence ledger with a plain-language report. 10 `leash_*` tools and two hooks, no middleware. Pinned to `f3bf4f4dc3b4300aef0fabdaf5b08bd77bb63c9a` via [PR #152573](https://github.com/NousResearch/hermes-agent/pull/152573). |
 
 Entries are added one per reviewed pull request; this table tracks catalog
 additions, not release notes (release notes are generated from commits at
@@ -289,5 +290,7 @@ release time).
   goal, propose, approve, verify
 - [Phone Use](phone-use.md) — drive a real iPhone or Android through Pinky:
   install, connect, the 14 tools, approvals and hand-offs
+- [Leash](leash.md) — scope-gated OWASP Top 10 checks for your own dev app:
+  install, scope file, the 10 `leash_*` tools and the trust model
 - [Hermes Marketplace](https://hermesagent.com/marketplace) — browse the catalog
 - [Submitting to the plugin catalog](../../developer-guide/plugins/catalog-submission.md) — admission rules and the submission guide
