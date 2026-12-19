@@ -3,7 +3,7 @@
 from prompt_toolkit.completion import CompleteEvent
 from prompt_toolkit.document import Document
 
-from hermes_cli.commands import COMMAND_REGISTRY, COMMANDS_BY_CATEGORY, CommandDef, GATEWAY_KNOWN_COMMANDS, command_desktop_meta, gateway_help_lines, infer_argument_mode, resolve_command
+from hermes_cli.commands import COMMAND_REGISTRY, COMMANDS_BY_CATEGORY, CommandDef, GATEWAY_KNOWN_COMMANDS, build_commands, command_desktop_meta, gateway_help_lines, infer_argument_mode, resolve_command
 from hermes_cli.commands_completion import SlashCommandAutoSuggest, SlashCommandCompleter
 from hermes_cli.commands_platforms import (_CMD_NAME_LIMIT, _SLACK_RESERVED_COMMANDS, _SLACK_VIA_HERMES_ONLY, _clamp_command_names, _sanitize_telegram_name, discord_skill_commands_by_category, slack_app_manifest, slack_native_slashes, slack_subcommand_map, telegram_bot_commands, telegram_menu_commands)
 
@@ -101,6 +101,104 @@ class TestResolveCommandAliases:
         assert cmd is not None and cmd.name == "status"
         cmd = resolve_command("steer")
         assert cmd is not None and cmd.name == "steer"
+
+
+class TestTitleRenameAlias:
+    """`/rename` is an alias of `/title`: one registry entry, one handler."""
+
+    def test_rename_resolves_to_the_title_command(self):
+        rename = resolve_command("rename")
+        title = resolve_command("title")
+        assert rename is not None and title is not None
+        assert rename.name == "title"
+        assert rename is title
+        assert [c.name for c in COMMAND_REGISTRY if c.name == "rename"] == []
+
+    def test_rename_is_advertised_as_the_title_alias(self):
+        entries = COMMANDS_BY_CATEGORY["Session"]
+        assert entries["/rename"] == "Set a title for the current session (alias for /title)"
+        assert build_commands()["/rename"] == entries["/rename"]
+        assert "rename" in GATEWAY_KNOWN_COMMANDS
+        assert "title" in GATEWAY_KNOWN_COMMANDS
+
+    def test_rename_inherits_title_permissions_and_desktop_meta(self):
+        rename = resolve_command("rename")
+        title = resolve_command("title")
+        assert rename is not None
+        assert title is not None
+        assert rename is title
+        assert rename.gateway_only is False
+        assert command_desktop_meta(rename) == command_desktop_meta(title)
+
+    def test_rename_dispatches_to_the_title_handler(self, monkeypatch):
+        import asyncio
+
+        from hermes_cli import gateway_chat_commands
+
+        seen = []
+
+        async def fake_title(view, rest):
+            seen.append(rest)
+
+        monkeypatch.setitem(gateway_chat_commands._HANDLERS, "title", fake_title)
+        view = object()
+        assert asyncio.run(gateway_chat_commands.run_command(view, "/rename", "  My Title  ")) is True
+        assert asyncio.run(gateway_chat_commands.run_command(view, "/title", "  My Title  ")) is True
+        assert asyncio.run(gateway_chat_commands.run_command(view, "/rename", "")) is True
+        # same handler, same stripped argument text, bare /rename falls through as /title
+        assert seen == ["My Title", "My Title", ""]
+
+    def test_rename_and_title_run_the_same_handler_and_output(self, capsys):
+        """End to end through the real /title handler: the mutation, its output and the
+        bare-command forwarding are identical for /rename and /title."""
+        import asyncio
+
+        from hermes_cli import gateway_chat_commands
+
+        class Mutations:
+            def __init__(self):
+                self.calls = []
+
+            async def apply(self, client, session_id, operation, payload):
+                self.calls.append((operation, payload))
+                return {"title": payload["title"]}
+
+            def acknowledge(self, session_id, operation, payload):
+                pass
+
+        class Client:
+            def __init__(self):
+                self.rpc_calls = []
+
+            async def rpc(self, method, **kwargs):
+                self.rpc_calls.append((method, kwargs))
+                return {"type": "output", "output": "ok"}
+
+        class View:
+            def __init__(self):
+                self.session_id = "s1"
+                self.client = Client()
+                self.mutations = Mutations()
+
+        async def run(view, command, rest):
+            await gateway_chat_commands.run_command(view, command, rest)
+
+        rename_view = View()
+        asyncio.run(run(rename_view, "/rename", "  My Session  "))
+        rename_out = capsys.readouterr().out
+        title_view = View()
+        asyncio.run(run(title_view, "/title", "  My Session  "))
+        title_out = capsys.readouterr().out
+        assert rename_view.mutations.calls == title_view.mutations.calls == [
+            ("rename", {"title": "My Session"})
+        ]
+        assert rename_out == title_out == "Session title set: My Session\n"
+
+        bare_view = View()
+        asyncio.run(run(bare_view, "/rename", ""))
+        assert bare_view.client.rpc_calls == [
+            ("slash.exec", {"session_id": "s1", "command": "title"})
+        ]
 
 
 
