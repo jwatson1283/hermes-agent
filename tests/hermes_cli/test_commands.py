@@ -200,6 +200,22 @@ class TestTitleRenameAlias:
             ("slash.exec", {"session_id": "s1", "command": "title"})
         ]
 
+    def test_gateway_help_lists_rename_as_the_title_alias(self):
+        """The gateway /help summary names /rename; /title keeps its own text."""
+        from hermes_cli import gateway_chat_commands
+
+        help_text = gateway_chat_commands.help_text()
+        assert "/title [name] (/rename)" in help_text
+        assert help_text.count("/title") == 1
+
+    def test_rename_is_offered_by_slash_completion(self):
+        """Completion iterates the same COMMANDS table as /help, so the alias is offered too."""
+        from hermes_cli.commands import COMMANDS
+
+        assert COMMANDS["/rename"] == COMMANDS["/title"]
+        completed = [c.text for c in _completions(SlashCommandCompleter(), "/ren")]
+        assert "/rename" in completed
+
 
 
 # ---------------------------------------------------------------------------

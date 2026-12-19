@@ -151,7 +151,7 @@ and routing overrides are rejected; another authenticated actor cannot operate t
 session.
 
 Supported read commands are `/help` (including `/help <page>`), `/status`, `/context`, `/version`,
-and `/whoami` (`session:read`). `/title` requires `session:control`, even for a query,
+and `/whoami` (`session:read`). `/title` (alias `/rename`) requires `session:control`, even for a query,
 and retains the existing busy rejection. Registry aliases work. Handler results use
 `{type: "exec", output}`.
 

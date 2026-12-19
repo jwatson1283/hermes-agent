@@ -310,7 +310,7 @@ progress is still killed.
 | `/deny` | Reject a pending dangerous command |
 | `/sethome` | Set this chat as the home channel |
 | `/compress` | Manually compress conversation context |
-| `/title [name]` | Set or show the session title |
+| `/title [name]` (alias `/rename`) | Set or show the session title |
 | `/resume [name]` | Resume a previously named session |
 | `/resume [all] [full] [search <query>]` | List previous sessions; `/resume <number, name or id>` resumes one; `search <query>` filters by title or id |
 | `/usage` | Show token usage for this session (`/usage reset [--force]` redeems a banked Codex limit reset) |

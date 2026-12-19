@@ -315,13 +315,14 @@ Auto-titling only fires once per session and is skipped if you've already set a 
 
 ### Setting a Title Manually
 
-Use the `/title` slash command inside any chat session (CLI or gateway):
+Use the `/title` slash command (or `/rename`) inside any chat session (CLI or gateway):
 
 ```
 /title my research project
+/rename my research project   # alias of /title
 ```
 
-The title is applied immediately. If the session hasn't been created in the database yet (e.g., you run `/title` before sending your first message), it's queued and applied once the session starts.
+The title is applied immediately. If the session hasn't been created in the database yet (e.g., you run `/title` or `/rename` before sending your first message), it's queued and applied once the session starts.
 
 You can also rename existing sessions from the command line:
 
@@ -348,9 +349,10 @@ When you resume by name (`hermes -c "my project"`), it automatically picks the m
 
 ### /title in Messaging Platforms
 
-The `/title` command works in all gateway platforms (Telegram, Discord, Slack, WhatsApp):
+The `/title` command (alias `/rename`) works in all gateway platforms (Telegram, Discord, Slack, WhatsApp):
 
 - `/title My Research` — set the session title
+- `/rename My Research` — same, under the alias
 - `/title` — show the current title
 
 ## Session Management Commands

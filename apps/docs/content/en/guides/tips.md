@@ -60,7 +60,7 @@ Press **Ctrl+V** to paste an image from your clipboard directly into the chat. T
 
 ### Slash Command Autocomplete
 
-Type `/` and press **Tab** to see all available commands. This includes built-in commands (`/compress`, `/model`, `/title`) and every installed skill. You don't need to memorize anything — Tab completion has you covered.
+Type `/` and press **Tab** to see all available commands. This includes built-in commands (`/compress`, `/model`, `/title`, `/rename`) and every installed skill. You don't need to memorize anything — Tab completion has you covered.
 
 :::tip
 Use `/verbose` to cycle through tool output display modes: **off → new → all → verbose**. The "all" mode is great for watching what the agent does; "off" is cleanest for simple Q&A.
@@ -163,7 +163,7 @@ Use `/sethome` in your preferred Telegram or Discord chat to designate it as the
 
 ### Use /title to Organize Sessions
 
-Name your sessions with `/title auth-refactor` or `/title research-llm-quantization`. Named sessions are easy to find with `hermes sessions list` and resume with `hermes -r "auth-refactor"`. Unnamed sessions pile up and become impossible to distinguish.
+Name your sessions with `/title auth-refactor` or `/rename auth-refactor` (they are aliases, so either spelling works); `/title research-llm-quantization` works the same way. Named sessions are easy to find with `hermes sessions list` and resume with `hermes -r "auth-refactor"`. Unnamed sessions pile up and become impossible to distinguish.
 
 ### DM Pairing for Team Access
 

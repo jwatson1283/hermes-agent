@@ -196,13 +196,13 @@ Hermes 在第一次交换后自动为每个 session 生成简短的描述性标�
 
 ### 手动设置标题
 
-在任何聊天 session（CLI 或 gateway）中使用 `/title` 斜杠命令：
+在任何聊天 session（CLI 或 gateway）中使用 `/title`（或 `/rename`）斜杠命令：
 
 ```
 /title my research project
 ```
 
-标题立即生效。如果 session 尚未在数据库中创建（例如在发送第一条消息之前运行 `/title`），则会排队等待 session 启动后应用。
+标题立即生效。如果 session 尚未在数据库中创建（例如在发送第一条消息之前运行 `/title` 或 `/rename`），则会排队等待 session 启动后应用。
 
 也可以从命令行重命名现有 session：
 
@@ -229,9 +229,10 @@ hermes sessions rename 20250305_091523_a1b2c3d4 "refactoring auth module"
 
 ### 在消息平台中使用 /title
 
-`/title` 命令在所有 gateway 平台（Telegram、Discord、Slack、WhatsApp）中均可使用：
+`/title`（`/rename`）命令在所有 gateway 平台（Telegram、Discord、Slack、WhatsApp）中均可使用：
 
 - `/title My Research` — 设置 session 标题
+- `/rename My Research` — 通过别名设置相同的 session 标题
 - `/title` — 显示当前标题
 
 ## Session 管理命令

@@ -259,7 +259,7 @@ The following commands are handled directly by the TUI client. Unrecognized comm
 `/copy`, `/paste`,
 `/statusbar` (alias `/sb`; also `/statusbar battery|indicator`), `/queue` (alias `/q`), `/logs`, `/history`,
 `/save`, `/undo`, `/retry`, `/steer`, `/mouse` (alias `/scroll`),
-`/status`, `/title`, `/fortune`, `/redraw`, `/terminal-setup`
+`/status`, `/title` (alias `/rename`), `/fortune`, `/redraw`, `/terminal-setup`
 
 ### Billing (`billing.ts`)
 `/billing` — manage Nous remote spending — buy credits, auto-reload, limits (`/billing topup`); change plan (`/billing upgrade`)

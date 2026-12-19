@@ -160,6 +160,18 @@ def test_discord_native_slash_text_respects_100_char_cap(fake_locale):
             assert utf16_len(arg[3]) <= 100
 
 
+def test_discord_native_slash_spec_includes_title_alias(fake_locale):
+    fake_locale()
+    spec = next(row for row in _NATIVE_SLASH_COMMAND_SPECS if row[0] == "rename")
+    title_spec = next(row for row in _NATIVE_SLASH_COMMAND_SPECS if row[0] == "title")
+    assert spec[1] == "platform.discord.command.title.description"
+    assert spec[2] == title_spec[2]
+    assert spec[3] == "/rename {name}"
+    by_name = {row[0]: row for row in _native_slash_commands()}
+    assert by_name["rename"][1] == by_name["title"][1]
+    assert by_name["rename"][3] == "/rename {name}"
+
+
 def test_discord_card_uses_shared_contract_and_platform_copy(fake_locale):
     fake_locale()
     adapter = DiscordAdapter.__new__(DiscordAdapter)

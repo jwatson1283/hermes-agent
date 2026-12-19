@@ -304,7 +304,7 @@ Use the `conversation` parameter instead of tracking response IDs:
 {"input": "Run the tests", "conversation": "my-project"}
 ```
 
-The server automatically chains to the latest response in that conversation. Like the `/title` command for gateway sessions.
+The server automatically chains to the latest response in that conversation. Like the `/title` command (alias `/rename`) for gateway sessions.
 
 ### GET /v1/responses/\{id\}
 
