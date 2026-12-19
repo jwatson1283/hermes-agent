@@ -260,6 +260,22 @@ def test_no_name_or_substring_fallback():
     assert nutrition_search.energy(only_name).status == "missing"
 
 
+def test_same_name_different_ids_same_unit_uses_identity():
+    """Two Energy rows share a name and unit; only the id/number pair can choose."""
+    # Same display name "Energy" and same unit "kcal", but different identities.
+    # The wrong row is last, so a last-name-wins lookup would pick 438.
+    food_ = food(
+        flat(1008, "208", "Energy", "kcal", 148),
+        flat(2047, "957", "Energy", "kcal", 438),
+    )
+    selection = nutrition_search.energy(food_)
+    assert selection.value == 148
+    assert selection.unit == "kcal"
+    assert selection.nutrient.id == 1008
+    assert selection.nutrient.number == "208"
+    assert selection.method == ""
+
+
 def test_unit_is_part_of_the_key():
     """The same 1008/208 identity in kJ must not satisfy a kcal request."""
     food_ = food(flat(1008, "208", "Energy", "kJ", 617))
