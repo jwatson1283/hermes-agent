@@ -795,6 +795,40 @@ def _check_security_scan(report: ValidationReport, plugin_dir: Path,
         report.warn(f"security scan caution: {summary}")
 
 
+def _dropped_portable_components(plugin_dir: Path, package) -> list[str]:
+    """Portable components the package declares but the loader did not load.
+
+    The loader drops a component and records a diagnostic instead of failing, so a
+    package can advertise content and still admit itself while shipping less than
+    it says. Compare what ``skills/`` and ``mcp.json`` declare against what was
+    loaded; anything short was dropped and blocks admission.
+    """
+    dropped: list[str] = []
+    skills_root = plugin_dir / "skills"
+    if skills_root.is_dir():
+        declared_skills = sorted(
+            child.name for child in skills_root.iterdir()
+            if child.is_dir() and (child / "SKILL.md").is_file()
+        )
+        loaded_skills = {skill.name for skill in package.skills}
+        dropped.extend(f"skill {name!r}" for name in declared_skills if name not in loaded_skills)
+    mcp_path = plugin_dir / "mcp.json"
+    if mcp_path.is_file():
+        try:
+            config = json.loads(mcp_path.read_text(encoding="utf-8-sig"))
+            servers = config.get("mcpServers")
+        except (OSError, ValueError, AttributeError):
+            servers = None
+        if not isinstance(servers, dict):
+            dropped.append("mcp.json (invalid server map)")
+        else:
+            loaded_servers = set(package.mcp_servers)
+            dropped.extend(
+                f"mcp server {name!r}" for name in sorted(servers) if name not in loaded_servers
+            )
+    return dropped
+
+
 def _validate_portable_plugin(report: ValidationReport, plugin_dir: Path,
                               catalog_entry: Optional[PluginCatalogEntry] = None) -> ValidationReport:
     """Admission checks for a portable Agent Plugins v1 (plugin.json) package.
@@ -820,7 +854,31 @@ def _validate_portable_plugin(report: ValidationReport, plugin_dir: Path,
         message = getattr(diag, "message", str(diag))
         report.warnings.append(f"{scope}: {message}" if scope else message)
 
-    report.add("portable manifest", True, "plugin.json parses (Agent Plugins v1)")
+    # A package that loads nothing is not admissible even when plugin.json
+    # parsed: the loader drops each component it cannot use and reports a
+    # warning, so without a capability check the report would stay green.
+    # A package that declares content but loses any of it (invalid frontmatter,
+    # spec-frozen MCP fields) is dropped too — it would ship a broken or silent
+    # subset. Diagnostics stay warnings; this check is what gates admission.
+    dropped = _dropped_portable_components(plugin_dir, package)
+    if not package.skills and not package.mcp_servers:
+        report.add(
+            "portable manifest", False,
+            "plugin.json parses (Agent Plugins v1) but loads 0 skills and 0 MCP servers"
+            + (f"; dropped declared component(s): {', '.join(dropped)}" if dropped else ""),
+        )
+    elif dropped:
+        report.add(
+            "portable manifest", False,
+            "plugin.json parses (Agent Plugins v1) but drops declared component(s): "
+            + ", ".join(dropped),
+        )
+    else:
+        report.add(
+            "portable manifest", True,
+            f"plugin.json parses (Agent Plugins v1); loads {len(package.skills)} skill(s) "
+            f"and {len(package.mcp_servers)} MCP server(s)",
+        )
     name = str(manifest.get("name") or "").strip()
     report.add(
         "manifest fields",
