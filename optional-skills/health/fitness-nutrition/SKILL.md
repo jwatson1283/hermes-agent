@@ -162,43 +162,22 @@ Uses `USDA_API_KEY` env var if set, otherwise falls back to `DEMO_KEY`.
 DEMO_KEY = 30 requests/hour. Free signup key = 1,000 requests/hour.
 
 ```bash
-# Search foods by name
+# Search foods by name (bundled resolver: nutrient id/number + unit)
 FOOD="$1"
-API_KEY="${USDA_API_KEY:-DEMO_KEY}"
-ENCODED=$(python -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "$FOOD")
-curl -s "https://api.nal.usda.gov/fdc/v1/foods/search?api_key=${API_KEY}&query=${ENCODED}&pageSize=5&dataType=Foundation,SR%20Legacy" \
-  | python -c "
-import json,sys
-data=json.load(sys.stdin)
-foods=data.get('foods',[])
-if not foods: print('No foods found.'); sys.exit()
-for f in foods:
-    n={x['nutrientName']:x.get('value','?') for x in f.get('foodNutrients',[])}
-    cal=n.get('Energy','?'); prot=n.get('Protein','?')
-    fat=n.get('Total lipid (fat)','?'); carb=n.get('Carbohydrate, by difference','?')
-    print(f\"{f.get('description','N/A')}\")
-    print(f\"  Per 100g: {cal} kcal | {prot}g protein | {fat}g fat | {carb}g carbs\")
-    print(f\"  FDC ID: {f.get('fdcId','N/A')}\")
-    print()
-"
+python3 scripts/nutrition_search.py "$FOOD"
 ```
 
+The bundled resolver matches FDC nutrient id/number and unit, not display
+name: energy prefers 1008/208 kcal, then 2047/957 Atwater General, then
+2048/958 Atwater Specific; fat prefers 1004/204 g, then 1085/298 NLEA;
+carbohydrate 1005/205 g, then 1050/205.2 summation; fiber 1079/291 g,
+then 2033/293 AOAC; sugar 2000/269 g, then 1063/269.3 g. Missing nutrients
+print `not reported`; zero prints `0.0`.
+
 ```bash
-# Detailed nutrient profile by FDC ID
+# Detailed nutrient profile by FDC ID (bundled resolver; prints id/number/unit)
 FDC_ID="$1"
-API_KEY="${USDA_API_KEY:-DEMO_KEY}"
-curl -s "https://api.nal.usda.gov/fdc/v1/food/${FDC_ID}?api_key=${API_KEY}" \
-  | python -c "
-import json,sys
-d=json.load(sys.stdin)
-print(f\"Food: {d.get('description','N/A')}\")
-print(f\"{'Nutrient':<40} {'Amount':>8} {'Unit'}\")
-print('-'*56)
-for x in sorted(d.get('foodNutrients',[]),key=lambda x:x.get('nutrient',{}).get('rank',9999)):
-    nut=x.get('nutrient',{}); amt=x.get('amount',0)
-    if amt and float(amt)>0:
-        print(f\"  {nut.get('name',''):<38} {amt:>8} {nut.get('unitName','')}\")
-"
+python3 scripts/nutrition_search.py --detail "$FDC_ID"
 ```
 
 ### Offline Calculators
@@ -222,6 +201,7 @@ See `references/FORMULAS.md` for the science behind each formula.
 - wger includes **unverified user submissions** — add `status=2` to only get approved exercises
 - USDA `DEMO_KEY` has **30 req/hour** — add `sleep 2` between batch requests or get a free key
 - USDA data is **per 100g** — remind users to scale to their actual portion size
+- USDA repeats nutrients under one display name (Energy 1008/208 kcal and 1062/268 kJ; Total Sugars 2000/269 vs Sugars, Total 1063/269.3). The bundled resolver selects by id/number + unit with explicit precedence; never add a name-only or substring lookup
 - BMI does not distinguish muscle from fat — high BMI in muscular people is not necessarily unhealthy
 - Body fat formulas are **estimates** (±3-5%) — recommend DEXA scans for precision
 - 1RM formulas lose accuracy above 10 reps — use sets of 3-5 for best estimates
@@ -232,7 +212,7 @@ See `references/FORMULAS.md` for the science behind each formula.
 ## Verification
 
 After running exercise search: confirm results include exercise names, muscle groups, and equipment.
-After nutrition lookup: confirm per-100g macros are returned with kcal, protein, fat, carbs.
+After nutrition lookup: confirm per-100g macros are returned with kcal, protein, fat, and carbs; calories must be kcal, never kJ; missing nutrients print `not reported`, zeros print `0.0`.
 After calculators: sanity-check outputs (e.g. TDEE should be 1500-3500 for most adults).
 
 ---
