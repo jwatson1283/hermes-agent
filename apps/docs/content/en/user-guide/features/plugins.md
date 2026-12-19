@@ -155,6 +155,10 @@ See [Register slash commands](../../developer-guide/plugins/index.md#register-sl
 
 Later sources override earlier ones on name collision, so a user plugin with the same name as a bundled plugin replaces it.
 
+### Catalog entries
+
+Reviewed catalog entries are a separate install path: `hermes plugins install <name>` checks out a pinned, reviewed commit and shows the entry's disclosure before installing. An installed catalog entry is an ordinary plugin and still needs enabling. See [Plugin Catalog](plugin-catalog.md) for catalog rules, the MORPH approval-gate plugin [MORPH](morph.md), and phone control with [hermes-phone-use](phone-use.md).
+
 ### Plugin sub-categories
 
 Within each source, Hermes also recognizes sub-category directories that route plugins to specialized discovery systems:

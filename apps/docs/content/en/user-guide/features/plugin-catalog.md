@@ -268,11 +268,26 @@ maintainer sweep), lives in a public repository, pins an exact commit, passes
 Hermes only through public hooks and the Desktop SDK, never by patching core
 code or Desktop UI at runtime.
 
+## Recent catalog additions
+
+| Added | Entry | Notes |
+|---|---|---|
+| 2026-11-11 | [MORPH](morph.md) — `morph` 1.0.0, `tools`, community tier | Approval gate between the agent and writable APIs: 7 tools, 3 hooks, a dashboard, and a `/morph` CLI. Pinned to `1a3a8bce10d5d5b14bd3ae3cddc908199fe2f90c` via [PR #152243](https://github.com/NousResearch/hermes-agent/pull/152243). |
+| 2026-11-11 | [hermes-phone-use](phone-use.md) — `hermes-phone-use` 0.2.0, `tools`, community tier | Drive a real iPhone or Android from any Hermes through Pinky: 14 `phone_*` tools, a skill, screenshots and files. No hooks or middleware. Pinned to `a2fc998c4a23351d8659654d8db3338a05a8b349` via [PR #152379](https://github.com/NousResearch/hermes-agent/pull/152379). |
+
+Entries are added one per reviewed pull request; this table tracks catalog
+additions, not release notes (release notes are generated from commits at
+release time).
+
 ## See also
 
 - [Plugins](plugins.md) — the plugin system itself: manifest format, enabling,
   configuration
 - [Built-in Plugins](built-in-plugins.md) — plugins that ship with Hermes
 - [Build a Hermes Plugin](../../developer-guide/plugins/index.md) — write your own
+- [MORPH](morph.md) — the approval-gate plugin: install, connect,
+  goal, propose, approve, verify
+- [Phone Use](phone-use.md) — drive a real iPhone or Android through Pinky:
+  install, connect, the 14 tools, approvals and hand-offs
 - [Hermes Marketplace](https://hermesagent.com/marketplace) — browse the catalog
 - [Submitting to the plugin catalog](../../developer-guide/plugins/catalog-submission.md) — admission rules and the submission guide
