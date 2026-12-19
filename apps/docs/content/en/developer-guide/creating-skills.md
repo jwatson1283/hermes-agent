@@ -43,6 +43,11 @@ skills/
 
 ## SKILL.md Format
 
+The example below uses the **native** Hermes convention: `metadata.hermes`
+holds nested fields. Portable Agent Plugins v1 packages require a flat
+string-to-string `metadata` map instead — see the portable note after this
+format block.
+
 ```markdown
 ---
 name: my-skill
@@ -97,6 +102,32 @@ Known failure modes and how to handle them.
 ## Verification
 How the agent confirms it worked.
 ```
+
+### Portable packages (Agent Plugins v1)
+
+Portable packages install the same SKILL.md format plus `plugin.json` and
+`mcp.json`. In a portable package, `metadata` must be a **flat map of string
+keys to string values** — no nested mappings. Agent Plugins v1 rejects nested
+metadata with `metadata must map string keys to string values`, and the loader
+drops the skill, so a package can look complete and ship zero working skills.
+
+The `metadata.hermes.*` block in the example above is the **native-only**
+convention for Hermes skill directories. Do not nest it in a portable package;
+use flat string values under `metadata` instead:
+
+```yaml
+---
+name: summarize
+description: Summarize a document
+metadata:
+  category: "productivity"
+  tags: "dev, docs"
+---
+```
+
+Every value must be a string (`category: "productivity"`), and `metadata` must
+not contain an object such as `hermes:` or `config:`. Nested
+`config:`/`blueprint:` blocks are native-only.
 
 ### Platform-Specific Skills
 
