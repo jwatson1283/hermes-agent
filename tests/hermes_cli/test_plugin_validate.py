@@ -72,6 +72,91 @@ def test_portable_validation_fails_orphan_and_reports_availability(tmp_path: Pat
     )
 
 
+def _write_skill(root: Path, name: str, metadata_block: str) -> None:
+    """Write a portable skill under ``skills/<name>/SKILL.md`` with the given metadata block."""
+    skill_dir = root / "skills" / name
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        f"---\nname: {name}\ndescription: Test skill {name}.\nmetadata:\n{metadata_block}---\n\n# {name}\n",
+        encoding="utf-8",
+    )
+
+
+def _write_broken_mcp(root: Path) -> None:
+    """Remote entry carrying a spec-frozen ``trust`` key, which the loader drops."""
+    from hermes_cli.agent_plugins import MCP_SCHEMA_V1
+
+    (root / "mcp.json").write_text(json.dumps({
+        "$schema": MCP_SCHEMA_V1,
+        "mcpServers": {
+            "remote": {
+                "type": "streamable-http",
+                "url": "https://example.com/mcp",
+                "trust": "full",  # not a remote field; the loader drops the server
+            }
+        },
+    }), encoding="utf-8")
+
+
+def test_portable_validation_fails_when_nothing_loads(tmp_path: Path) -> None:
+    """0 skills + 0 servers + diagnostics must not report ok:true / exit 0 (false green)."""
+    root = _portable_plugin(tmp_path / "empty", {}, {})
+    # Nested metadata.hermes is rejected by the portable loader: both skills drop.
+    _write_skill(root, "one", "  hermes:\n    tags: [a, b]\n")
+    _write_skill(root, "two", "  hermes:\n    tags: [c]\n")
+    # A spec-frozen "trust" key on the remote entry drops the server too.
+    _write_broken_mcp(root)
+
+    report = validate_plugin_dir(root)
+
+    assert not report.ok
+    assert report.exit_code == 1
+    assert sum("metadata must map string keys to string values" in w for w in report.warnings) == 2
+    assert sum("unknown remote field" in w for w in report.warnings) == 1
+    assert any(
+        name == "portable manifest" and not ok and "loads 0 skills and 0 MCP servers" in detail
+        for name, ok, detail in report.checks
+    )
+
+
+def test_portable_validation_passes_with_skills_and_server(tmp_path: Path) -> None:
+    """2 skills with flat string metadata + 1 stdio server must still pass."""
+    root = _portable_plugin(
+        tmp_path / "ok",
+        {"worker": {"type": "stdio", "command": "python"}},
+        {},
+    )
+    _write_skill(root, "alpha", "  tags: \"dev, docs\"\n  category: \"productivity\"\n")
+    _write_skill(root, "beta", "  tags: \"testing\"\n")
+
+    report = validate_plugin_dir(root)
+
+    assert report.ok, report.failures
+    manifest_check = next(
+        (detail for name, ok, detail in report.checks if name == "portable manifest" and ok),
+        None,
+    )
+    assert manifest_check is not None
+    assert "loads 2 skill(s)" in manifest_check
+    assert "1 MCP server(s)" in manifest_check
+
+
+def test_portable_validation_fails_when_a_declared_component_is_dropped(tmp_path: Path) -> None:
+    """One good skill is not enough when the package also ships a dropped skill."""
+    root = _portable_plugin(tmp_path / "partial", {}, {})
+    _write_skill(root, "good", "  tags: \"dev\"\n")
+    _write_skill(root, "bad", "  hermes:\n    tags: [dev]\n")
+
+    report = validate_plugin_dir(root)
+
+    assert not report.ok
+    assert report.exit_code == 1
+    assert any(
+        name == "portable manifest" and not ok and "skill 'bad'" in detail
+        for name, ok, detail in report.checks
+    )
+
+
 BASE_MANIFEST = {
     "name": "fixture-plugin",
     "version": "1.0.0",
