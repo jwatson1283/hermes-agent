@@ -325,12 +325,43 @@ async def test_matrix_resume_quoted_title_same_room():
 
 
 @pytest.mark.asyncio
-async def test_matrix_resume_cross_room_requires_explicit_flag_and_warns():
+async def test_matrix_resume_cross_room_non_admin_is_blocked_without_switching():
+    """A plain room member cannot use ``--cross-room``. Since #151756 M-2 the flag is an
+    explicitly-configured admin override on every adapter, so the reply is the blocked/needs-admin
+    one and no session switch is awaited. (The pre-decision behaviour — a warning and a switch — is
+    pinned by ``test_matrix_resume_cross_room_admin_succeeds_and_warns`` instead.)"""
     source_a = _make_matrix_source(PROJECT_A_ROOM_ID, PROJECT_A_NAME, PROJECT_A_TOPIC)
     source_b = _make_matrix_source(PROJECT_B_ROOM_ID, PROJECT_B_NAME, PROJECT_B_TOPIC)
     entry_a = _entry(source_a, "session-a", "Project A Plan")
     entry_b = _entry(source_b, "session-b", "Project B Plan")
     runner = _make_runner(source_b, [entry_a, entry_b])
+    runner.session_store.switch_session.return_value = entry_a
+    runner.persistence.aio.sessions.resolve_by_title.return_value = "session-a"
+
+    result = await runner._handle_resume_command(
+        _event("/resume --cross-room Project A Plan", source_b)
+    )
+
+    assert "blocked" in result
+    assert "administrator" in result
+    assert "Project A Plan" in result
+    runner.session_store.switch_session.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_matrix_resume_cross_room_admin_succeeds_and_warns():
+    """The explicit administrator keeps the override: ``--cross-room`` crosses rooms and the reply
+    says so. The admin list goes through the same PlatformConfig extra the real gateway reads, so
+    this is the real gate path and not a stubbed predicate."""
+    source_a = _make_matrix_source(PROJECT_A_ROOM_ID, PROJECT_A_NAME, PROJECT_A_TOPIC)
+    source_b = _make_matrix_source(PROJECT_B_ROOM_ID, PROJECT_B_NAME, PROJECT_B_TOPIC)
+    entry_a = _entry(source_a, "session-a", "Project A Plan")
+    entry_b = _entry(source_b, "session-b", "Project B Plan")
+    runner = _make_runner(source_b, [entry_a, entry_b])
+    # _make_runner builds an ungated config (no admin list); give this case the configured admin
+    # the gate requires, through the same PlatformConfig extra the real gateway reads.
+    runner.config = GatewayConfig(platforms={Platform.MATRIX: PlatformConfig(
+        enabled=True, extra={"group_allow_admin_from": [SENDER]})})
     runner.session_store.switch_session.return_value = entry_a
     runner.persistence.aio.sessions.resolve_by_title.return_value = "session-a"
 
