@@ -273,32 +273,81 @@ export function knownSessionOwner(sessions: readonly SessionInfo[], sessionId: n
     return undefined
   }
 
-  const session = sessions.find(candidate => sessionMatchesStoredId(candidate, sessionId))
-  const profile = session?.profile?.trim()
-  const connectionId = session?.connection_id?.trim()
+  const rows = sessions.filter(candidate => sessionMatchesStoredId(candidate, sessionId))
   const hint = getSessionOwnerHint(sessionId)
 
-  if (connectionId) {
-    return { connectionId, profile: profile || 'default' }
-  }
-
-  const hintProfiles = new Set([hint?.profile.trim() || 'default', hint?.targetProfile?.trim() || 'default'])
-
-  if (hint && (!profile || hintProfiles.has(profile || 'default'))) {
+  if (!rows.length) {
     return hint
   }
 
-  if (profile) {
-    return profile
+  // One row is a complete answer. A hint stamped when the session was opened
+  // or routed outranks the row when they agree (or the row is untagged), because
+  // a single row can be a partial view of one backend rather than the owner.
+  if (rows.length === 1) {
+    const profile = rows[0].profile?.trim()
+    const hintProfiles = new Set([hint?.profile.trim() || 'default', hint?.targetProfile?.trim() || 'default'])
+
+    if (hint && (!profile || hintProfiles.has(profile || 'default'))) {
+      return hint
+    }
+
+    const connectionId = rows[0].connection_id?.trim()
+
+    if (connectionId) {
+      return { connectionId, profile: profile || 'default' }
+    }
+
+    // Untagged row with a profile: the row is the answer, even when a hint
+    // says something else for a hidden twin (#151990 F2: a stale hint must
+    // not outrank a real row).
+    if (profile) {
+      return profile
+    }
+
+    const served = messagingListOwnerForOmittedProfile(rows[0])
+
+    // Untagged and unstamped: fail closed rather than inventing a default
+    // backend. A messaging list server is the one known owner for such a row.
+    return served ?? hint
   }
 
-  const served = messagingListOwnerForOmittedProfile(session)
+  // Several rows: duplicates of one owner are still one answer; distinct
+  // owners mean the list alone cannot say which is live. Only a fully tagged
+  // single-owner set may be trusted — a mix with untagged rows (or several
+  // distinct owners) fails closed, and a hint that names one of them resolves
+  // it. Never return the first id-matching row: with a same-profile row from
+  // another connection that silently routes to the wrong gateway (#151990 F2).
+  const tagged = rows.filter(row => row.connection_id?.trim())
 
-  if (served) {
-    return served
+  if (tagged.length === rows.length) {
+    const distinctOwners = new Set(
+      rows.map(row => `${row.connection_id?.trim() ?? ''}\u0000${row.profile?.trim() || 'default'}`)
+    )
+
+    if (distinctOwners.size === 1) {
+      const connectionId = rows[0].connection_id?.trim()
+
+      if (connectionId) {
+        return { connectionId, profile: rows[0].profile?.trim() || 'default' }
+      }
+
+      return hint ?? rows[0].profile?.trim() ?? 'default'
+    }
+
+    if (hint) {
+      const hintedRow = rows.some(row => {
+        const connectionId = row.connection_id?.trim() ?? ''
+        const profile = row.profile?.trim() || 'default'
+        return connectionId === hint.connectionId && profile === hint.profile
+      })
+
+      if (hintedRow) {
+        return hint
+      }
+    }
   }
 
-  return hint
+  return undefined
 }
 
 /**

@@ -1602,6 +1602,17 @@ export function knownOwnerForSession(sessionId: null | string | undefined, rows 
 
   const storedSessionId = storedSessionIdForRuntimeId(sessionId) ?? sessionId
 
+  // A bot chat opened under an explicit route wins over the roster union: the
+  // scope is the last fact the user saw, and a row union can still pick a
+  // sibling connection when the same profile exists on two backends (#151990
+  // F1). The map is the persisted record from rememberBotChatScope, not a
+  // rebuild from tile keys.
+  const remembered = $botChatScopes.get()[storedSessionId]
+
+  if (remembered?.ownerRoute) {
+    return remembered.ownerRoute
+  }
+
   const durable =
     sessionTileOwner(storedSessionId) ??
     getSessionOwnerHint(storedSessionId) ??
@@ -1768,6 +1779,7 @@ export function storedSessionIdForRuntimeId(sessionId: string): null | string {
 }
 
 const BOT_CHAT_SCOPE_KEY = 'hermes.desktop.botChatSessions.v1'
+const BOT_CHAT_SCOPES_KEY = 'hermes.desktop.botChatScopes.v1'
 
 /** Stored ids last opened as a bot's chat. A tile carries `workspaceMode`, but
  *  a bot chat normally lands in MAIN — `in-place` mints no tile when there is
@@ -1780,10 +1792,52 @@ export const $botChatSessionIds = atom<ReadonlySet<string>>(
 
 /** The bot-mode scope each stored id was last opened under, for the main tab
  *  (which has no tile to carry one). Window-local: the caption falls back to
- *  the stored title until the chat is opened again. */
-export const $botChatScopes = atom<Readonly<Record<string, SessionTileWorkspaceScope>>>({})
+ *  the stored title until the chat is opened again. Persisted separately from
+ *  the id list so a reload can re-assert the exact owner route (#151990 F3:
+ *  the row union alone reintroduces the misroute after a relaunch). */
+export const $botChatScopes = atom<Readonly<Record<string, SessionTileWorkspaceScope>>>(readBotChatScopes())
 
-function rememberBotChatScope(storedSessionId: string, scope: SessionTileWorkspaceScope): void {
+function readBotChatScopes(): Record<string, SessionTileWorkspaceScope> {
+  const stored = readJson<unknown>(BOT_CHAT_SCOPES_KEY)
+
+  if (!stored || typeof stored !== 'object' || Array.isArray(stored)) {
+    return {}
+  }
+
+  const scopes: Record<string, SessionTileWorkspaceScope> = {}
+
+  for (const [id, value] of Object.entries(stored as Record<string, unknown>)) {
+    if (!value || typeof value !== 'object') {
+      continue
+    }
+
+    const scope = value as Partial<SessionTileWorkspaceScope>
+
+    const workspaceMode = scope.workspaceMode
+    const workspaceOwnerKey = scope.workspaceOwnerKey
+
+    if (typeof workspaceMode !== 'string' || typeof workspaceOwnerKey !== 'string') {
+      continue
+    }
+
+    scopes[id] = { ...scope, workspaceMode, workspaceOwnerKey } as SessionTileWorkspaceScope
+  }
+
+  return scopes
+}
+
+/** A bot scope keyed by a connection-qualified route (`bot:<connectionId>::<name>`)
+ *  or an explicit blocked namespace (`bot:blocked:<name>`). Legacy bare keys
+ *  (`bot:<name>`) predate cross-connection identity and are stale. */
+export function isCompositeBotScopeKey(workspaceOwnerKey: string): boolean {
+  return /^bot:[^:]+::/.test(workspaceOwnerKey)
+}
+
+function isBlockedBotScopeKey(workspaceOwnerKey: string): boolean {
+  return /^bot:blocked:/.test(workspaceOwnerKey)
+}
+
+export function rememberBotChatScope(storedSessionId: string, scope: SessionTileWorkspaceScope): void {
   const isBotChat = scope.workspaceMode === 'bots'
   const current = $botChatSessionIds.get()
   const { [storedSessionId]: previous, ...rest } = $botChatScopes.get()
@@ -1794,6 +1848,7 @@ function rememberBotChatScope(storedSessionId: string, scope: SessionTileWorkspa
 
   if (changed) {
     $botChatScopes.set(isBotChat ? { ...rest, [storedSessionId]: scope } : rest)
+    writeJson(BOT_CHAT_SCOPES_KEY, $botChatScopes.get())
   }
 
   if (current.has(storedSessionId) === isBotChat) {
@@ -1810,6 +1865,59 @@ function rememberBotChatScope(storedSessionId: string, scope: SessionTileWorkspa
 
   $botChatSessionIds.set(next)
   writeJson(BOT_CHAT_SCOPE_KEY, next.size ? [...next] : null)
+}
+
+/**
+ * Drop legacy `bot:<name>` scope records: they predate the connection-qualified
+ * key and cannot name an owner in a multi-connection roster, so keeping one
+ * would let a row union pick the wrong connection. Prune the map AND drop the
+ * pruned ids from the index — but never rebuild the index from map keys, or a
+ * live bot chat with no map entry (unbound, created before the scope was
+ * recorded) would be erased. This is the F3 fix (#151990).
+ */
+export function pruneLegacyUnscopedBotScopes(): void {
+  const scopes = $botChatScopes.get()
+  const pruned: string[] = []
+
+  for (const [id, scope] of Object.entries(scopes)) {
+    if (scope.workspaceMode !== 'bots') {
+      continue
+    }
+
+    const workspaceOwnerKey = scope.workspaceOwnerKey
+
+    if (!workspaceOwnerKey) {
+      continue
+    }
+
+    if (isBlockedBotScopeKey(workspaceOwnerKey) || isCompositeBotScopeKey(workspaceOwnerKey)) {
+      continue
+    }
+
+    pruned.push(id)
+  }
+
+  if (!pruned.length) {
+    return
+  }
+
+  const next = { ...scopes }
+
+  for (const id of pruned) {
+    delete next[id]
+  }
+
+  $botChatScopes.set(next)
+  writeJson(BOT_CHAT_SCOPES_KEY, next)
+
+  const ids = $botChatSessionIds.get()
+  const dropped = pruned.some(id => ids.has(id))
+
+  if (dropped) {
+    const remaining = new Set([...ids].filter(id => !pruned.includes(id)))
+    $botChatSessionIds.set(remaining)
+    writeJson(BOT_CHAT_SCOPE_KEY, remaining.size ? [...remaining] : null)
+  }
 }
 
 /** True while this live session is a bot's chat rather than a working session.
@@ -1862,6 +1970,13 @@ export function sessionOwnerOpenable(storedSessionId: string, owner?: SessionPro
 }
 
 export function setSessionTileWorkspaceScope(storedSessionId: string, scope: SessionTileWorkspaceScope): boolean {
+  // Opening a bot chat on a real connection is the cleanup point for legacy
+  // `bot:<name>` records left by the pre-composite-key build (#151990 F3).
+  // Prune before remembering so the open itself can't resurrect a bare key.
+  if (scope.workspaceMode === 'bots' && isCompositeBotScopeKey(scope.workspaceOwnerKey ?? '')) {
+    pruneLegacyUnscopedBotScopes()
+  }
+
   if (!sessionOwnerOpenable(storedSessionId, scope.ownerRoute)) {
     return false
   }

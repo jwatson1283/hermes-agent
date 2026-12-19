@@ -21,6 +21,7 @@ import { beforeEach, describe, expect, it } from 'vitest'
 
 import { $selectedBot } from './bot-state'
 import { bindProfileSync, resolveRoutineOwner } from './cron'
+import { $lastRoster } from './data'
 import type { RosterRow } from './types'
 
 /** Real nanostores semantics — `get()` plus a NON-replaying `listen()` — so a
@@ -46,6 +47,7 @@ function fakeOwnerStore<T>(initial: T) {
 
 beforeEach(() => {
   $selectedBot.set('default')
+  $lastRoster.set([])
 })
 
 describe('bindProfileSync reseeds, then follows', () => {
@@ -87,6 +89,27 @@ describe('bindProfileSync reseeds, then follows', () => {
   it('leaves the selection alone when the current value is empty', () => {
     bindProfileSync(fakeOwnerStore(''))
 
+    expect($selectedBot.get()).toBe('default')
+  })
+
+  it('resolves a bare profile owner to the composite roster key when the roster has one row', () => {
+    $lastRoster.set([{ connectionId: 'source-a', name: 'default', remoteSource: true, sourceScoped: true }])
+
+    bindProfileSync(fakeOwnerStore('default'))
+
+    expect($selectedBot.get()).toBe('source-a::default')
+  })
+
+  it('stays bare when the profile has several roster rows and no connection id', () => {
+    $lastRoster.set([
+      { connectionId: 'source-a', name: 'default', remoteSource: true, sourceScoped: true },
+      { connectionId: 'source-b', name: 'default', remoteSource: true, sourceScoped: true }
+    ])
+
+    bindProfileSync(fakeOwnerStore('default'))
+
+    // Ambiguous: the bare name is the best signal and resolveRoutineOwner
+    // falls back to the authoritative focused owner, not this selection.
     expect($selectedBot.get()).toBe('default')
   })
 })

@@ -1144,6 +1144,21 @@ interface ProfileSyncStore {
   listen: (listener: (owner: ProfileSyncOwnerRow | null | string | undefined) => void) => () => void
 }
 
+function ambientBotSelectionKey(profile: string): string {
+  // Older SDKs hand the sync owner a bare profile with no connection id, but
+  // roster keys are composite, so a bare name no longer matches the row the
+  // pane paints. Resolve it against the roster when there is exactly one
+  // candidate; with several (or none) the bare name stays the best we can do
+  // and resolveRoutineOwner falls back to the authoritative focused owner.
+  const rows = $lastRoster.get().filter(bot => bot.name === profile)
+
+  if (rows.length === 1) {
+    return botSelectionKey(rows[0])
+  }
+
+  return botSelectionKey({ name: profile })
+}
+
 /** Keeps $selectedBot in sync with the focused chat's owner profile.
  *  nanostores' `.listen()` never replays the current value the way
  *  `.subscribe()` does, so a disable → profile switch → re-enable sequence
@@ -1160,7 +1175,7 @@ export function bindProfileSync(ownerStore: ProfileSyncStore) {
     }
 
     const connectionId = String(typeof owner === 'object' ? owner?.connectionId || '' : '').trim()
-    $selectedBot.set(connectionId ? `${connectionId}::${profile}` : profile)
+    $selectedBot.set(connectionId ? `${connectionId}::${profile}` : ambientBotSelectionKey(profile))
   }
 
   sync(ownerStore.get?.())

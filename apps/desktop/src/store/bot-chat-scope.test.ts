@@ -15,7 +15,9 @@ import { beforeEach, describe, expect, it } from 'vitest'
 const { $botChatSessionIds, $sessionStates, $sessionTiles, isBotChatSession, setSessionTileWorkspaceScope } =
   await import('./session-states')
 
-const botScope = { workspaceMode: 'bots' as const, workspaceOwnerKey: 'bot:alpha' }
+// Composite (connection-qualified) key: a legacy bare key is pruned as
+// stale, and this fixture must test set-notification, not the prune.
+const botScope = { workspaceMode: 'bots' as const, workspaceOwnerKey: 'bot:ambient::alpha' }
 
 beforeEach(() => {
   $botChatSessionIds.set(new Set())
