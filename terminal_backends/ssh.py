@@ -10,10 +10,12 @@ import stat
 import subprocess
 import tempfile
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Iterable
 
 from hermes_constants import socket_safe_tmpdir
+from hermes_platform.resolver import system_tool
 from terminal_backends.environment import BaseEnvironment, EnvironmentConnectionError
 from terminal_backends.environment_output import _popen_bash
 from terminal_backends.file_sync import (
@@ -31,12 +33,35 @@ logger = logging.getLogger(__name__)
 _SSH_MULTIPLEX = os.name != "nt"
 
 
+def _resolve_openssh_client(
+    name: str,
+    *,
+    is_windows: bool,
+    resolve_candidate: Callable[[str], str],
+    exists: Callable[[str], bool],
+) -> str:
+    """Pick the SSH client executable: Windows' in-box OpenSSH when present, else ``name``.
+
+    Pure: the platform, the candidate lookup and the existence probe are arguments, so
+    the decision table runs on any host with data instead of faking the host OS.
+    ``resolve_candidate`` never searches — the caller decides where the in-box copy
+    lives, and a missing file falls through to the bare name (PATH).
+    """
+    if not is_windows:
+        return name
+    candidate = resolve_candidate(name)
+    return candidate if exists(candidate) else name
+
+
 def _windows_openssh(name: str) -> str:
     """Resolve the SSH client to spawn, preferring Windows' in-box OpenSSH.
 
     Selection precedence, Windows only:
-      1. ``$SystemRoot\\System32\\OpenSSH\\<name>.exe`` when that file exists —
-         the client Windows ships with (Win10 1809+, Server 2019+).
+      1. ``<system directory>\\OpenSSH\\<name>.exe`` when that file exists — the
+         client Windows ships with (Win10 1809+, Server 2019+). The directory comes
+         from ``hermes_platform.resolver.system_tool``, which asks the OS
+         (``GetSystemDirectoryW``) rather than reading ``$SystemRoot``, which the
+         process environment can carry stale or missing.
       2. ``<name>`` — an ordinary PATH lookup.
 
     The in-box client must come first: Git for Windows puts its MSYS bundle
@@ -50,11 +75,12 @@ def _windows_openssh(name: str) -> str:
     Every other platform returns ``name`` untouched, so PATH resolution stays
     byte-for-byte the pre-existing behavior.
     """
-    if os.name != "nt":
-        return name
-    system_root = os.environ.get("SystemRoot", r"C:\Windows")
-    candidate = os.path.join(system_root, "System32", "OpenSSH", f"{name}.exe")
-    return candidate if os.path.isfile(candidate) else name
+    return _resolve_openssh_client(
+        name,
+        is_windows=os.name == "nt",
+        resolve_candidate=lambda client: system_tool(f"OpenSSH/{client}.exe"),
+        exists=os.path.isfile,
+    )
 
 
 def _ensure_ssh_available() -> None:
@@ -66,8 +92,16 @@ def _ensure_ssh_available() -> None:
     """
     for tool in ("ssh", "scp"):
         if not shutil.which(_windows_openssh(tool)):
-            raise RuntimeError(f"{tool.upper()} is not installed or not in PATH. "
-                               "Install OpenSSH client: apt install openssh-client")
+            if os.name == "nt":
+                hint = (
+                    "Install OpenSSH Client: Settings > Apps > Optional Features > "
+                    "Add an optional feature > OpenSSH Client"
+                )
+            else:
+                hint = "Install OpenSSH client: apt install openssh-client"
+            raise RuntimeError(
+                f"{tool.upper()} is not installed or not in PATH. {hint}"
+            )
 
 
 def _sync_error(reason: str, subject: str, what: str = "the SSH connection") -> EnvironmentConnectionError:

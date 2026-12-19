@@ -27,12 +27,17 @@ def _system_directory() -> str:
 
 
 def system_tool(name: str) -> str:
-    """``name`` (a tool at the system directory's top level) as the absolute path of that copy.
+    """``name`` (a tool at the system directory's top level, or a relative subpath
+    such as ``OpenSSH/ssh.exe``) as the absolute path of that copy.
 
-    Off Windows the name comes back unchanged (POSIX ``exec`` never searches the cwd). The path is
-    returned whether or not the file exists: a missing tool fails the spawn with
-    ``FileNotFoundError``, exactly as the bare name would, and never falls back to a search.
+    ``name`` is relative; directory components may be written with forward slashes.
+    Off Windows the name comes back unchanged (POSIX ``exec`` never searches the cwd).
+    The path is returned whether or not the file exists: a missing tool fails the
+    spawn with ``FileNotFoundError``, exactly as the bare name would, and never
+    falls back to a search.
     """
     if os.name != "nt":  # the host itself, like core._known_dir_variants: kernel32 is only here
         return name
-    return ntpath.join(_system_directory(), name.lower().removesuffix(".exe") + ".exe")
+    parts = name.replace("\\", "/").split("/")
+    parts[-1] = parts[-1].lower().removesuffix(".exe") + ".exe"
+    return ntpath.join(_system_directory(), *parts)
