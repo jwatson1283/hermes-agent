@@ -43,9 +43,9 @@ from hermes_cli.plugins_manifest import (
     manifest_key, parse_manifest_file, resolve_module_origin, resolve_plugin_load_order, validate_config_schema,
 )
 from hermes_cli.plugins_discovery import (
-    ENTRY_POINTS_GROUP, _get_disabled_plugins, _get_enabled_plugins, collect_directory_manifests,
-    discover_entrypoint_manifests, gate_manifest, plugin_discovery_suppressed, plugin_tree_signature,
-    resolve_manifest_winners, scan_directory,
+    ENTRY_POINTS_GROUP, PluginIssue, _get_disabled_plugins, _get_enabled_plugins,
+    collect_directory_manifests, collect_directory_manifests_with_issues, discover_entrypoint_manifests,
+    gate_manifest, plugin_discovery_suppressed, plugin_tree_signature, resolve_manifest_winners, scan_directory,
 )
 from hermes_cli.plugins_loader import (
     PluginHomeMoved, PluginLoaderMixin, _BARE_MODULE_SCOPE, _MODULE_NAMESPACE_LOCK, _NS_PARENT, _evict_modules,
@@ -312,6 +312,9 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         # metadata), portable MCP servers, auxiliary tasks, approval transports, Slack action handlers
         # (matcher, callback, plugin_name), platform handler factories (lowercase platform -> list).
         self._plugins: dict[str, LoadedPlugin] = {}
+        # Unreadable-plugin records from the last completed sweep: directories that were discovered but
+        # could not be read/parsed, so they are listed and counted instead of silently missing.
+        self._discovery_issues: list[PluginIssue] = []
         self._hooks: dict[str, list[Callable]] = {}
         self._hook_owners: dict[tuple[str, int], str] = {}
         # Fallback hooks registered by a memory provider before general discovery.
@@ -614,7 +617,16 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
 
     def _discover_and_load_inner(self) -> None:
         """The actual discovery sweep — see :meth:`discover_and_load`."""
-        manifests: list[PluginManifest] = self._collect_directory_manifests()
+        manifests, discovery_issues = self._collect_directory_manifests_with_issues()
+        if discovery_issues:
+            self._discovery_issues = discovery_issues
+            # The scanner logs each one; this is the count and the pointer so a caller that only logs
+            # still sees how many plugins are missing from the result.
+            logger.warning("Plugin discovery: %d unreadable plugin director%s — they are not loaded and "
+                           "are listed by `hermes plugins list`",
+                           len(discovery_issues), "y" if len(discovery_issues) == 1 else "ies")
+        else:
+            self._discovery_issues = []
         # Entry points are separate from the directory scan: the startup MCP probe must not import
         # or register them.
         # An installed directory plugin keeps its identity when its own pip dependency also ships an
@@ -698,6 +710,19 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         """Directory manifests in full-discovery order (see :func:`collect_directory_manifests`). User plugins
         are read from ``home_path``, so their paths outlive a rename of the link the profile was opened by."""
         return collect_directory_manifests(self.home_path)
+
+    def _collect_directory_manifests_with_issues(self) -> tuple[list[PluginManifest], list[PluginIssue]]:
+        """The same sweep as :meth:`_collect_directory_manifests`, plus one :class:`PluginIssue` per
+        directory that could not be read or parsed."""
+        return collect_directory_manifests_with_issues(self.home_path)
+
+    def discovery_issues(self) -> list[PluginIssue]:
+        """Snapshot of the unreadable-plugin records from the last completed sweep ([] before any sweep).
+
+        Every discovered-but-unreadable directory is here: parse failures (broken YAML/portable JSON) and
+        read errors (unsearchable directory, ACL). It is the same list the loader refuses to load.
+        """
+        return list(self._discovery_issues)
 
     def has_enabled_portable_mcp(self, raw_config: Mapping[str, Any]) -> bool:
         """Probe enabled portable MCP packages without loading plugins (shares the full-discovery
@@ -1245,10 +1270,27 @@ def plugin_command_absent_nowait(name: str) -> bool:
 def failed_plugin_loads_nowait() -> Optional[list[LoadedPlugin]]:
     """``PluginManager.failed_loads()`` once this home's plugins are loaded; None while that is unknown
     (no sweep finished, the last one raised, or another thread's sweep holds the discovery lock; the
-    sweeping thread itself would see its partial registry). Safe on an event loop."""
+    sweeping thread itself would see its partial registry). Safe on an event loop.
+
+    None means "unknown", never "no failures" — a caller that needs a definite answer must call
+    :func:`plugin_discovery_issues_nowait` and check ``is not None`` first.
+    """
     failed: list[LoadedPlugin] = []
     loaded = _loaded_registry_nowait(lambda manager: failed.extend(manager.failed_loads()) or True)
     return failed if loaded else None
+
+
+def plugin_discovery_issues_nowait() -> Optional[list[PluginIssue]]:
+    """Unreadable-plugin records from the last completed sweep, or None while discovery state is unknown
+    (no sweep finished, the last one raised, or another thread holds the discovery lock). None is
+    "unknown", not "clean". Safe on an event loop; never discovers."""
+    issues: list[PluginIssue] = []
+
+    def _collect(manager: PluginManager) -> bool:
+        issues.extend(manager.discovery_issues())
+        return True
+
+    return issues if _loaded_registry_nowait(_collect) else None
 
 
 def iter_hook_callbacks(hook_name: str) -> tuple[Callable, ...]:

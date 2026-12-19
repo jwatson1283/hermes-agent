@@ -705,18 +705,27 @@ def package_manifest_version(package_dir: Path) -> str:
 
 
 def parse_manifest_file(
-    manifest_file: Path, plugin_dir: Path, source: str, prefix: str
+    manifest_file: Path, plugin_dir: Path, source: str, prefix: str, errors: Optional[list[str]] = None
 ) -> Optional[PluginManifest]:
-    """Parse one ``plugin.yaml`` into a :class:`PluginManifest`; ``None`` (warned) on failure."""
+    """Parse one ``plugin.yaml`` into a :class:`PluginManifest`; ``None`` (warned) on failure.
+
+    When *errors* is given, a failed parse appends ``"<manifest_file>: <message>"`` so the caller
+    can surface the reason instead of dropping the directory silently. Existing callers that only
+    want the manifest are unaffected.
+    """
     try:
         if yaml is None:
             logger.warning("ruamel.yaml not installed – cannot load %s", manifest_file)
+            if errors is not None:
+                errors.append(f"{manifest_file}: ruamel.yaml is not installed")
             return None
         text = manifest_file.read_text(encoding="utf-8-sig")
         data = fast_safe_load(text) or {}
         if not isinstance(data, Mapping):
             logger.warning("Failed to parse %s: top level must be a mapping, got %s (#14066)",
                            manifest_file, type(data).__name__)
+            if errors is not None:
+                errors.append(f"{manifest_file}: top level must be a mapping, got {type(data).__name__}")
             return None
         name = data.get("name", plugin_dir.name)
         key = tree_key(prefix, plugin_dir.name, name)
@@ -741,4 +750,6 @@ def parse_manifest_file(
         )
     except Exception as exc:
         logger.warning("Failed to parse %s: %s", manifest_file, exc, exc_info=_plugins_debug())
+        if errors is not None:
+            errors.append(f"{manifest_file}: {exc}")
         return None

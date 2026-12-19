@@ -135,21 +135,63 @@ def plugin_tree_signature() -> tuple:
             frozenset(_get_disabled_plugins()))
 
 
-def scan_directory(
+@dataclass(frozen=True)
+class PluginIssue:
+    """A plugin directory that was discovered but could not be read, so it must not vanish.
+
+    Scanning used to drop such directories with a log line and no caller-visible record, so
+    ``hermes plugins list`` and the Desktop hub could show a home with fewer plugins than it has.
+    Each issue carries the directory, the manifest file that failed (when the failure is per-file)
+    and the underlying error.
+
+    ``kind`` is ``"parse_error"`` for a manifest that does not parse, or ``"read_error"`` for a
+    directory that cannot be listed/read at all (unsearchable dir, ACL, mode-000).
+    """
+
+    kind: str
+    path: str
+    manifest_file: Optional[str] = None
+    error: Optional[str] = None
+    source: str = ""
+
+    def __str__(self) -> str:
+        where = self.path if self.manifest_file is None else f"{self.path} ({self.manifest_file})"
+        return f"{where}: {self.error or 'unreadable plugin'}"
+
+
+def scan_directory_with_issues(
     path: Path, source: str, *, skip_names: Optional[set[str]] = None, prefix: str = "", depth: int = 0
-) -> list[PluginManifest]:
-    """Read manifests under *path*: flat ``<root>/<name>/plugin.yaml`` (key ``name``) or category
-    ``<root>/<cat>/<name>/plugin.yaml`` (key ``cat/name``; a manifest-less directory recurses one level, depth
-    capped at two). *skip_names* ignores top-level names; portable ``plugin.json`` packages are accepted
-    alongside YAML manifests."""
+) -> tuple[list[PluginManifest], list[PluginIssue]]:
+    """Like :func:`scan_directory`, but returns every unreadable directory instead of dropping it.
+
+    The two lists are parallel to what the manifest scan would have produced: ``manifests`` in the
+    same discovery order, plus one :class:`PluginIssue` per directory that could not be read or
+    parsed, with the path and the underlying error.
+    """
     manifests: list[PluginManifest] = []
+    issues: list[PluginIssue] = []
+
+    def _issue(
+        kind: str, directory: Path, *, manifest_file: Optional[Path] = None, error: Optional[str] = None
+    ) -> None:
+        issues.append(PluginIssue(
+            kind=kind,
+            path=str(directory),
+            manifest_file=str(manifest_file) if manifest_file is not None else None,
+            error=error,
+            source=source,
+        ))
+
     if not path.is_dir():
-        return manifests
+        return manifests, issues
     try:
         children = sorted(path.iterdir())
     except OSError as exc:
+        # stat() raises (not "False") on an unsearchable directory — Windows ACLs (WinError 5) or a
+        # mode-000 dir; one such plugin must not abort discovery for every other plugin (#111804).
         logger.warning("Skipping unreadable plugin directory %s: %s", path, exc)
-        return manifests
+        _issue("read_error", path, error=str(exc))
+        return manifests, issues
     for child in children:
         if is_skipped_plugin_dir(child.name):
             logger.debug("Skipping %s (dunder or foreign-harness manifest dir)", child)
@@ -163,38 +205,71 @@ def scan_directory(
             portable_file = child / "plugin.json"
             has_portable = portable_file.exists() or portable_file.is_symlink()
         except OSError as exc:
-            # stat() raises (not "False") on an unsearchable directory — Windows ACLs (WinError 5) or a
-            # mode-000 dir; one such plugin must not abort discovery for every other plugin (#111804).
             logger.warning("Skipping unreadable plugin directory %s: %s", child, exc)
+            _issue("read_error", child, error=str(exc))
             continue
         if manifest_file is not None:
-            manifest = parse_manifest_file(manifest_file, child, source, prefix)
+            parse_errors: list[str] = []
+            manifest = parse_manifest_file(manifest_file, child, source, prefix, errors=parse_errors)
             if manifest is not None:
                 manifests.append(manifest)
+            else:
+                message = "; ".join(parse_errors) or f"cannot parse {manifest_file.name}"
+                logger.warning("Skipping unreadable plugin directory %s: %s", child, message)
+                _issue("parse_error", child, manifest_file=manifest_file, error=message)
         elif has_portable:
             try:
                 manifests.append(portable_plugin_manifest(child, source, prefix))
             except Exception as exc:
+                message = str(exc) or exc.__class__.__name__
                 logger.warning("Failed to parse %s: %s", portable_file, exc)
+                _issue("parse_error", child, manifest_file=portable_file, error=message)
         elif depth >= 1:
             logger.debug("Skipping %s (no plugin.yaml, depth cap reached)", child)
         else:
             sub_prefix = f"{prefix}/{child.name}" if prefix else child.name
-            manifests.extend(scan_directory(child, source, prefix=sub_prefix, depth=depth + 1))
+            sub_manifests, sub_issues = scan_directory_with_issues(
+                child, source, prefix=sub_prefix, depth=depth + 1)
+            manifests.extend(sub_manifests)
+            issues.extend(sub_issues)
+    return manifests, issues
+
+
+def scan_directory(
+    path: Path, source: str, *, skip_names: Optional[set[str]] = None, prefix: str = "", depth: int = 0
+) -> list[PluginManifest]:
+    """Read manifests under *path*: flat ``<root>/<name>/plugin.yaml`` (key ``name``) or category
+    ``<root>/<cat>/<name>/plugin.yaml`` (key ``cat/name``; a manifest-less directory recurses one level, depth
+    capped at two). *skip_names* ignores top-level names; portable ``plugin.json`` packages are accepted
+    alongside YAML manifests.
+
+    Unreadable or unparseable directories are dropped (with a warning), matching the old behaviour:
+    use :func:`scan_directory_with_issues` when the caller needs to know what was skipped.
+    """
+    manifests, _issues = scan_directory_with_issues(
+        path, source, skip_names=skip_names, prefix=prefix, depth=depth)
     return manifests
 
 
-def collect_directory_manifests(user_home: Optional[Path] = None) -> list[PluginManifest]:
-    """Read directory manifests in full-discovery order (bundled top-level, bundled/platforms, user, opt-in
-    project) without loading or mutating anything, so startup probes share the exact precedence/containment
-    rules of the real discovery sweep. *user_home* (default: the active home) holds the user plugins."""
+def collect_directory_manifests_with_issues(
+    user_home: Optional[Path] = None,
+) -> tuple[list[PluginManifest], list[PluginIssue]]:
+    """Like :func:`collect_directory_manifests`, but also returns every unreadable plugin directory.
+
+    The sweep is identical — same roots, same order, same ``skip_names`` — so callers that use this
+    do not re-implement discovery precedence. Use it when the caller must be able to say what is
+    missing; :func:`collect_directory_manifests` stays available for the many callers that only
+    want the manifests.
+    """
     from hermes_cli import plugins as _origin  # patched names resolve through the origin
     manifests: list[PluginManifest] = []
+    issues: list[PluginIssue] = []
 
     def _scan(label: str, directory: Path, source: str, skip_names: Optional[set[str]] = None) -> None:
-        found = scan_directory(directory, source, skip_names=skip_names)
-        logger.debug("  %s: %d manifest(s)", label, len(found))
+        found, found_issues = scan_directory_with_issues(directory, source, skip_names=skip_names)
+        logger.debug("  %s: %d manifest(s), %d unreadable", label, len(found), len(found_issues))
         manifests.extend(found)
+        issues.extend(found_issues)
 
     # Excluded bundled top-level categories have their own discovery. ``platforms/`` is an ordinary category
     # dir: the recursion keys its adapters ``platforms/<dir>`` like every other category (``web/firecrawl``),
@@ -212,6 +287,18 @@ def collect_directory_manifests(user_home: Optional[Path] = None) -> list[Plugin
         _scan("project", project_dir, "project")
     else:
         logger.debug("Project plugins disabled (set HERMES_ENABLE_PROJECT_PLUGINS=1 to enable)")
+    return manifests, issues
+
+
+def collect_directory_manifests(user_home: Optional[Path] = None) -> list[PluginManifest]:
+    """Read directory manifests in full-discovery order (bundled top-level, bundled/platforms, user, opt-in
+    project) without loading or mutating anything, so startup probes share the exact precedence/containment
+    rules of the real discovery sweep. *user_home* (default: the active home) holds the user plugins.
+
+    Unreadable directories are dropped with a warning, as before; use
+    :func:`collect_directory_manifests_with_issues` when the caller must know what was skipped.
+    """
+    manifests, _issues = collect_directory_manifests_with_issues(user_home)
     return manifests
 
 

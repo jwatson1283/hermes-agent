@@ -782,6 +782,10 @@ class PluginLoaderMixin:
                 register_fn = getattr(module, "register", None)
             if register_fn is None:
                 loaded.error = "no register() function"
+                # Count it as a load failure: the plugin is advertised but never loads, so
+                # failed_loads()/failed_plugin_loads_nowait() must include it and the aggregator
+                # must not under-report. Error text stays identical; only the flag changes.
+                loaded.load_failed = True
                 logger.warning("Plugin '%s' has no register() function", manifest.name)
                 return False
             register_fn(ctx)
