@@ -2,7 +2,8 @@ name: data-lens
 repo: https://github.com/itsolaph/data-lens
 sha: "00b83750c2cb6a5901fab71542957975716c5584"
 version: "0.1.0"
-description: "Automatic full-scan structural maps for eligible local CSV, JSON-array and JSONL reads, followed by bounded structured queries with exact Decimal sums. Opt-in host roots; no SQL, network, credentials or persistent runtime state. Disclosure — replaces the default (no offset/limit) `read_file` result for large CSV/JSON/JSONL files inside the folders you list in `roots` with a derived structural map of the whole file, and its two tools read files under those roots directly on the host using the plugin's own path and credential-name guards rather than core's read guards. Nothing is readable until you set `roots` and `host_local: true`; no network calls."
+title: Data Lens
+description: "Automatic full-scan structural maps for eligible local CSV, JSON-array and JSONL reads, followed by bounded structured queries with exact Decimal sums. Opt-in host roots; no SQL, network, credentials or persistent runtime state. Disclosure — replaces the default (no offset/limit) `read_file` result for large CSV/JSON/JSONL files inside the folders you list in `roots` with a derived structural map of the whole file, and its two tools read files under those roots directly on the host using the plugin's own path and credential-name guards rather than core's read guards. Nothing is readable until you set `roots` and `host_local: true`; no network calls. If a file is being rewritten in place or is mid-write when read, the map may reflect a partial or mixed snapshot and can still be labelled exact; do not point Data Lens at files being rewritten (use atomic writes)."
 maintainer: itsolaph
 tier: community
 category: tools
