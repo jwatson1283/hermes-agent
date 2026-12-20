@@ -175,8 +175,8 @@ python3 scripts/nutrition_search.py "$FOOD"
 ```
 
 The bundled resolver matches FDC nutrient id/number and unit, not display
-name: energy prefers 1008/208 kcal, then 2047/957 Atwater General, then
-2048/958 Atwater Specific; fat prefers 1004/204 g, then 1085/298 NLEA;
+name: energy prefers 1008/208 kcal, then 2048/958 Atwater Specific, then
+2047/957 Atwater General; fat prefers 1004/204 g, then 1085/298 NLEA;
 carbohydrate 1005/205 g, then 1050/205.2 summation; fiber 1079/291 g,
 then 2033/293 AOAC; sugar 2000/269 g, then 1063/269.3 g. Missing nutrients
 print `not reported`; zero prints `0.0`.

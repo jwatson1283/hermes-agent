@@ -9,8 +9,10 @@ names printed "?" even when alternate identities existed.
 import contextlib
 import importlib.util
 import io
+import json
 import sys
 import urllib.error
+import urllib.parse
 from pathlib import Path
 
 SCRIPT = (
@@ -57,6 +59,22 @@ def food(*nutrients, fdc_id=748967, description="Test food"):
     }
 
 
+class FakeResponse:
+    """Minimal urllib response so a test can intercept urlopen."""
+
+    def __init__(self, payload):
+        self._payload = json.dumps(payload).encode()
+
+    def read(self):
+        return self._payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+
 def test_energy_prefers_208_kcal_over_268_kj():
     """Egg-like data: 208=148 kcal, 268=617 kJ; kcal must win."""
     egg = food(
@@ -81,15 +99,28 @@ def test_energy_atwater_general_fallback():
     assert "Atwater General" in selection.method
 
 
-def test_atwater_general_before_specific():
-    """Fish-like data: 957=197, 958=203; 957 must win (not 958)."""
+def test_atwater_specific_before_general():
+    """Fish-like data: 957=197, 958=203; 958 must win (not 957)."""
     fish = food(
         flat(2047, "957", "Energy (Atwater General Factors)", "kcal", 197),
         flat(2048, "958", "Energy (Atwater Specific Factors)", "kcal", 203),
     )
     selection = nutrition_search.energy(fish)
-    assert selection.value == 197
-    assert selection.nutrient.id == 2047
+    assert selection.value == 203
+    assert selection.nutrient.id == 2048
+    assert "Atwater Specific" in selection.method
+
+
+def test_null_atwater_general_falls_through_to_specific():
+    """A null 957/2047 must not hide a valid 958/2048 kcal value."""
+    food_ = food(
+        flat(2047, "957", "Energy (Atwater General Factors)", "kcal", None),
+        flat(2048, "958", "Energy (Atwater Specific Factors)", "kcal", 203),
+    )
+    selection = nutrition_search.energy(food_)
+    assert selection.value == 203
+    assert selection.nutrient.id == 2048
+    assert "Atwater Specific" in selection.method
 
 
 def test_atwater_specific_when_only():
@@ -170,6 +201,27 @@ def test_fat_nlea_fallback():
     assert selection.value == 12.0
     assert selection.nutrient.id == 1085
     assert "NLEA" in selection.method
+
+
+def test_null_primary_falls_through_to_nlea():
+    """A null 1004/204 must not hide a valid 1085/298 NLEA value."""
+    food_ = food(
+        flat(1004, "204", "Total lipid (fat)", "g", None),
+        flat(1085, "298", "Total fat (NLEA)", "g", 12.0),
+    )
+    selection = nutrition_search.select_nutrient(food_, nutrition_search.FAT, "g")
+    assert selection.value == 12.0
+    assert selection.nutrient.id == 1085
+    assert "NLEA" in selection.method
+
+
+def test_all_null_candidate_stays_missing():
+    """With no fallback, an all-null primary is still 'not reported'."""
+    food_ = food(flat(1004, "204", "Total lipid (fat)", "g", None))
+    selection = nutrition_search.select_nutrient(food_, nutrition_search.FAT, "g")
+    assert selection.status == "missing"
+    assert selection.value is None
+    assert selection.unit == "g"
 
 
 def test_primary_beats_fallback_when_both_exist():
@@ -339,6 +391,38 @@ def test_detail_includes_identity(monkeypatch, capsys):
     assert "1062" in output and "268" in output
 
 
+def test_detail_exits_zero_on_success(monkeypatch, capsys):
+    monkeypatch.setattr(
+        nutrition_search,
+        "fetch_food",
+        lambda fdc_id: food(flat(1008, "208", "Energy", "kcal", 148)),
+    )
+    monkeypatch.setattr(sys, "argv", ["nutrition_search.py", "--detail", "748967"])
+    assert nutrition_search.main() == 0
+    assert "Food:" in capsys.readouterr().out
+
+
+def test_detail_exits_nonzero_on_fetch_failure(monkeypatch, capsys):
+    """A 429 must exit 1, not 0 with an empty report (the old silent failure)."""
+    error = urllib.error.HTTPError(
+        "https://api.nal.usda.gov/fdc/v1/foods/748967",
+        429,
+        "Too Many Requests",
+        None,
+        None,
+    )
+
+    def boom(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(nutrition_search.urllib.request, "urlopen", boom)
+    monkeypatch.setattr(sys, "argv", ["nutrition_search.py", "--detail", "748967"])
+    assert nutrition_search.main() == 1
+    captured = capsys.readouterr()
+    assert "HTTP 429" in captured.err
+    assert "Food:" not in captured.out
+
+
 def test_main_distinguishes_request_failure_from_no_results(monkeypatch, capsys):
     monkeypatch.setattr(nutrition_search, "search", lambda query, max_results=3: None)
     monkeypatch.setattr(sys, "argv", ["nutrition_search.py", "definitely-not-a-food"])
@@ -381,6 +465,28 @@ def test_main_reads_stdin_queries(monkeypatch, capsys):
     assert calls == ["eggs", "missing"]
     assert "Calories : 148 kcal" in output
     assert "No results found." in output
+
+
+def test_search_request_uses_documented_data_types(monkeypatch):
+    """The FDC enum has no 'SR L': the URL must send Foundation,SR Legacy only."""
+    captured = {}
+
+    def fake_urlopen(request, *args, **kwargs):
+        captured["url"] = (
+            request.full_url if hasattr(request, "full_url") else str(request)
+        )
+        return FakeResponse({"foods": []})
+
+    monkeypatch.setattr(nutrition_search.urllib.request, "urlopen", fake_urlopen)
+    assert nutrition_search.search("chicken breast", max_results=2) == {"foods": []}
+
+    query = urllib.parse.urlsplit(captured["url"]).query
+    params = dict(part.split("=", 1) for part in query.split("&"))
+    data_types = params["dataType"]
+    assert data_types == "Foundation,SR%20Legacy"
+    # "SR%20L" is a prefix of "SR%20Legacy"; assert on tokens, not a substring.
+    assert "SR%20L" not in data_types.split(",")
+    assert "SR%20Legacy" in data_types
 
 
 def test_request_reports_429(monkeypatch, capsys):
