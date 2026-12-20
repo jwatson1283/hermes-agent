@@ -109,9 +109,6 @@ def _serve(request, receive, wire, pause):
 
 
 def main():
-    import truststore
-
-    truststore.inject_into_ssl()
     # Capture the protocol FD before redirecting even native/subprocess stdout.
     wire = os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8", buffering=1)
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
@@ -126,6 +123,13 @@ def main():
         except (OSError, ValueError):
             pass
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    # Point the process at the OS trust store before any HTTPS client is built.
+    # A runtime with a stripped/misbuilt truststore (no inject_into_ssl — a
+    # 0.10.4-shaped build, or older than 0.6.0) degrades to OpenSSL's default
+    # trust paths and keeps serving.
+    from pm.ssl_trust import install as install_trust
+
+    install_trust()
     # A pending read on inherited control stdin can block child Python startup
     # on Windows. Keep the protocol private and give every ordinary child EOF.
     controls = os.dup(0)
