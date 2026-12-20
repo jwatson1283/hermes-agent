@@ -846,3 +846,98 @@ def test_no_config_drops_bridged_index_settings_from_child_env(tmp_path):
     bridged = run()
     assert bridged.returncode == 1, "default path must keep the bridge"
     assert "UV_INDEX_URL" in bridged.stderr, bridged.stderr
+
+
+def test_hard_killed_sync_leaves_previous_venv_selected(locked_project, tmp_path, monkeypatch):
+    """A SIGKILL mid-update must not move the recorded selection.
+
+    The reporter killed the updater after minutes; on Windows that is an
+    unhandled termination, not an exception, so the venv build's cleanup never
+    runs. What has to hold anyway: the facts name the previous generation, so
+    the old environment stays the one that launches, and the abandoned
+    generation is never selected by accident. This kills the real build after
+    it finished but before it committed, which is the window a hard kill can
+    land in (the same window as "venv rebuild in progress").
+    """
+    import importlib
+    import signal
+    import subprocess
+    import time
+
+    from pm import paths
+    from pm.environments import install_state_dir, selected_venv
+
+    source, uv, env = locked_project
+    monkeypatch.setattr(paths, "repo_root", lambda: source)
+    monkeypatch.setattr("pm._uv._toolchain", lambda **kw: (uv, Path(sys.executable)))
+    engine = importlib.import_module("pm.install")
+    monkeypatch.setattr(engine, "lazy_installs_allowed", lambda: True)
+    engine.sync_venv(["chosen"], plugins=Members([]), explicit=True)
+    old = selected_venv(source)
+    old_facts = paths.runtime_facts_path().read_bytes()
+    generations = install_state_dir(source) / "environments"
+    assert len(list(generations.iterdir())) == 1
+
+    marker = tmp_path / "built.marker"
+    done = tmp_path / "committed.marker"
+    script = tmp_path / "kill_build.py"
+    script.write_text(
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        f"sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})\n"
+        "import pm.paths, pm._uv, pm.workspace as ws, pm.install as engine\n"
+        f"pm.paths.repo_root = lambda: Path({str(source)!r})\n"
+        f"pm._uv._toolchain = lambda **kw: (Path({str(uv)!r}), Path(sys.executable))\n"
+        "engine.lazy_installs_allowed = lambda: True\n"
+        "real = ws.lock_and_sync\n"
+        "def slow(*args, **kwargs):\n"
+        "    real(*args, **kwargs)\n"
+        f"    Path({str(marker)!r}).write_text('built')\n"
+        "    time.sleep(300)\n"
+        "ws.lock_and_sync = slow\n"
+        "from pm.plugin_inputs import Members\n"
+        "engine.sync_venv(['other'], plugins=Members([]), explicit=True)\n"
+        f"Path({str(done)!r}).write_text('committed')\n",
+        encoding="utf-8",
+    )
+    child_env = dict(os.environ)
+    for key in ("UV_OFFLINE", "UV_PYTHON", "UV_CACHE_DIR", "HOME", "USERPROFILE",
+                "XDG_CONFIG_HOME", "XDG_CONFIG_DIRS"):
+        if key in env:
+            child_env[key] = env[key]
+    repo_root = Path(__file__).resolve().parents[2]
+    child_env["PYTHONPATH"] = str(repo_root) + (
+        os.pathsep + child_env["PYTHONPATH"] if child_env.get("PYTHONPATH") else "")
+    child = subprocess.Popen(
+        [sys.executable, str(script)],
+        cwd=str(source),
+        env=child_env,
+    )
+    try:
+        deadline = time.monotonic() + 120
+        while not marker.exists() and child.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert marker.exists(), "the child never reached the build"
+        os.kill(child.pid, signal.SIGKILL)
+        assert child.wait(timeout=30) < 0
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=30)
+
+    # The aborted build left a generation, but selection and facts are untouched.
+    print("GENERATIONS", list(generations.iterdir()), "SELECTED", selected_venv(source))
+    assert selected_venv(source) == old
+    assert paths.runtime_facts_path().read_bytes() == old_facts
+    assert len(list(generations.iterdir())) == 2
+    assert old.is_dir()
+    assert _run([str(old / ("Scripts/python.exe" if os.name == "nt" else "bin/python")),
+                 "-I", "-c", "import chosen_dep; print(chosen_dep.__version__)"],
+                cwd=tmp_path, env=env) == "1.0"
+
+    # The retry commits the new generation and selects it; the orphan is not.
+    engine.sync_venv(["other"], plugins=Members([]), explicit=True)
+    assert selected_venv(source) != old
+    assert _run([str(selected_venv(source) / ("Scripts/python.exe" if os.name == "nt" else "bin/python")),
+                 "-I", "-c", "import other_dep; print(other_dep.__version__)"],
+                cwd=tmp_path, env=env) == "1.0"
