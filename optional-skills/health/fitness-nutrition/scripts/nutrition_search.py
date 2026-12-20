@@ -12,12 +12,13 @@ Reads USDA_API_KEY from the environment, falling back to DEMO_KEY.
 No external dependencies.
 
 Selection rule: nutrients are matched by FDC id/number and unit, never by
-display name. Energy prefers 1008/208 kcal, then 2047/957 Atwater General,
-then 2048/958 Atwater Specific; fat prefers 1004/204 g, then 1085/298 NLEA;
+display name. Energy prefers 1008/208 kcal, then 2048/958 Atwater Specific,
+then 2047/957 Atwater General; fat prefers 1004/204 g, then 1085/298 NLEA;
 carbohydrate prefers 1005/205 g, then 1050/205.2 summation; fiber prefers
 1079/291 g, then 2033/293 AOAC; sugar prefers 2000/269 g, then 1063/269.3 g.
-Missing and zero are different results: missing prints "not reported", zero
-prints "0.0".
+A null value means "not reported", not "wrong identity": a missing primary
+falls through to the next candidate instead of suppressing it. Missing and
+zero are different results: missing prints "not reported", zero prints "0.0".
 """
 
 from __future__ import annotations
@@ -63,8 +64,8 @@ class Selection:
 # The id/number pair is the FDC identity; the unit prevents kcal/kJ confusion.
 ENERGY_KCAL = (
     (1008, "208", ""),
-    (2047, "957", " (Atwater General)"),
     (2048, "958", " (Atwater Specific)"),
+    (2047, "957", " (Atwater General)"),
 )
 ENERGY_KJ = ((1062, "268", ""),)
 PROTEIN = ((1003, "203", ""),)
@@ -169,9 +170,13 @@ def _name_key(name: Optional[str]) -> str:
 
 
 def _make_selection(matches: Iterable[Nutrient], method: str) -> Selection:
-    rows = list(matches)
+    raw = list(matches)
+    # A null value means "not reported", not "wrong identity": drop null rows
+    # so a direct call cannot pin the lookup to "not reported" either.
+    rows = [n for n in raw if n.value is not None]
     if not rows:
-        return Selection(None, "missing", None, "", None)
+        first = raw[0] if raw else None
+        return Selection(None, "missing", first.unit if first else None, method, first)
     if len(rows) > 1:
         # Same identity+unit should be one nutrient; keep deterministic order
         # and make a conflicting-value choice visible instead of silent.
@@ -183,8 +188,6 @@ def _make_selection(matches: Iterable[Nutrient], method: str) -> Selection:
                 file=sys.stderr,
             )
     nutrient = rows[0]
-    if nutrient.value is None:
-        return Selection(None, "missing", nutrient.unit, method, nutrient)
     status = "zero" if nutrient.value == 0 else "value"
     return Selection(nutrient.value, status, nutrient.unit, method, nutrient)
 
@@ -200,20 +203,30 @@ def _select_entries(
     Each candidate is (id, number, method). Matching prefers id+number, then
     id, then number, all with the requested unit. A legacy display name is a
     last resort only for a single row that carries a known sugar identity.
+    Null rows are dropped before matching (null means "not reported", not
+    "wrong identity"), so a null primary falls through to the next candidate;
+    a total miss still reports the first null row's unit.
     """
+    entries = list(entries)
+    # A null value means "not reported", not "wrong identity". Filter null rows
+    # before matching so a null primary falls through to the next candidate
+    # instead of pinning the lookup to "not reported".
+    usable = [n for n in entries if n.value is not None]
+    # Remember the first null row so a total miss still reports its unit.
+    null_row = next((n for n in entries if n.value is None), None)
     for nutrient_id, number, method in candidates:
         exact = [
             n
-            for n in entries
+            for n in usable
             if n.id == nutrient_id and n.number == number and _same_unit(n.unit, unit)
         ]
         if exact:
             return _make_selection(exact, method)
-        by_id = [n for n in entries if n.id == nutrient_id and _same_unit(n.unit, unit)]
+        by_id = [n for n in usable if n.id == nutrient_id and _same_unit(n.unit, unit)]
         if by_id:
             return _make_selection(by_id, method)
         by_number = [
-            n for n in entries if n.number == number and _same_unit(n.unit, unit)
+            n for n in usable if n.number == number and _same_unit(n.unit, unit)
         ]
         if by_number:
             return _make_selection(by_number, method)
@@ -221,7 +234,7 @@ def _select_entries(
     if legacy_name:
         matches = [
             n
-            for n in entries
+            for n in usable
             if _name_key(n.name) == _name_key(legacy_name) and _same_unit(n.unit, unit)
         ]
         if len(matches) == 1:
@@ -236,6 +249,8 @@ def _select_entries(
             if identity_ok and not contradictory:
                 return _make_selection(matches, " (legacy name)")
 
+    if null_row is not None:
+        return Selection(None, "missing", null_row.unit, "", null_row)
     return Selection(None, "missing", None, "", None)
 
 
@@ -340,7 +355,7 @@ def search(query: str, max_results: int = 3):
     url = (
         f"{BASE}/foods/search?api_key={API_KEY}"
         f"&query={encoded}&pageSize={max_results}"
-        "&dataType=Foundation,SR%20L,SR%20Legacy"
+        "&dataType=Foundation,SR%20Legacy"
     )
     return _request(url)
 
@@ -352,11 +367,16 @@ def fetch_food(fdc_id):
     return _request(url)
 
 
-def detail(fdc_id) -> None:
-    """Print every nutrient row with its id/number/unit so identity is visible."""
+def detail(fdc_id) -> bool:
+    """Print every nutrient row with its id/number/unit so identity is visible.
+
+    Returns False when the fetch fails, so callers can exit non-zero: a 429 or
+    an empty body must not look like success with an empty report.
+    """
     data = fetch_food(fdc_id)
     if data is None:
-        return
+        print("  No food data returned.", file=sys.stderr)
+        return False
     entries = _entries(data)
     print(f"Food: {data.get('description', 'N/A')}")
     print(f"    {'Nutrient':<40} {'Amount':>12} {'Unit':<6} {'ID':>5} {'Number':>8}")
@@ -371,19 +391,19 @@ def detail(fdc_id) -> None:
             f"{(nutrient.id if nutrient.id is not None else '-'):>5} "
             f"{nutrient.number or '':>8}"
         )
+    return True
 
 
-def main() -> None:
+def main() -> int:
     args = sys.argv[1:]
     if not args:
         print(__doc__)
-        sys.exit(1)
+        return 1
     if args[0] == "--detail":
         if len(args) < 2:
             print("usage: nutrition_search.py --detail FDC_ID", file=sys.stderr)
-            sys.exit(2)
-        detail(args[1])
-        return
+            return 2
+        return 0 if detail(args[1]) else 1
 
     if args[0] == "-":
         queries = [line.strip() for line in sys.stdin if line.strip()]
@@ -407,7 +427,8 @@ def main() -> None:
     if API_KEY == "DEMO_KEY":
         print("\nTip: using DEMO_KEY (30 req/hr). Set USDA_API_KEY for higher limits.")
         print("Free signup: https://fdc.nal.usda.gov/api-key-signup/")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
