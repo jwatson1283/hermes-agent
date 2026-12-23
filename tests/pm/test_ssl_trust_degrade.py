@@ -99,7 +99,35 @@ def _stub(tmp_path: Path, *, inject: bool = False, missing: bool = False,
                 "def inject_into_ssl():\n"
                 f"    raise {raises}('simulated injection failure')\n"
             )
-        (package / "__init__.py").write_text(body)
+        (package / "__init__.py").write_text(body, encoding="utf-8")
+    return root
+
+
+def _truststore_absent_blocker(tmp_path: Path) -> Path:
+    """A PYTHONPATH dir that removes ``truststore`` from the import system.
+
+    A stub package that raises ImportError still proves the import fails; this
+    makes the package genuinely absent, so the launcher sees the real
+    "No module named 'truststore'" and takes the guard's no-usable-truststore
+    path rather than an attribute mismatch.
+    """
+    root = tmp_path / "truststore_absent"
+    root.mkdir()
+    (root / "sitecustomize.py").write_text(
+        """import sys
+
+
+class _AbsentTruststore:
+    def find_spec(self, name, path=None, target=None):
+        if name == "truststore" or name.startswith("truststore."):
+            raise ModuleNotFoundError(f"No module named {name!r}")
+        return None
+
+
+sys.meta_path.insert(0, _AbsentTruststore())
+""",
+        encoding="utf-8",
+    )
     return root
 
 
@@ -349,6 +377,32 @@ def test_install_falls_back_when_the_app_tier_raises_at_runtime(tmp_path):
     assert "Traceback" not in proc.stderr
 
 
+def test_install_returns_app_tier_false_without_direct_fallback(tmp_path):
+    """A False from the app tier is final: no direct fallback, no second warning.
+
+    Pins the corrected install() docstring: the direct guarded install is
+    reached when the app tier is missing or raises, not when it declines with
+    False. If a future change re-added the fallback, the marker and the
+    'trying the direct guarded install' warning would appear here.
+    """
+    prefix = _fake_agent_module(
+        tmp_path,
+        """def install_truststore():
+    return False
+""",
+    )
+    stub = _stub(tmp_path, inject=True, marker=tmp_path / "direct-guard-ran")
+    proc = _run_install_probe(stub=stub, prefix=prefix)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "install returned: False" in proc.stdout
+    assert "ssl context patched: False" in proc.stdout
+    assert not (tmp_path / "direct-guard-ran").exists(), (
+        "the direct guard must not run when the application tier returns False"
+    )
+    assert "trying the direct guarded install" not in proc.stderr
+    assert "Traceback" not in proc.stderr
+
+
 def test_install_survives_both_tiers_broken(tmp_path):
     """App tier broken AND direct truststore broken: still total, still False."""
     proc = _run_install_probe(stub=_stub(tmp_path, broken_import=True),
@@ -564,6 +618,24 @@ def test_launch_survives_a_truststore_package_that_raises_at_import(tmp_path):
     assert "broken build: not importable at all" in proc.stderr
     assert "Traceback" not in proc.stderr
     assert "RuntimeError" not in proc.stderr
+
+
+def test_launch_survives_truststore_being_entirely_absent(tmp_path):
+    """No truststore package at all — not just a missing attribute — must not crash.
+
+    The package is removed from the import system, so the launcher sees the
+    genuine "No module named 'truststore'" and the guard's fallback rather than
+    an attribute mismatch on a present build.
+    """
+    proc = _run_entry(LAUNCH, stub=_truststore_absent_blocker(tmp_path),
+                      stdin="", args=("--help",))
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "usage" in proc.stdout.lower()
+    assert "truststore unavailable or unusable" in proc.stderr
+    assert "No module named 'truststore'" in proc.stderr
+    assert "Traceback" not in proc.stderr
+    assert "AttributeError" not in proc.stderr
 
 
 def test_worker_survives_a_non_callable_inject_into_ssl(tmp_path):

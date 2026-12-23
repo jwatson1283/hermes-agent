@@ -158,6 +158,38 @@ def test_bundle_build_survives_a_truststore_that_raises_at_import(tmp_path):
     assert "Traceback" not in proc.stderr
 
 
+@pytest.mark.platforms("linux", "macos", "windows")
+def test_bundle_build_survives_a_truststore_without_inject_into_ssl(tmp_path):
+    """An imports-fine build with no inject_into_ssl must not abort the build.
+
+    The __main__ block getattr-checks the API before calling it; a stripped
+    build that imports cleanly but lacks the function used to crash with
+    AttributeError before the target ever ran.
+    """
+    stub = tmp_path / "stub"
+    package = stub / "truststore"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text(
+        "__version__ = 'stripped-stub'\n", encoding="utf-8"
+    )
+    target = tmp_path / "target.py"
+    target.write_text("print('TARGET RAN')\n", encoding="utf-8")
+    env = {**os.environ, "PYTHONPATH": str(stub)}
+    proc = subprocess.run(
+        [sys.executable, "-B", str(REPO / "scripts/bundles/desktop_toolchain.py"), str(target)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+        env=env,
+        cwd=REPO,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "TARGET RAN" in proc.stdout
+    assert "warning: truststore has no inject_into_ssl" in proc.stderr
+    assert "Traceback" not in proc.stderr
+
+
 @pytest.mark.parametrize("exit_code", [0, 7])
 @pytest.mark.platforms("linux", "macos", "windows")
 def test_run_preparation_bootstraps_before_worker_in_isolated_child(tmp_path, monkeypatch, exit_code):

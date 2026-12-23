@@ -12,12 +12,15 @@ every normal launch and worker — its guarded installer owns this, so there is 
 implementation of the degradation and one warning. A staged PM tree ships only
 ``pm/``, so the direct guarded call is the fallback there.
 
-``install()`` is total: it never raises. A missing or broken truststore, a
-stripped or misbuilt API, a callable that rejects the call, or a broken
-application tree all log a warning naming the underlying error and fall back
-to OpenSSL's defaults; the single quiet case is a staged runtime that ships
-pm/ without the application package at all, which stays at DEBUG because
-there is no application installer to blame.
+``install()`` is total: it never raises. The application tier, when it
+imports, owns the install and its degradation; when it is unavailable or
+raises, this guard falls back to the direct guarded install, which may
+still succeed. A missing or broken truststore, a stripped or misbuilt API,
+or a callable that rejects the call ends at OpenSSL's defaults with a
+warning naming the underlying error; a broken application tree falls back
+to that same guard and the warning names the underlying error. The staged
+runtime that ships pm/ without the application package logs at DEBUG
+because there is no application installer to blame.
 """
 
 from __future__ import annotations
@@ -30,14 +33,19 @@ logger = logging.getLogger(__name__)
 def install() -> bool:
     """Install the platform trust store. True when truststore is in force.
 
-    Never raises. A missing or broken truststore, a stripped/misbuilt API, a
-    callable that rejects the call, or an application installer that itself
-    blows up all degrade: a warning names the underlying error and the direct
-    guarded install is tried, so the result reflects whether injection took
-    effect there — False only when the direct guard also finds no usable
-    truststore. The caller continues on OpenSSL's default trust paths, where
-    certificate verification still runs — only OS-only roots (a corporate MDM
-    root, say) stop verifying.
+    Never raises. The application tier (``agent.ssl_verify.install_truststore``)
+    owns the install whenever it imports and returns a verdict: a False from it
+    is returned as-is, with no fallback and no second warning here — the shipped
+    application tier has already logged its own reason. Only when that callable
+    is missing, raises, or the application package cannot be imported does this
+    module fall back to the direct guarded install, and the warning (when there
+    is one) names the underlying error. The result is True when injection took
+    effect through either tier, and False when the chosen tier declined or the
+    direct guard found no usable truststore.
+
+    The caller continues on OpenSSL's default trust paths, where certificate
+    verification still runs — only OS-only roots (a corporate MDM root, say)
+    stop verifying.
 
     The one quiet case is a staged runtime that ships pm/ without the
     application package at all: that absence is logged at DEBUG, because
@@ -96,7 +104,7 @@ def install() -> bool:
 
 
 def _install_directly() -> bool:
-    """Guarded injection for trees that ship ``pm/`` without ``agent/``."""
+    """Guarded injection fallback when the application tier is missing or unavailable."""
     try:
         import truststore
     except Exception as exc:
