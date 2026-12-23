@@ -6336,8 +6336,8 @@ def _routes_to_custom_endpoint(provider_norm: str) -> bool:
     """True when a profile-less provider name is really a configured OpenAI-compatible custom endpoint.
 
     Keyed ``providers:`` / ``custom_providers`` entries (by bare key, or ``main``/``auto`` resolving to
-    one). An unconfigured name with only an explicit base_url keeps the generic nested fallback: the
-    operator declared nothing about that endpoint's wire, and the fireworks control contract pins it.
+    one). An unconfigured name with only an explicit base_url keeps the generic reasoning fallback
+    (top-level ``reasoning_effort``): the operator declared nothing about that endpoint's wire.
     """
     name = _normalize_aux_provider(provider_norm)
     if name == "custom":
@@ -6363,8 +6363,8 @@ def _project_provider_profile(
             # A keyed ``providers:`` entry referenced by its bare key (or via ``main``/``auto``) is
             # the same OpenAI-compatible custom endpoint the main path already projects with the
             # ``custom`` profile (``custom:<key>`` falls back inside get_provider_profile). Without
-            # it the generic nested ``extra_body.reasoning`` fallback below ships to a strict
-            # gateway that only accepts top-level ``reasoning_effort`` -> 400 (#75089).
+            # it the generic top-level fallback below ships to a strict gateway that only accepts
+            # top-level ``reasoning_effort`` -> 400 (#75089).
             profile = get_provider_profile("custom")
         if profile is not None:
             messages_wire = profile.api_mode == "anthropic_messages"
@@ -6394,16 +6394,12 @@ def _merge_aux_extra_body(
     extra_body: Optional[dict], projection: _ProfileProjection, reasoning_config: Optional[dict], provider_norm: str,
     *, caller_disabled: bool = False,
 ) -> dict[str, Any]:
-    """Caller extra_body + profile body/reasoning + generic reasoning fallback + Nous tags."""
+    """Caller extra_body + profile body/reasoning + Nous tags."""
     merged_extra = resolve_aux_extra_body_reasoning(
         extra_body, projection_body=projection.body, projection_reasoning_extra=projection.reasoning_extra,
         projection_top_level=projection.top_level, projection_handles_reasoning=projection.handles_reasoning,
         reasoning_config=reasoning_config, caller_disabled=caller_disabled,
     )
-    if not projection.handles_reasoning:
-        # ``reasoning_config`` is already clamped to the OpenAI-compat wire by _build_call_kwargs.
-        from agent.reasoning_effort import generic_nested_reasoning
-        merged_extra.update(generic_nested_reasoning(reasoning_config))
     # Caller/task ``extra_body.reasoning`` (``auxiliary.<task>.reasoning_effort`` folds in here via
     # _get_task_extra_body) takes the same wire clamp: Hermes-only ``ultra`` never reaches the
     # OpenAI-compat wire from any aux task (#112010).
@@ -6477,6 +6473,19 @@ def _build_call_kwargs(
     reasoning_config = clamp_chat_reasoning(known_reasoning_floor(reasoning_config, provider_norm, effective_base, model, task), model, effective_base)
     projection = _project_provider_profile(
         provider, provider_norm, model, effective_base, reasoning_config, data_use_requirement(messages) | session_data_use())
+    if not projection.handles_reasoning:
+        # No profile owns reasoning on this route: send the generic fallback on the top-level
+        # wire, the same OpenAI-compatible knob profiles use. Nested ``extra_body.reasoning`` is
+        # rejected by strict gateways (``extra="forbid"``) with HTTP 422 (#136486).
+        # ``reasoning_config`` is already clamped to the wire levels by _build_call_kwargs
+        # (#136486).
+        from agent.reasoning_effort import generic_reasoning_effort
+        projection = projection._replace(
+            top_level={
+                **projection.top_level,
+                **generic_reasoning_effort(reasoning_config),
+            }
+        )
     kwargs.update(projection.top_level)
     merged_extra = _merge_aux_extra_body(extra_body, projection, reasoning_config, provider_norm, caller_disabled=caller_disabled)
     if "response_format" in merged_extra:

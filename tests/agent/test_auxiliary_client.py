@@ -2441,8 +2441,9 @@ class TestAuxiliaryTaskExtraBody:
         assert "reasoning_effort" not in kwargs
 
     @pytest.mark.parametrize("task", ["session_search", "moa_reference", "moa_aggregator"])
-    def test_generic_reasoning_fallback_clamps_ultra_for_auxiliary_and_moa_calls(self, task, monkeypatch):
-        """The OpenAI-compatible fallback must never put Hermes-only ``ultra`` on the wire."""
+    def test_generic_reasoning_fallback_uses_top_level_effort_and_clamps_ultra(self, task, monkeypatch):
+        """The unprofiled fallback must never put Hermes-only ``ultra`` on the wire, and must not
+        send the nested ``reasoning`` key a strict gateway rejects with HTTP 422 (#136486)."""
         from agent.auxiliary_client import _ProfileProjection, _build_call_kwargs
 
         monkeypatch.setattr(
@@ -2458,11 +2459,13 @@ class TestAuxiliaryTaskExtraBody:
             task=task,
         )
 
-        assert kwargs["extra_body"]["reasoning"] == {"enabled": True, "effort": "max"}
+        assert kwargs["reasoning_effort"] == "max"
+        assert "reasoning" not in kwargs.get("extra_body", {})
 
     def test_task_extra_body_reasoning_effort_ultra_is_clamped(self, monkeypatch):
-        """``auxiliary.<task>.reasoning_effort: ultra`` folds into ``extra_body.reasoning`` (the path
-        compression/title/vision/... use, with no reasoning_config) and must take the same clamp."""
+        """``auxiliary.<task>.reasoning_effort: ultra`` folds into the call's reasoning (the path
+        compression/title/vision/... use, with no reasoning_config) and must take the same clamp
+        on the wire, which for an unprofiled route is the top-level ``reasoning_effort``."""
         import agent.auxiliary_client as aux
         from agent.auxiliary_client import _build_call_kwargs, _get_task_extra_body
 
@@ -2478,7 +2481,8 @@ class TestAuxiliaryTaskExtraBody:
             task="session_search",
         )
 
-        assert kwargs["extra_body"]["reasoning"] == {"enabled": True, "effort": "max"}
+        assert kwargs["reasoning_effort"] == "max"
+        assert "reasoning" not in kwargs.get("extra_body", {})
 
     def test_profile_projection_receives_wire_clamped_effort(self, monkeypatch):
         """Profiles clamp only against their own narrower sets (or a catalog that may be cold), so
@@ -3022,6 +3026,25 @@ class TestAuxiliaryProviderProfileReasoning:
         assert kwargs["reasoning_effort"] == "high"
         assert "reasoning" not in kwargs.get("extra_body", {})
         assert "thinking" not in kwargs.get("extra_body", {})
+
+    @pytest.mark.parametrize(
+        "reasoning_config,expected",
+        [({"enabled": True, "effort": "ultra"}, "max"), ({"enabled": False}, "none")],
+    )
+    def test_unprofiled_route_sends_top_level_effort_not_nested_reasoning(self, reasoning_config, expected):
+        """A base_url-only caller has no profile, so its aux request must not carry the nested
+        ``reasoning`` key that strict gateways (``extra="forbid"``) reject with HTTP 422; the
+        documented top-level ``reasoning_effort`` is sent instead, with ``ultra`` clamped."""
+        kwargs = _build_call_kwargs(
+            "",
+            "my-model",
+            [{"role": "user", "content": "hi"}],
+            reasoning_config=reasoning_config,
+            base_url="https://llm.example.com/v1",
+        )
+
+        assert "reasoning" not in (kwargs.get("extra_body") or {})
+        assert kwargs["reasoning_effort"] == expected
 
 
 

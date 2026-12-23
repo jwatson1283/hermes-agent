@@ -459,14 +459,36 @@ def tokenhub_effort(requested: Optional[str]) -> str:
 def generic_nested_reasoning(reasoning_config: Optional[dict]) -> dict:
     """The OpenAI-compatible ``extra_body`` fallback for a route whose profile declares no
     reasoning shape: ``{}`` with no config, ``{"reasoning": {"enabled": False}}`` when disabled,
-    else ``{"reasoning": {"enabled": True, "effort": <effort or medium>}}``. Used by auxiliary
-    calls, and by a profile hook that wants that fallback (``handles_reasoning`` skips it for any
-    profile overriding ``build_api_kwargs_extras``)."""
+    else ``{"reasoning": {"enabled": True, "effort": <effort or medium>}}``.
+
+    Explicit opt-in only: a profile that wants the nested shape asks for it here. Auxiliary
+    calls and the LM Studio no-probe path use ``generic_reasoning_effort`` instead, because a
+    strict gateway (``extra="forbid"``) rejects the nested key with HTTP 422.
+    """
     if not reasoning_config or not isinstance(reasoning_config, dict):
         return {}
     if reasoning_config.get("enabled") is False:
         return {"reasoning": {"enabled": False}}
     return {"reasoning": {"enabled": True, "effort": reasoning_config.get("effort") or "medium"}}
+
+
+def generic_reasoning_effort(reasoning_config: Optional[dict]) -> dict:
+    """The OpenAI-compatible top-level ``reasoning_effort`` fallback for a route whose profile
+    declares no reasoning shape: ``{}`` with no config, ``{"reasoning_effort": "none"}`` when
+    disabled, else ``{"reasoning_effort": <effort or medium>}``.
+
+    The wire knob for auxiliary calls and for a profile with no probe of its own. A strict
+    OpenAI-compatible gateway (``extra="forbid"``) rejects the nested ``extra_body.reasoning``
+    key with HTTP 422 while accepting this documented one, so it replaces the nested default
+    (#136486). ``_build_call_kwargs`` clamps ``reasoning_config`` to the wire levels before
+    this runs, so Hermes-only ``ultra`` never arrives; ``none`` passes through unchanged and
+    ``known_reasoning_floor`` lifts it on routes that refuse a disable.
+    """
+    if not reasoning_config or not isinstance(reasoning_config, dict):
+        return {}
+    if reasoning_config.get("enabled") is False:
+        return {"reasoning_effort": "none"}
+    return {"reasoning_effort": reasoning_config.get("effort") or "medium"}
 
 
 def clamp_reasoning_config(

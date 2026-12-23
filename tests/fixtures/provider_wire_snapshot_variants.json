@@ -1149,12 +1149,6 @@
   "aux_options": {},
   "base_url": "https://llm.example.com/v1",
   "high": {
-   "extra_body": {
-    "reasoning": {
-     "effort": "high",
-     "enabled": true
-    }
-   },
    "messages": [
     {
      "content": "You are a test agent.",
@@ -1189,6 +1183,7 @@
     }
    ],
    "model": "my-model",
+   "reasoning_effort": "high",
    "temperature": 0.3,
    "timeout": 30.0,
    "tools": [
@@ -1214,11 +1209,6 @@
   },
   "model": "my-model",
   "off": {
-   "extra_body": {
-    "reasoning": {
-     "enabled": false
-    }
-   },
    "messages": [
     {
      "content": "You are a test agent.",
@@ -1253,6 +1243,7 @@
     }
    ],
    "model": "my-model",
+   "reasoning_effort": "none",
    "temperature": 0.3,
    "timeout": 30.0,
    "tools": [
@@ -1539,12 +1530,6 @@
   "aux_options": {},
   "base_url": "https://integrate.api.nvidia.com/v1",
   "high": {
-   "extra_body": {
-    "reasoning": {
-     "effort": "high",
-     "enabled": true
-    }
-   },
    "max_tokens": 1024,
    "messages": [
     {
@@ -1580,6 +1565,7 @@
     }
    ],
    "model": "nvidia/nemotron-3-super",
+   "reasoning_effort": "high",
    "temperature": 0.3,
    "timeout": 30.0,
    "tools": [
@@ -1605,11 +1591,6 @@
   },
   "model": "nvidia/nemotron-3-super",
   "off": {
-   "extra_body": {
-    "reasoning": {
-     "enabled": false
-    }
-   },
    "max_tokens": 1024,
    "messages": [
     {
@@ -1645,6 +1626,7 @@
     }
    ],
    "model": "nvidia/nemotron-3-super",
+   "reasoning_effort": "none",
    "temperature": 0.3,
    "timeout": 30.0,
    "tools": [

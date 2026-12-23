@@ -14,7 +14,7 @@ and disable local-server detection for Ollama, llama.cpp and vLLM.
 from typing import Any
 
 from agent.lmstudio_reasoning import resolve_lmstudio_effort
-from agent.reasoning_effort import generic_nested_reasoning
+from agent.reasoning_effort import generic_reasoning_effort
 from providers import register_provider
 from providers.base import ProviderProfile
 
@@ -45,9 +45,10 @@ class LMStudioProfile(ProviderProfile):
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """``supports_reasoning`` is true only when the model publishes a non-``off`` option;
         ``lmstudio_reasoning_options`` is the agent's cached probe of them. Auxiliary calls have no
-        probe (``None``) and keep the generic nested ``reasoning`` they always sent."""
+        probe (``None``), so they fall back to the top-level ``reasoning_effort`` a strict gateway
+        accepts instead of the nested shape they used to send."""
         if lmstudio_reasoning_options is None:
-            return generic_nested_reasoning(reasoning_config), {}
+            return {}, generic_reasoning_effort(reasoning_config)
         if not supports_reasoning:
             return {}, {}
         effort = resolve_lmstudio_effort(reasoning_config, lmstudio_reasoning_options)
