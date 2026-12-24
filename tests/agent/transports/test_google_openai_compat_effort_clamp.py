@@ -177,6 +177,21 @@ class TestBuildPaths:
         )
         _assert_no_unsupported(kwargs)
 
+    @pytest.mark.parametrize(
+        "mode",
+        [{"stream": True}, {"tools": [{"type": "function", "function": {"name": "get_weather"}}]}],
+        ids=["streaming", "tool-calling"],
+    )
+    def test_streaming_and_tool_calling_use_the_same_clamped_request(self, transport, mode):
+        kwargs = _build(
+            transport,
+            provider_name="gemini",
+            base_url=SHIM_BASE,
+            reasoning_config={"enabled": True, "effort": "xhigh"},
+            **mode,
+        )
+        _assert_no_unsupported(kwargs)
+
 
 class TestAuxiliaryBuilder:
     def test_aux_on_google_shim_clamps_reasoning_effort(self):
