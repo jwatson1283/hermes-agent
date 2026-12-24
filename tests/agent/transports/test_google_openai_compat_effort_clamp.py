@@ -4,6 +4,12 @@ Google rejects any level outside none/minimal/low/medium/high on …/v1beta/open
 low/medium/high on google.thinking_config.thinking_level, answering HTTP 400. One shared
 clamp in ``ChatCompletionsTransport._finish_kwargs`` covers every main build path; the
 auxiliary builder applies the same helper to the kwargs it assembles itself.
+
+The build-path matrix below exercises every ladder level through every carrier the main
+builders emit, plus overrides injected after the base config. Wire modes are covered too:
+streaming is a client-side knob (it never appears in the built kwargs), so the streaming
+and non-streaming builds must be byte-identical and equally clamped; tool-calling adds
+real tools to the same payload.
 """
 
 import json
@@ -16,14 +22,39 @@ from agent.transports.chat_completions import clamp_google_openai_compat_efforts
 from providers import get_provider_profile
 
 SHIM_BASE = "https://generativelanguage.googleapis.com/v1beta/openai"
+NATIVE_BASE = "https://generativelanguage.googleapis.com/v1beta"
 NON_GOOGLE_BASE = "https://api.openai.com/v1"
 MODEL = "gemini-3-flash-preview"
 UNSUPPORTED = {"xhigh", "max", "ultra"}
+
+# Every ladder level and the value Google's shim/three-level thinking carrier accepts.
+GOOGLE_EFFORTS = [
+    ("none", "none"),
+    ("minimal", "minimal"),
+    ("low", "low"),
+    ("medium", "medium"),
+    ("high", "high"),
+    ("xhigh", "high"),
+    ("max", "high"),
+    ("ultra", "high"),
+]
+GOOGLE_THINKING_LEVELS = [
+    ("none", "low"),
+    ("minimal", "low"),
+    ("low", "low"),
+    ("medium", "medium"),
+    ("high", "high"),
+    ("xhigh", "high"),
+    ("max", "high"),
+    ("ultra", "high"),
+]
+TOOL = {"type": "function", "function": {"name": "get_weather"}}
 
 
 @pytest.fixture
 def transport():
     import agent.transports.chat_completions
+
     return get_transport("chat_completions")
 
 
@@ -35,7 +66,16 @@ def _walk_efforts(value, path="$"):
     elif isinstance(value, list):
         for index, item in enumerate(value):
             yield from _walk_efforts(item, f"{path}[{index}]")
-    elif isinstance(value, str) and value in {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}:
+    elif isinstance(value, str) and value in {
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra",
+    }:
         yield path, value
 
 
@@ -56,20 +96,16 @@ def _build(transport, **params):
     )
 
 
+def _profile():
+    return get_provider_profile("custom")
+
+
+def _reasoning(effort):
+    return {"enabled": True, "effort": effort}
+
+
 class TestClampHelper:
-    @pytest.mark.parametrize(
-        "effort,expected",
-        [
-            ("none", "none"),
-            ("minimal", "minimal"),
-            ("low", "low"),
-            ("medium", "medium"),
-            ("high", "high"),
-            ("xhigh", "high"),
-            ("max", "high"),
-            ("ultra", "high"),
-        ],
-    )
+    @pytest.mark.parametrize("effort,expected", GOOGLE_EFFORTS)
     def test_reasoning_effort_is_clamped_to_google_levels(self, effort, expected):
         kwargs = {"reasoning_effort": effort}
         out = clamp_google_openai_compat_efforts(kwargs, SHIM_BASE)
@@ -113,6 +149,37 @@ class TestClampHelper:
         assert kwargs["reasoning_effort"] == "xhigh"
         assert kwargs["extra_body"]["reasoning"]["effort"] == "max"
 
+    def test_non_google_nested_thinking_config_is_untouched(self):
+        kwargs = {"extra_body": {"google": {"thinking_config": {"thinking_level": "xhigh"}}}}
+        out = clamp_google_openai_compat_efforts(kwargs, NON_GOOGLE_BASE)
+        assert out is kwargs
+        assert kwargs["extra_body"]["google"]["thinking_config"]["thinking_level"] == "xhigh"
+
+    def test_null_efforts_are_left_alone(self):
+        kwargs = {
+            "reasoning_effort": None,
+            "extra_body": {
+                "reasoning": {"enabled": True, "effort": None},
+                "google": {"thinking_config": {"thinking_level": None}},
+            },
+        }
+        out = clamp_google_openai_compat_efforts(kwargs, SHIM_BASE)
+        assert out is kwargs
+        assert kwargs["reasoning_effort"] is None
+        assert kwargs["extra_body"]["reasoning"]["effort"] is None
+        assert kwargs["extra_body"]["google"]["thinking_config"]["thinking_level"] is None
+
+    def test_unknown_effort_label_is_not_silently_remapped(self):
+        # The clamp remaps the documented ladder only; bespoke labels and null are left
+        # for the provider/SDK to validate rather than guessed at.
+        kwargs = {
+            "reasoning_effort": "bogus",
+            "extra_body": {"google": {"thinking_config": {"thinking_level": "bogus"}}},
+        }
+        out = clamp_google_openai_compat_efforts(kwargs, SHIM_BASE)
+        assert out["reasoning_effort"] == "bogus"
+        assert out["extra_body"]["google"]["thinking_config"]["thinking_level"] == "bogus"
+
     def test_trailing_slash_shim_base_is_recognized(self):
         kwargs = {"reasoning_effort": "xhigh"}
         out = clamp_google_openai_compat_efforts(kwargs, SHIM_BASE + "/")
@@ -121,42 +188,91 @@ class TestClampHelper:
     def test_native_gemini_base_is_not_the_shim(self):
         # Native Gemini REST/Vertex is not the OpenAI-compat shim and keeps its own carriers.
         kwargs = {"thinking_config": {"thinking_level": "xhigh"}, "tools": []}
-        out = clamp_google_openai_compat_efforts(kwargs, "https://generativelanguage.googleapis.com/v1beta")
+        out = clamp_google_openai_compat_efforts(kwargs, NATIVE_BASE)
         assert out is kwargs
         assert kwargs["thinking_config"]["thinking_level"] == "xhigh"
 
 
 class TestBuildPaths:
-    def test_profile_path_clamps_top_level_reasoning_effort(self, transport):
-        profile = get_provider_profile("custom")
+    @pytest.mark.parametrize("effort,expected", GOOGLE_EFFORTS)
+    def test_profile_path_clamps_every_reasoning_effort(self, transport, effort, expected):
         kwargs = _build(
             transport,
-            provider_profile=profile,
+            provider_profile=_profile(),
             base_url=SHIM_BASE,
-            reasoning_config={"enabled": True, "effort": "xhigh"},
+            reasoning_config=_reasoning(effort),
         )
-        assert kwargs["reasoning_effort"] == "high"
+        assert kwargs["reasoning_effort"] == expected
         _assert_no_unsupported(kwargs)
 
-    def test_legacy_path_clamps_every_reasoning_carrier(self, transport):
-        kwargs = _build(
-            transport,
-            provider_name="gemini",
-            base_url=SHIM_BASE,
-            reasoning_config={"enabled": True, "effort": "xhigh"},
-        )
-        assert kwargs["extra_body"]["extra_body"]["google"]["thinking_config"]["thinking_level"] == "high"
-        _assert_no_unsupported(kwargs)
-
-    def test_legacy_path_clamps_extra_body_reasoning(self, transport):
+    @pytest.mark.parametrize("effort,expected", GOOGLE_EFFORTS)
+    def test_legacy_extra_body_reasoning_carrier_clamps_every_level(self, transport, effort, expected):
         kwargs = _build(
             transport,
             provider_name="custom",
             base_url=SHIM_BASE,
             supports_reasoning=True,
-            reasoning_config={"enabled": True, "effort": "xhigh"},
+            reasoning_config=_reasoning(effort),
+        )
+        assert kwargs["extra_body"]["reasoning"]["effort"] == expected
+        _assert_no_unsupported(kwargs)
+
+    @pytest.mark.parametrize("level,expected", GOOGLE_THINKING_LEVELS)
+    def test_legacy_gemini_thinking_config_carrier_clamps_every_level(self, transport, level, expected):
+        kwargs = _build(
+            transport,
+            provider_name="gemini",
+            base_url=SHIM_BASE,
+            reasoning_config=_reasoning(level),
+        )
+        assert kwargs["extra_body"]["extra_body"]["google"]["thinking_config"]["thinking_level"] == expected
+        assert "reasoning_effort" not in kwargs
+        _assert_no_unsupported(kwargs)
+
+    def test_profile_override_top_level_reasoning_effort_is_clamped(self, transport):
+        kwargs = _build(
+            transport,
+            provider_profile=_profile(),
+            base_url=SHIM_BASE,
+            reasoning_config=_reasoning("low"),
+            request_overrides={"reasoning_effort": "xhigh"},
+        )
+        assert kwargs["reasoning_effort"] == "high"
+        _assert_no_unsupported(kwargs)
+
+    def test_profile_override_extra_body_reasoning_effort_sibling_is_clamped(self, transport):
+        kwargs = _build(
+            transport,
+            provider_profile=_profile(),
+            base_url=SHIM_BASE,
+            reasoning_config=_reasoning("low"),
+            request_overrides={"extra_body": {"reasoning_effort": "max"}},
+        )
+        assert kwargs["extra_body"]["reasoning_effort"] == "high"
+        _assert_no_unsupported(kwargs)
+
+    def test_profile_override_extra_body_reasoning_carrier_is_clamped(self, transport):
+        kwargs = _build(
+            transport,
+            provider_profile=_profile(),
+            base_url=SHIM_BASE,
+            reasoning_config=_reasoning("low"),
+            request_overrides={"extra_body": {"reasoning": {"effort": "ultra"}}},
         )
         assert kwargs["extra_body"]["reasoning"]["effort"] == "high"
+        _assert_no_unsupported(kwargs)
+
+    def test_profile_override_nested_google_thinking_level_is_clamped(self, transport):
+        kwargs = _build(
+            transport,
+            provider_profile=_profile(),
+            base_url=SHIM_BASE,
+            reasoning_config=_reasoning("low"),
+            request_overrides={
+                "extra_body": {"extra_body": {"google": {"thinking_config": {"thinking_level": "xhigh"}}}}
+            },
+        )
+        assert kwargs["extra_body"]["extra_body"]["google"]["thinking_config"]["thinking_level"] == "high"
         _assert_no_unsupported(kwargs)
 
     @pytest.mark.parametrize(
@@ -166,31 +282,81 @@ class TestBuildPaths:
             {"extra_body": {"reasoning_effort": "max"}},
             {"extra_body": {"extra_body": {"google": {"thinking_config": {"thinking_level": "xhigh"}}}}},
         ],
+        ids=["top-level", "extra-body-sibling", "nested-google"],
     )
     def test_request_overrides_cannot_reach_google_unclamped(self, transport, overrides):
         kwargs = _build(
             transport,
             provider_name="gemini",
             base_url=SHIM_BASE,
-            reasoning_config={"enabled": True, "effort": "high"},
+            reasoning_config=_reasoning("high"),
             request_overrides=overrides,
         )
         _assert_no_unsupported(kwargs)
 
+    def test_legacy_tool_calling_clamps_extra_body_reasoning(self, transport):
+        kwargs = _build(
+            transport,
+            provider_name="custom",
+            base_url=SHIM_BASE,
+            supports_reasoning=True,
+            reasoning_config=_reasoning("xhigh"),
+            tools=[TOOL],
+        )
+        assert kwargs["extra_body"]["reasoning"]["effort"] == "high"
+        assert kwargs["tools"] == [TOOL]
+        _assert_no_unsupported(kwargs)
+
+    def test_streaming_and_non_streaming_builds_are_identical_and_clamped(self, transport):
+        # Streaming is a client-side knob, not a build-time branch: the built kwargs must
+        # not carry a stream key and must be identical for both wire modes.
+        common = {
+            "provider_profile": _profile(),
+            "base_url": SHIM_BASE,
+            "reasoning_config": _reasoning("xhigh"),
+        }
+        non_stream = _build(transport, **common)
+        stream = _build(transport, stream=True, **common)
+        assert stream == non_stream
+        assert "stream" not in stream
+        assert non_stream["reasoning_effort"] == "high"
+        _assert_no_unsupported(non_stream)
+
     @pytest.mark.parametrize(
         "mode",
-        [{"stream": True}, {"tools": [{"type": "function", "function": {"name": "get_weather"}}]}],
-        ids=["streaming", "tool-calling"],
+        [{"tools": [TOOL]}, {"stream": True, "tools": [TOOL]}],
+        ids=["tool-calling", "streaming-tool-calling"],
     )
-    def test_streaming_and_tool_calling_use_the_same_clamped_request(self, transport, mode):
+    def test_tool_calling_wire_modes_clamp_the_profile_request(self, transport, mode):
+        kwargs = _build(
+            transport,
+            provider_profile=_profile(),
+            base_url=SHIM_BASE,
+            reasoning_config=_reasoning("xhigh"),
+            **mode,
+        )
+        assert kwargs["reasoning_effort"] == "high"
+        assert kwargs["tools"] == [TOOL]
+        _assert_no_unsupported(kwargs)
+
+    def test_non_google_profile_build_is_not_clamped(self, transport):
+        kwargs = _build(
+            transport,
+            provider_profile=_profile(),
+            base_url=NON_GOOGLE_BASE,
+            reasoning_config=_reasoning("xhigh"),
+        )
+        assert kwargs["reasoning_effort"] == "xhigh"
+
+    def test_native_gemini_build_keeps_its_native_thinking_carrier(self, transport):
         kwargs = _build(
             transport,
             provider_name="gemini",
-            base_url=SHIM_BASE,
-            reasoning_config={"enabled": True, "effort": "xhigh"},
-            **mode,
+            base_url=NATIVE_BASE,
+            reasoning_config=_reasoning("xhigh"),
         )
-        _assert_no_unsupported(kwargs)
+        assert kwargs["extra_body"]["thinking_config"]["thinkingLevel"] == "high"
+        assert "reasoning_effort" not in kwargs
 
 
 class TestAuxiliaryBuilder:
@@ -199,10 +365,37 @@ class TestAuxiliaryBuilder:
             provider="custom",
             model=MODEL,
             messages=[{"role": "user", "content": "hi"}],
-            reasoning_config={"enabled": True, "effort": "xhigh"},
+            reasoning_config=_reasoning("xhigh"),
             base_url=SHIM_BASE,
             task="title",
         )
+        assert kwargs["reasoning_effort"] == "high"
+        _assert_no_unsupported(kwargs)
+
+    def test_aux_on_google_shim_clamps_nested_extra_body_carrier(self):
+        kwargs = _build_call_kwargs(
+            provider="custom",
+            model=MODEL,
+            messages=[{"role": "user", "content": "hi"}],
+            reasoning_config=_reasoning("high"),
+            extra_body={"extra_body": {"google": {"thinking_config": {"thinking_level": "xhigh"}}}},
+            base_url=SHIM_BASE,
+            task="title",
+        )
+        assert kwargs["extra_body"]["extra_body"]["google"]["thinking_config"]["thinking_level"] == "high"
+        _assert_no_unsupported(kwargs)
+
+    def test_aux_on_google_shim_clamps_double_nested_reasoning_sibling(self):
+        kwargs = _build_call_kwargs(
+            provider="custom",
+            model=MODEL,
+            messages=[{"role": "user", "content": "hi"}],
+            reasoning_config=_reasoning("high"),
+            extra_body={"extra_body": {"reasoning_effort": "max"}},
+            base_url=SHIM_BASE,
+            task="title",
+        )
+        assert kwargs["extra_body"]["extra_body"]["reasoning_effort"] == "high"
         _assert_no_unsupported(kwargs)
 
     def test_aux_on_non_google_route_keeps_xhigh(self):
@@ -210,7 +403,7 @@ class TestAuxiliaryBuilder:
             provider="custom",
             model="gpt-5",
             messages=[{"role": "user", "content": "hi"}],
-            reasoning_config={"enabled": True, "effort": "xhigh"},
+            reasoning_config=_reasoning("xhigh"),
             base_url=NON_GOOGLE_BASE,
             task="title",
         )
