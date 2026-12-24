@@ -66,6 +66,44 @@ describe('buildToolView image handling', () => {
   })
 })
 
+describe('buildToolView image_generate failure title', () => {
+  it('titles a refused generation as a failure rather than a finished image', () => {
+    const view = buildToolView(
+      part({
+        toolName: 'image_generate',
+        args: { prompt: 'a cat with a blue umbrella' },
+        isError: true,
+        result: { error: 'OpenAI image generation failed: Error code: 401' }
+      }),
+      ''
+    )
+
+    expect(view.status).toBe('error')
+    expect(view.title).toBe('Failed to generate image')
+  })
+
+  it('keeps the completed title when an image came back', () => {
+    const view = buildToolView(
+      part({
+        toolName: 'image_generate',
+        args: { prompt: 'a cat with a blue umbrella' },
+        result: { success: true, image_url: 'data:image/png;base64,AAAA' }
+      }),
+      ''
+    )
+
+    expect(view.status).toBe('success')
+    expect(view.title).toBe('Generated image')
+  })
+
+  it('keeps the pending title while the request is in flight', () => {
+    const view = buildToolView(part({ toolName: 'image_generate', args: { prompt: 'a cat' }, result: undefined }), '')
+
+    expect(view.status).toBe('running')
+    expect(view.title).toBe('Generating image')
+  })
+})
+
 describe('buildToolView terminal exit-code status', () => {
   const terminal = (result: Record<string, unknown>) => buildToolView(part({ result, toolName: 'terminal' }), '')
 

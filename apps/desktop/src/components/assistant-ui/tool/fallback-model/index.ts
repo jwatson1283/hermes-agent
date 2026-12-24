@@ -1530,9 +1530,15 @@ export function buildToolView(part: ToolPart, inlineDiff: string): ToolView {
 
   const unavailable = part.result === undefined && part.completedAt !== undefined
 
+  // The row's own status decides, so the title and the error mark never
+  // disagree: a refused generation must not inherit the completed wording.
+  const imageGenerateFailed = part.toolName === 'image_generate' && part.result !== undefined && status !== 'success'
+
   const title = unavailable
     ? translateNow(part.interrupted ? 'assistant.tool.resultInterrupted' : 'assistant.tool.resultUnavailable')
-    : titleParts.title
+    : imageGenerateFailed
+      ? translateNow('assistant.tool.titles.image_generate.failed')
+      : titleParts.title
 
   const titleEnriched = title !== baseTitle
   const baseSubtitle = error || toolSubtitle(part, argsRecord, resultRecord)

@@ -162,6 +162,7 @@
   "assistant.thread.responseStopped": ["ar","ja","ru","zh","zh-hant"],
   "assistant.thread.scrollToBottom": ["ja","zh-hant"],
   "assistant.tool.actions.failedToOpen": ["ar"],
+  "assistant.tool.titles.image_generate.failed": ["ar","de","es","fr","ja","ru","zh","zh-hant"],
   "billingBlock.addCredits": ["ar"],
   "billingBlock.dismiss": ["ar"],
   "billingBlock.fallbackMessage": ["ar"],

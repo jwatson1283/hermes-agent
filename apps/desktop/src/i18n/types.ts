@@ -100,6 +100,9 @@ interface ToolTitleCopy {
   done: string
   pending: string
   pendingAction: string
+  /** Failure wording, when the tool has one; the row's status decides whether
+   *  it is used, so a refused call never inherits the completed wording. */
+  failed?: string
 }
 
 interface ModeOptionCopy {
