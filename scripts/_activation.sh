@@ -19,26 +19,89 @@
 # stale, and so does an install that did not build the test environment:
 # every environment this library composes includes it.
 
+# hermes_worktree_install_pending REPO: 0 when setup-hermes.sh would build a
+# fresh install for REPO, 1 when it already has one (or REPO is not a linked
+# worktree). A linked worktree has its own install key -- the sha256 of its
+# path -- so it can never share the main checkout's install; on a nearly full
+# disk that cost is invisible from `source ./activate`. The probe goes through
+# pm.environments.install_state_dir, the same key setup uses, so it cannot
+# drift from the install it predicts.
+hermes_worktree_install_pending() {
+    local repo="$1" gitdir state python
+    [ -f "$repo/.git" ] || return 1
+    gitdir="$(git -C "$repo" rev-parse --git-dir 2>/dev/null)" || return 1
+    case "$gitdir" in */worktrees/*) ;; *) return 1 ;; esac
+    hermes_activation_current "$repo" && return 1
+    python="$(hermes_bootstrap_python "$repo")" || return 0
+    state="$(PYTHONPATH="$repo" "$python" -c '
+import sys
+from pathlib import Path
+from pm.environments import install_state_dir
+print(install_state_dir(Path(sys.argv[1])))
+' "$repo" 2>/dev/null)" || return 0
+    [ -n "$state" ] && [ -d "$state" ] && return 1
+    return 0
+}
+
+# hermes_warn_worktree_install REPO: say so before setup spends ~1 GB on a
+# linked worktree that has no install yet. Stated up front instead of silent.
+hermes_warn_worktree_install() {
+    hermes_worktree_install_pending "$1" || return 0
+    printf '%s\n' "warning: $1 is a linked git worktree with no tool install yet; setup-hermes.sh will build a separate install for it (~1 GB, several minutes) instead of sharing the main checkout's. Check free space first." >&2
+}
+
 # hermes_sync REPO [--test-environment[=EXTRAS]]: run setup in a child, so a
 # failure cannot exit or half-change the caller's shell and setup never
 # republishes launchers or shell config. Progress goes to stderr.
 hermes_sync() {
     local repo="$1" test_environment="${2:---test-environment}"
+    hermes_warn_worktree_install "$repo"
     (
         unset PYTHONHOME PYTHONPATH VIRTUAL_ENV
         bash "$repo/setup-hermes.sh" --runtime-only "$test_environment"
     ) >&2
 }
 
+# hermes_data_root HERMES_HOME: the data root a home belongs to.
+# Mirrors hermes_constants._hermes_root_of (the rule pm.environments.store_root
+# applies): a home under the native root is that root, and <root>/profiles/<name>
+# folds back to <root>; anything else is its own root. The shell cannot call
+# Python here, so this is the same rule re-expressed -- structural, not a regex
+# over the path shape. _is_hermes_profiles_root / _HERMES_HOME_MARKERS are a
+# stricter *profile detection* layer used elsewhere; get_default_hermes_root does
+# not consult them, so the store fold stays structural too.
+hermes_data_root() {
+    local home="${1:-}" native="${HOME}/.hermes" parent name
+    [ -n "$home" ] || { printf '%s\n' "$native"; return 0; }
+    case "$home" in
+        "$native"/*)
+            # Under the native root (default home, or a profile of it): the root.
+            printf '%s\n' "$native"
+            return 0
+            ;;
+    esac
+    # <root>/profiles/<name> -- the only suffix pm folds. Parameter expansion,
+    # not dirname/basename: this runs on every bootstrap and forks nothing.
+    parent=${home%/*}
+    [ "$parent" = "$home" ] && parent=""
+    name=${parent##*/}
+    if [ -n "$parent" ] && [ "$name" = "profiles" ]; then
+        printf '%s\n' "${parent%/*}"
+        return 0
+    fi
+    printf '%s\n' "$home"
+}
+
 # hermes_bootstrap_python REPO: print the interpreter that can run pm before
 # any dependency is importable. It only emits the environment; it installs nothing.
 hermes_bootstrap_python() {
-    local repo="$1" store candidate
+    local repo="$1" store candidate root
     for candidate in "$repo/.venv/bin/python" "$repo/.venv/Scripts/python.exe" \
                      "$repo/venv/bin/python" "$repo/venv/Scripts/python.exe"; do
         [ -x "$candidate" ] && { printf '%s\n' "$candidate"; return 0; }
     done
-    for store in "${HERMES_RUNTIME_DIR:-}" "$repo/../tools" "${HERMES_HOME:-$HOME/.hermes}/tools"; do
+    root=$(hermes_data_root "${HERMES_HOME:-}")
+    for store in "${HERMES_RUNTIME_DIR:-}" "$repo/../tools" "$root/tools"; do
         [ -n "$store" ] || continue
         for candidate in "$store"/python-*/bin/python3 "$store"/python-*/python.exe \
                          "$store"/python-*/bin/python "$store"/python-*/bin/python.exe; do
