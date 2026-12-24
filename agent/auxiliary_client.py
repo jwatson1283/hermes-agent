@@ -6509,6 +6509,10 @@ def _build_call_kwargs(
     # Conversation affinity (OpenCode relay, opt-in custom-provider header) — same key as the main
     # turn so compression/title/vision calls stay on the conversation's warm backend.
     from agent.opencode_affinity import merge_session_affinity_headers
+    # The aux builder has its own projection path and never reaches the transport tail, so apply
+    # the same shared Google clamp here (aux on a /openai Google base still sends xhigh/max).
+    from agent.transports.chat_completions import clamp_google_openai_compat_efforts
+    clamp_google_openai_compat_efforts(kwargs, effective_base)
     return merge_session_affinity_headers(kwargs, provider, base_url, _runtime_main_value("session_id") or None)
 
 

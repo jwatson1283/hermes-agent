@@ -331,14 +331,72 @@ def _base_kwargs(model: str, sanitized: list, tools: Any, params: dict, profile:
     return api_kwargs
 
 
+# Google's OpenAI-compat endpoint (…/v1beta/openai) accepts exactly five reasoning levels
+# and only three thinking levels; xhigh/max are Hermes wire levels that Google answers with
+# HTTP 400 ("Invalid reasoning_effort: max. Valid values are: high, low, medium, minimal, none").
+# The Google-namespaced thinking carrier is low/medium/high even when reasoning_effort is five wide.
+GOOGLE_OPENAI_COMPAT_EFFORTS: tuple[str, ...] = ("none", "minimal", "low", "medium", "high")
+GOOGLE_THINKING_LEVELS: tuple[str, ...] = ("low", "medium", "high")
+
+
+def _clamp_google_effort_tree(node: Any) -> None:
+    """Clamp every reasoning/thinking effort field under ``node`` (mutates in place).
+
+    Walks the extra_body subtree at any depth so a request override or extra-body addition can
+    inject an unsupported value into the top-level ``reasoning_effort``, ``extra_body.reasoning.effort``,
+    ``extra_body.reasoning_effort`` or the Google-namespaced
+    ``extra_body.extra_body.google.thinking_config.thinking_level`` carrier without the builder
+    knowing which path produced it. ``thinkingBudget`` (a token budget, not an effort name) is
+    deliberately not rewritten: changing it would alter decoding semantics, not the level.
+    """
+    if isinstance(node, dict):
+        reasoning = node.get("reasoning")
+        if isinstance(reasoning, dict) and isinstance(reasoning.get("effort"), str):
+            reasoning["effort"] = clamp_effort(reasoning["effort"], GOOGLE_OPENAI_COMPAT_EFFORTS)
+        thinking_config = node.get("thinking_config")
+        if isinstance(thinking_config, dict):
+            for key in ("thinking_level", "thinkingLevel"):
+                if isinstance(thinking_config.get(key), str):
+                    thinking_config[key] = clamp_effort(thinking_config[key], GOOGLE_THINKING_LEVELS)
+        if isinstance(node.get("reasoning_effort"), str):
+            node["reasoning_effort"] = clamp_effort(node["reasoning_effort"], GOOGLE_OPENAI_COMPAT_EFFORTS)
+        for key, value in node.items():
+            _clamp_google_effort_tree(value)
+    elif isinstance(node, list):
+        for item in node:
+            _clamp_google_effort_tree(item)
+
+
+def clamp_google_openai_compat_efforts(api_kwargs: dict[str, Any], base_url: Any) -> dict[str, Any]:
+    """Clamp reasoning/thinking effort to the set Google accepts on its OpenAI-compat shim.
+
+    The single shared clamp for every build path (streaming, non-streaming, tool-calling,
+    retries and cache replay all send the kwargs built here) and for auxiliary calls. Routes
+    that are not the Google shim are returned untouched, so other providers keep their own
+    vocabularies and no behavior changes off this endpoint. In-range values pass through
+    unchanged; out-of-range values are reduced to the nearest supported bound, never raised.
+    """
+    if not _is_gemini_openai_compat_base_url(base_url):
+        return api_kwargs
+    if isinstance(api_kwargs.get("reasoning_effort"), str):
+        api_kwargs["reasoning_effort"] = clamp_effort(
+            api_kwargs["reasoning_effort"], GOOGLE_OPENAI_COMPAT_EFFORTS)
+    extra_body = api_kwargs.get("extra_body")
+    if isinstance(extra_body, dict):
+        _clamp_google_effort_tree(extra_body)
+    return api_kwargs
+
+
 def _finish_kwargs(api_kwargs: dict[str, Any], sanitized: list, params: dict, compat) -> dict[str, Any]:
-    """Tail shared by both build paths: content-addressed prompt_cache_key, then return."""
+    """Tail shared by both build paths: content-addressed prompt_cache_key, the Google shim's
+    effort clamp (when the route is the OpenAI-compat endpoint), then return."""
     _add_prompt_cache_key(
         api_kwargs, messages=sanitized, tools=api_kwargs.get("tools"), supports_prompt_cache_key=compat.prompt_cache_key,
         session_id=params.get("session_id"), cache_scope_id=params.get("cache_scope_id"),
     )
     for name in compat.unsupported_params:
         api_kwargs.pop(name, None)
+    clamp_google_openai_compat_efforts(api_kwargs, params.get("base_url"))
     return api_kwargs
 
 
