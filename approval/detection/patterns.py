@@ -933,6 +933,17 @@ _CONTENT_RULE_DESCRIPTIONS = frozenset({
     "upload a secret or credential file via curl/wget (possible exfiltration)",
     "pipe a credential file into a curl/wget upload (possible exfiltration)",
     "invisible or bidirectional Unicode control character (possible obfuscation)",
+    "process termination (kill/pkill/killall)",
+    # The kill family's specific rules are content-level too: they surface when a rule earlier in
+    # the command is already approved, so an allowlisted rm cannot wave a `pkill -9` through.
+    "kill all processes",
+    "force kill processes",
+    "force kill processes (killall -KILL)",
+    "force kill processes (killall -s KILL)",
+    "kill processes by regex (killall -r)",
+    "kill hermes/gateway process (self-termination)",
+    "kill process via pgrep/pidof expansion (self-termination)",
+    "kill process via backtick pgrep/pidof expansion (self-termination)",
 })
 
 # Descriptions whose blast radius is the OPERATOR's own work rather than anything the session
@@ -1831,6 +1842,241 @@ def _quoted_text_is_executed(variant: str, pattern_re: "re.Pattern[str] | _PipeR
     return False
 
 
+# ---- process termination ------------------------------------------------------
+#
+# `kill`, `pkill`, `killall` and their batch forms reached execution with no approval at all:
+# the family was absent from DANGEROUS_PATTERNS. The classification line is blast radius, not
+# the verb. A literal pid other than 1 is one process, and the existing safe case is a worker
+# reaping a pid it started (`kill 12345`); a name, a regex, a `-f` pattern or an expansion the
+# caller did not show us selects whatever matches, and PID 1 is init. So a literal pid other
+# than 1 stays safe and everything else in the family is dangerous.
+#
+# The one exception is a token that names a process *this* process spawned
+# (`kill $CHILD_PID`) or that the shell itself reports (`kill $!`, the most recent background
+# job). Static analysis cannot prove ownership, so the allow is scoped to those names and
+# documented as such: the runtime proof (the gate comparing /proc/<pid>/stat's ppid) belongs in
+# gate.py, which this card does not own. Anything that is not a literal pid and not one of those
+# names stays dangerous -- `kill $TARGET` must not read as safe.
+
+_PROCESS_TERMINATION_DESCRIPTION = "process termination (kill/pkill/killall)"
+_KILL_EXECUTABLES = frozenset({"kill", "pkill", "killall"})
+_KILL_INFORMATIONAL_FLAGS = frozenset({"-l", "--list", "-V", "--version", "--help"})
+_KILL_OPTION_ARGUMENT_FLAGS = frozenset({"-s", "--signal"})
+_CHILD_PID_VARIABLE_RE = re.compile(r"(?i)^(?:[a-z0-9_]*_)?child_?pid(?:[_0-9]*)$")
+_DECIMAL_PID_RE = re.compile(r"^[0-9]+$")
+_KILL_WORD_RE = re.compile(r"\b(?:kill|pkill|killall)\b", re.IGNORECASE)
+# `find … -exec kill` runs the verb once per match, so the batch shape is dangerous even though
+# no target is visible in the command string. Decided on the tokenized operands, not a raw regex,
+# so a quoted `echo "find . -exec kill {}"` (prose) does not read as an execution.
+
+def _find_exec_kills(operands: list[str]) -> bool:
+    """True when a `find … -exec[-dir] <kill>` shape terminates one process per match."""
+    for index, operand in enumerate(operands):
+        if operand not in ("-exec", "-execdir"):
+            continue
+        if index + 1 < len(operands) and os.path.basename(operands[index + 1]).lower() in _KILL_EXECUTABLES:
+            return True
+    return False
+
+
+# xargs options that take a value; the rest are flags, and the next non-flag word is the program.
+_XARGS_OPTION_ARG_FLAGS = frozenset({"-I", "-n", "-P", "-s", "-d", "-E", "-R", "-L", "-a"})
+# Descriptions the kill family already rules on specifically. When one matches, the general rule
+# below must not report a second finding for the same termination -- the gate would otherwise ask
+# twice for `pkill -9 firefox`. Scanned from the full compiled set, so the content-rule pass
+# suppresses the duplicate there too.
+_KILL_FAMILY_SPECIFIC_DESCRIPTIONS = frozenset({
+    "kill all processes",
+    "force kill processes",
+    "force kill processes (killall -KILL)",
+    "force kill processes (killall -s KILL)",
+    "kill processes by regex (killall -r)",
+    "kill hermes/gateway process (self-termination)",
+    "kill process via pgrep/pidof expansion (self-termination)",
+    "kill process via backtick pgrep/pidof expansion (self-termination)",
+})
+# A trailing `#` comment is shell data, not an operand: `kill 12345 # reap child` must not
+# read as a name target just because the comment mentions one. `_iter_top_level_shell_segments`
+# already splits comments out of the segments, so no separate stripping is needed -- stripping
+# the whole command first would drop every segment after the first comment.
+
+
+def _is_spawned_child_reference(token: str) -> bool:
+    """True for a token that names a process this shell invocation spawned.
+
+    `$CHILD_PID` and `${CHILD_PID}` reduce to the same name here, and `$!`/`${!}` is the pid of
+    the most recent background job started by the current shell -- a child by shell definition,
+    not a naming convention. A default/alternate-value suffix (`${CHILD_PID:-1}`) is NOT exempt:
+    the default is a pid the caller chose, and `kill ${CHILD_PID:-1}` would otherwise be an
+    exemption for killing init. `$$` (this shell) and `$PPID` (its parent) are not exempt, and
+    anything with a command substitution (``$()``, a backtick) is a value we cannot inspect and
+    is not exempt.
+    """
+    text = token.strip()
+    if "`" in text or "$(" in text:
+        return False
+    if text.startswith("${") and text.endswith("}"):
+        inner = text[2:-1]
+        # A variable name cannot contain ':' or '-', so their presence means a default/alternate
+        # value or an operator expression, not a plain name.
+        if ":" in inner or "-" in inner:
+            return False
+    elif text.startswith("$"):
+        inner = text[1:]
+    else:
+        return False
+    return inner == "!" or _CHILD_PID_VARIABLE_RE.fullmatch(inner) is not None
+
+
+def _peel_kill_command(words: list[str]) -> tuple[str, list[str]] | None:
+    """Return (executable, operands) for the real command after peeling wrappers, or None.
+
+    Shares the wrapper tables with the rest of detection so `sudo -u bob kill`, `env FOO=1 kill`,
+    `timeout 5 kill`, `nice -n 5 kill`, `chroot /srv kill` and `busybox kill` all resolve to the
+    verb instead of being misread as its argument.
+    """
+    index, total = 0, len(words)
+    while index < total:
+        word = words[index]
+        name = os.path.basename(word).lower()
+        if name in ("busybox", "toybox"):
+            # busybox/toolix pick the applet from the next word
+            index += 1
+            continue
+        if name not in _COMMAND_WRAPPER_WORDS:
+            return word, words[index + 1:]
+        index += 1
+        options_with_arg = _COMMAND_WRAPPER_OPTIONS_WITH_ARG.get(name, ())
+        non_executing = _COMMAND_WRAPPER_NON_EXECUTING_OPTIONS.get(name, ())
+        if name == "env":
+            # `env VAR=VAL cmd`: assignments are data, not options
+            while index < total and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=\S*", words[index]):
+                index += 1
+        while index < total and words[index].startswith("-"):
+            option = words[index]
+            if option == "--":
+                index += 1
+                break
+            if option in options_with_arg:
+                index += 2  # the option's operand is data, not the command
+                continue
+            if option in non_executing:
+                index += 1
+                continue
+            index += 1  # a flag without an operand
+        index += _COMMAND_WRAPPER_POSITIONAL_ARGS.get(name, 0)
+        if index > total:
+            return None
+    if index >= total:
+        return None
+    return words[index], words[index + 1:]
+
+
+def _kill_family_fires(executable: str, operands: list[str]) -> bool:
+    """True when a kill-family invocation terminates something the literal-pid rule exempts."""
+    name = os.path.basename(executable).lower()
+    if name not in _KILL_EXECUTABLES:
+        return False
+
+    targets: list[str] = []
+    index = 0
+    while index < len(operands):
+        token = operands[index]
+        if token == "--":
+            targets.extend(operands[index + 1:])
+            break
+        if token in _KILL_INFORMATIONAL_FLAGS:
+            # `kill -l`, `killall -V`: print a list or a version and touch nothing
+            return False
+        if token.startswith("-") and token != "-":
+            if token in _KILL_OPTION_ARGUMENT_FLAGS:
+                index += 2  # the signal name/number is an option operand, not a target
+                continue
+            index += 1
+            continue
+        targets.append(token)
+        index += 1
+
+    if not targets:
+        # No target: `kill` with no pid is a usage error, and the informational flags return
+        # above. Nothing is terminated.
+        return False
+
+    if name == "kill":
+        for target in targets:
+            if _is_spawned_child_reference(target):
+                continue
+            if _DECIMAL_PID_RE.fullmatch(target) and int(target) != 1:
+                # One specific pid: the existing safe case, a worker reaping a pid it started
+                continue
+            return True  # a name, pattern, wildcard or PID 1 is a broader selection
+        return False
+
+    # pkill/killall select by name or pattern; even a numeric operand is a name to them, and
+    # any target is a batch selection.
+    return True
+
+
+def _xargs_kills(words: list[str]) -> bool:
+    """True when `xargs … kill …` runs the kill verb on the stream's pids/names."""
+    index, total = 0, len(words)
+    while index < total and os.path.basename(words[index]).lower() == "xargs":
+        index += 1
+        while index < total and words[index].startswith("-"):
+            option = words[index]
+            if option == "--":
+                index += 1
+                break
+            index += 2 if option in _XARGS_OPTION_ARG_FLAGS and "=" not in option else 1
+        if index >= total:
+            return False
+        return os.path.basename(words[index]).lower() in _KILL_EXECUTABLES
+    return False
+
+
+def _process_termination_finding(command: str) -> str | None:
+    """Return the process-termination key when a kill-family command is not a literal single pid."""
+    if not _KILL_WORD_RE.search(command):
+        return None
+    # Segments are split by the scanner, which drops comments, so a comment on one line cannot
+    # hide a kill on a later line and comment text cannot add or remove operands.
+    for segment in _iter_top_level_shell_segments(command):
+        if not _KILL_WORD_RE.search(segment):
+            continue
+        tokens = _shell_segment_tokens(segment, 0)
+        if not tokens:
+            continue
+        peeled = _peel_kill_command(tokens)
+        if peeled is None:
+            continue
+        executable, operands = peeled
+        name = os.path.basename(executable).lower()
+        if name == "xargs":
+            if _xargs_kills(tokens):
+                return _PROCESS_TERMINATION_DESCRIPTION
+            continue
+        if name == "find" and _find_exec_kills(operands):
+            return _PROCESS_TERMINATION_DESCRIPTION
+        if name not in _KILL_EXECUTABLES:
+            continue
+        if _kill_family_fires(executable, operands):
+            return _PROCESS_TERMINATION_DESCRIPTION
+    return None
+
+
+def _kill_family_specific_match(command_lower: str) -> bool:
+    """True when a specific kill-family rule already describes this command.
+
+    The general rule must not report a second finding for the same termination, and the gate
+    would otherwise ask twice. Scans the full compiled set (not the `only` filter) so the
+    content-rule pass suppresses the duplicate there too.
+    """
+    return any(
+        description in _KILL_FAMILY_SPECIFIC_DESCRIPTIONS and pattern_re.search(command_lower)
+        for pattern_re, description in DANGEROUS_PATTERNS_COMPILED
+    )
+
+
 def _iter_dangerous_descriptions(command: str, only: frozenset[str] | None = None):
     """Yield the description (= pattern key) of every dangerous match, in detection order; may repeat.
     *only* restricts the scan to those pattern rules and skips the parser-limit, execution-flag and
@@ -1852,6 +2098,13 @@ def _iter_dangerous_descriptions(command: str, only: frozenset[str] | None = Non
     for command_variant in _command_detection_variants(command, capped=capped):
         command_lower = _lower_preserving_flags(command_variant)
         masked_lower: str | None = None
+        # A specific kill-family rule already describes this command, so the general rule must
+        # not add a second finding for the same termination. Scanned per comment-free segment:
+        # a comment mentioning a specific rule must not suppress it for a real kill.
+        specific_kill = any(
+            _KILL_WORD_RE.search(segment) and _kill_family_specific_match(segment)
+            for segment in _iter_top_level_shell_segments(command_variant)
+        )
         for pattern_re, description in patterns:
             if description in _QUOTE_MASKED_DANGEROUS_DESCRIPTIONS or description == _PS_PIPE_ALIAS_DESCRIPTION:
                 if masked_lower is None:
@@ -1870,6 +2123,10 @@ def _iter_dangerous_descriptions(command: str, only: frozenset[str] | None = Non
                     yield description
             elif pattern_re.search(command_lower):
                 yield description
+        if not specific_kill:
+            kill_description = _process_termination_finding(command_variant)
+            if kill_description is not None and (only is None or kill_description in only):
+                yield kill_description
     if capped and only is None:
         yield _PARSER_LIMIT_DESCRIPTION
     if only is not None:

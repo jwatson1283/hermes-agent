@@ -103,18 +103,25 @@ class TestGitForcePushScope:
 
     @pytest.mark.parametrize("command", [
         "git push -q origin HEAD:wo/x && grep -f patterns.txt log",
-        "git push origin main; pkill -f stale-watcher",
         "git push origin main | grep -f patterns.txt",
         "git push origin main && grep -f patterns.txt log",
         "git push --quiet origin main && git log -f",
         "git push -q 2>&1 | grep -f patterns.txt",
-        "git push origin main >| log; pkill -f stale-watcher",
         "git push -o 'a;b' origin main && grep -f patterns.txt",
         "git push -o a\\;b origin main && grep -f patterns.txt",
     ])
     def test_a_later_command_flag_is_not_a_force_push(self, command):
         dangerous, _key, description = detect_dangerous_command(command)
         assert dangerous is False, f"{command!r} -> {description!r}"
+
+    def test_a_later_pkill_is_a_termination_not_a_force_push(self):
+        """A later pkill is dangerous for the kill reason, not as a force push."""
+        dangerous, key, description = detect_dangerous_command(
+            "git push origin main; pkill -f stale-watcher"
+        )
+        assert dangerous is True
+        assert key == "process termination (kill/pkill/killall)"
+        assert "force" not in description.lower()
 
 
 @pytest.mark.parametrize("unit", [">&", "&>", ">|", "'a' ", '"a" ', "'", '"', "\\", "-c "])

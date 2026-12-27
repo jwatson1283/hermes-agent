@@ -849,10 +849,11 @@ class TestGatewayProtection:
         assert "stop/restart" in desc
 
 
-    def test_pkill_unrelated_not_flagged(self):
-        """pkill targeting unrelated processes should not be flagged."""
-        dangerous, _key, _desc = detect_dangerous_command("pkill -f nginx")
-        assert dangerous is False
+    def test_pkill_is_process_termination(self):
+        """pkill selects by pattern, so it can hit unrelated processes (t_c6fa18db)."""
+        dangerous, key, _desc = detect_dangerous_command("pkill -f nginx")
+        assert dangerous is True
+        assert key == "process termination (kill/pkill/killall)"
 
 
 
