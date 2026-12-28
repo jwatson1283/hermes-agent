@@ -14,7 +14,7 @@ This plugin connects Hermes to it and makes it work from chat:
 
 - **Two settings.** The Pinky URL and token; no MCP config to write.
 - **Approvals wait instead of failing.** When Pinky asks the person, the tool keeps waiting (up to
-  10 minutes) and posts one line to the chat, so you know to look at Pinky.
+  5 minutes) and posts one line to the chat, so you know to look at Pinky.
 - **Screenshots come back as images** you can send to the chat.
 - **The phone lease survives between tool calls**, and a new session is opened when Pinky's expires.
 - **A built-in skill** with the task shape, hand-off rules and a few proven app paths.
@@ -39,12 +39,14 @@ Then ask in chat: *"Open Google Maps on my phone. How long is the drive from JFK
 - **Pinky is the boundary.** Hermes gets only what Pinky allows; it cannot approve anything itself.
   Keep read-only mode on for agents that only need to look.
 - **Network.** The plugin talks only to the URL you set. Plain HTTP is fine on a private network
-  such as Tailscale; do not expose Pinky's port to the internet.
+  such as Tailscale; do not expose Pinky's port to the internet. It warns you if the URL is http://
+  on a public host, where the bearer token would travel in cleartext.
 - **Data.** Screenshots are saved under `$HERMES_HOME/plugin-data/hermes-phone-use/screenshots/`.
   Screen text and images reach your model provider like any other tool output. No telemetry.
 - **Approvals live in Pinky, not in Hermes.** Phone actions are gated by Pinky's own rules and
-  approval panel. A tool call that waits for you keeps waiting up to 10 minutes in a chat; in a cron
-  run it returns `approval_pending` at once instead of hanging.
+  approval panel. A tool call that waits for you keeps waiting up to 5 minutes in a chat; in a cron
+  run it returns `approval_pending` at once instead of hanging. If it returns `approval_pending`,
+  call the same tool again with the returned `approval_id`.
 - **Fixed tool set.** Only the 14 tools in `plugin.yaml` are registered, from the bundled
   `pinky_tools.json`; Hermes does not contact Pinky at startup. New Pinky tools arrive with a plugin
   update that bumps both files.

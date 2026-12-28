@@ -27,7 +27,9 @@ person before risky steps. Work with it, never around it.
 ## When the person is needed
 
 The plugin waits on its own when Pinky answers `approval_pending` and posts one line to the chat, so
-just report the outcome. Hand to the person (`phone_handoff` with a concrete `reason`) for:
+just report the outcome. The wait is bounded (5 minutes); if it expires with the person still
+deciding, call the same tool again with the returned `approval_id` — don't restart the approval.
+Hand to the person (`phone_handoff` with a concrete `reason`) for:
 
 - Face ID, passcodes, payment passwords, one-time codes: never type these.
 - Typing into normal fields while read-only (emails, forms): either hand off with the exact text

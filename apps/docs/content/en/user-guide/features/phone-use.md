@@ -77,7 +77,7 @@ Rules that matter more than the call list:
 
 ## Approvals and hand-offs
 
-Pinky asks the person; the plugin waits and posts one line to chat. While Pinky waits, the tool keeps waiting for up to 10 minutes and tells you where the action is; the person answers in Pinky (Mac or phone) or in the approval panel. Do not ask the person to approve in chat.
+Pinky asks the person; the plugin waits and posts one line to chat. While Pinky waits, the tool keeps waiting for up to 5 minutes and tells you where the action is; the person answers in Pinky (Mac or phone) or in the approval panel. Do not ask the person to approve in chat. If the wait expires with the answer still pending, the tool returns `approval_pending` with an `approval_id` — repeat the same call with that id.
 
 - `phone_tap` follows the person's rules: payments ask by default; they may also choose sends, orders, deletions and other commits. A rule hit waits up to 45 s, then returns `approval_pending` with an `approval_id`; repeat the call with that id.
 - `phone_handoff` is for things the person must do — sign in, enter a code, unlock, solve a captcha. It blocks up to 45 s, then returns `approval_pending` with an `approval_id`.

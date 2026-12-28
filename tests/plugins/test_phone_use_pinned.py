@@ -10,6 +10,9 @@ Invariants enforced here:
   plugin declares (tools/hooks/middleware/requires_env), including the disclosure text;
 - every vendored file matches PIN.json, and the tree equals the upstream pin (GitHub archive) when
   the network is available (skips otherwise — offline hash pinning still applies);
+- the bundled plugins/hermes-phone-use tree is authoritative and matches the hashes recorded in
+  PIN.json['shipped_files'], and it deviates from the upstream pin only in the three documented
+  local patches (otherwise the catalog pin and the shipped tree can drift silently);
 - the full plugin admission (`hermes plugins validate --catalog-entry`) passes 16/16 with no
   warnings on the vendored tree, and rejects a tree that registers an undeclared tool;
 - the vendored plugin's own suite passes (run in-process on a tmp copy: the repo's sandboxed
@@ -79,6 +82,50 @@ TOOLS = [
     "phone_type",
     "phone_wait_for",
 ]
+
+# The bundled plugins/hermes-phone-use tree is the upstream pin plus exactly these files.
+DOCUMENTED_SHIPPED_PATCHES = {
+    "__init__.py",
+    "README.md",
+    "skills/phone-use/SKILL.md",
+}
+
+
+def _shipped_tree() -> dict[str, str]:
+    """Hashes of the bundled plugin tree (the shipped artifact), excluding caches."""
+    shipped = REPO_ROOT / "plugins" / "hermes-phone-use"
+    return {
+        path.relative_to(shipped).as_posix(): _sha256(path)
+        for path in shipped.rglob("*")
+        if path.is_file()
+        and "__pycache__" not in path.parts
+        and ".pytest_cache" not in path.parts
+    }
+
+
+def test_shipped_tree_matches_pin_manifest():
+    """The bundled plugin tree is authoritative; PIN.json records its hashes so an unrecorded
+    edit fails here instead of shipping silently next to a stale catalog pin."""
+    recorded = _pin().get("shipped_files")
+    assert recorded, "PIN.json must record the shipped tree hashes under shipped_files"
+    assert _shipped_tree() == recorded, (
+        "plugins/hermes-phone-use differs from the recorded shipped hashes; update "
+        "PIN.json['shipped_files'] in the same commit as any bundled-plugin change"
+    )
+
+
+def test_shipped_tree_deviates_from_upstream_pin_only_where_documented():
+    """The shipped tree is the upstream pin plus the recorded local patch set, nothing else."""
+    pin_files = _pin()["files"]
+    shipped = _shipped_tree()
+    assert set(shipped) == set(pin_files), (
+        f"shipped tree vs upstream pin: only in shipped={sorted(set(shipped) - set(pin_files))}, "
+        f"only in pin={sorted(set(pin_files) - set(shipped))}"
+    )
+    changed = {rel for rel, digest in shipped.items() if pin_files[rel] != digest}
+    assert changed == DOCUMENTED_SHIPPED_PATCHES, (
+        f"unrecorded drift from the upstream pin: {sorted(changed)}"
+    )
 
 
 def _sha256(path: Path) -> str:
@@ -172,7 +219,7 @@ def test_catalog_entry_validates_and_matches_pin():
     )
 
     description = entry["description"]
-    for marker in ("Disclosure", "PINKY_TOKEN", "10 minutes", "no shell commands"):
+    for marker in ("Disclosure", "PINKY_TOKEN", "5 minutes", "no shell commands"):
         assert marker in description, (
             f"catalog description lost its disclosure marker: {marker!r}"
         )
@@ -280,20 +327,33 @@ def test_catalog_capabilities_match_vendored_manifest():
     assert len(caps["provides_tools"]) == 14
 
 
+def _rename_vendored_test(work: Path) -> None:
+    """Rename the vendored test in a temp copy so pytest's module basename does not collide
+    with the repo's canonical tests/test_plugin.py. The fixture itself stays byte-identical;
+    only the temp copy is renamed (the pin hashes the fixture, not this copy)."""
+    vendored = work / "tests" / "test_plugin.py"
+    vendored.rename(work / "tests" / "test_plugin_upstream.py")
+
+
 def test_vendored_upstream_suite_passes(tmp_path: Path, capsys):
     """The pinned plugin's own suite, run in-process on a tmp copy outside the repo.
 
     The repo's sandboxed HERMES_HOME creates ``<tmp>/hermes_test`` and breaks the upstream
     test's ``tmp_path`` assertion, so the fixture's conftest.py is deleted and the suite runs
     isolated (all 10 tests pass there).
+
+    The vendored test is renamed in the temp copy before pytest.main: when the repo also has
+    ``plugins/hermes-phone-use/tests/test_plugin.py``, pytest imports both as the module
+    ``test_plugin`` and the combined run dies with an import file mismatch / Interrupted.
     """
     work = tmp_path / "pin"
     shutil.copytree(FIXTURE, work)
     (work / "conftest.py").unlink()
+    _rename_vendored_test(work)
 
     rc = pytest.main(
         [
-            str(work / "tests/test_plugin.py"),
+            str(work / "tests" / "test_plugin_upstream.py"),
             "-q",
             "-p",
             "no:cacheprovider",
@@ -305,3 +365,16 @@ def test_vendored_upstream_suite_passes(tmp_path: Path, capsys):
     assert rc == 0, output[-4000:]
     assert " passed" in output, output
     assert "failed" not in output, output
+
+
+def test_suite_runner_renames_vendored_test_out_of_the_collision(tmp_path: Path):
+    """Regression for the combined-suite failure: pytest keys modules by basename, so the
+    vendored test_plugin.py collided with the repo's canonical test_plugin.py (1 failed,
+    16 passed with an import file mismatch). The temp copy must be renamed and the fixture
+    must stay untouched."""
+    work = tmp_path / "pin"
+    shutil.copytree(FIXTURE, work)
+    _rename_vendored_test(work)
+    assert not (work / "tests" / "test_plugin.py").exists()
+    assert (work / "tests" / "test_plugin_upstream.py").is_file()
+    assert (FIXTURE / "tests" / "test_plugin.py").is_file(), "fixture must stay byte-identical"

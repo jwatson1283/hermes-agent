@@ -10,6 +10,19 @@
     "skills/phone-use/SKILL.md": "559bb13958341db139473774c7c5bb257950a571deb1d4e3482032cf348e5e67",
     "tests/test_plugin.py": "fe4972973ef50cbb2bc82f475ac722302b0b7c187f7167909761c524cf278254"
   },
+  "shipped_files": {
+    ".gitignore": "6f4ff2992c4e2558837e2e09c39ed2bba140658755b22d046aab810ea2c90ca0",
+    "LICENSE": "03b7f5dce9f0886a44e778ebcbd6332c7358de8a35d8945f700751d3aa2683dc",
+    "README.md": "5d13827bc69422a0c69c6f921c70a82fa1e5762512e1fc49657476de6ad7b15e",
+    "THIRD_PARTY_NOTICES.md": "a4250c9128d9f7daa78338fcc40a267a0690edfa906151e1802d8c00cdcb72bd",
+    "__init__.py": "3fc17faabb56322b039fda302bb3671fd089bd1a34a34c0a97b9fa62ee9865c7",
+    "pinky_tools.json": "4c51fce014a897782284848a74168e9e5f1b3b664c653a231468ec7cd9579edc",
+    "plugin.yaml": "136c9065695f87e8f2c4a2ae4c8d77d3071f8303be439725115f58c092ae5fc4",
+    "skills/phone-use/SKILL.md": "0879615528abfdc1660a7d260f2f4206e978699f91b153b6af98cebc804842fe",
+    "tests/test_plugin.py": "fe4972973ef50cbb2bc82f475ac722302b0b7c187f7167909761c524cf278254"
+  },
+  "shipped_authoritative": true,
+  "shipped_note": "The bundled plugins/hermes-phone-use tree is authoritative and is recorded here so unrecorded edits fail the suite. Its files/ hashes are the upstream pin a2fc998c; shipped_files/ adds the three deliberate local patches (__init__.py wait bound, README.md wording, SKILL.md approval hand-off) and must be updated in the same commit as any bundled-plugin change, together with the catalog entry or a re-vendor.",
   "pin_sha": "a2fc998c4a23351d8659654d8db3338a05a8b349",
   "plugin": "hermes-phone-use",
   "upstream": "https://github.com/brucexu-eth/hermes-phone-use",

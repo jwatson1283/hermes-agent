@@ -6,11 +6,12 @@ The canonical suite (`plugins/hermes-phone-use/tests/test_plugin.py`) exercises 
 * the error JSON a model actually sees: 401 through a registered handler (no retry, no
   secret echoed), an unreachable endpoint, and fail-closed registration/handling when
   unconfigured — canonical only raises `PinkyError` at the client level;
-* HTTP 400/404 on an established session -> exactly one re-init and one retry (canonical
-  only exercises 404 and never asserts the retry is single);
+* HTTP 404 on an established session -> exactly one re-init and one retry (400 is not retried
+  at all: it can arrive after execution, so replaying it would re-run the action).
 * unattended/cron behaviour *through the handler*: `_unattended()` reads
   `current_cron_execution()` and turns it into `wait_s=0`, so a cron run returns
-  `approval_pending` after one call with no chat notice instead of blocking 10 minutes
+  `approval_pending` after one call with no chat notice instead of waiting for a person who
+  cannot answer
   (canonical passes `wait_s=0` directly and never touches `_unattended`);
 * the two approval-oriented tools, `phone_request_approval` and `phone_handoff`, on the
   pending -> one notify -> repeat with `approval_id` -> success path (canonical uses
@@ -18,10 +19,12 @@ The canonical suite (`plugins/hermes-phone-use/tests/test_plugin.py`) exercises 
 * screenshots landing under `$HERMES_HOME/plugin-data/hermes-phone-use/screenshots/` and
   keeping `.jpg` for `image/jpeg` (canonical only uses a bare `tmp_path` folder and PNG).
 
-`plugins/hermes-phone-use` is byte-identical to the catalog pin a2fc998c
-(guarded by `test_phone_use_pinned.py::test_vendored_files_match_pin_manifest`), so the
-behaviour asserted here is the shipped behaviour. `PHONE_USE_PLUGIN_DIR` overrides the
-tree under test — used for mutation checks, not in the normal run.
+`plugins/hermes-phone-use` is the shipped, authoritative tree. It equals the catalog pin
+a2fc998c except for a recorded local patch set (the 5-minute wait bound, the prompt wording
+that hands the `approval_id` back, the cleartext warning, and not retrying 400) — recorded in
+the pin fixture's `shipped_files` and guarded by
+`test_phone_use_pinned.py::test_shipped_tree_matches_pin_manifest`. `PHONE_USE_PLUGIN_DIR`
+overrides the tree under test — used for mutation checks, not in the normal run.
 """
 
 from __future__ import annotations
@@ -67,6 +70,7 @@ class FakePinky(BaseHTTPRequestHandler):
     sessions: dict = {}
     inits: list = []
     attempts: list = []
+    requests: list = []
     pending_left: int = 0
     reject_status: int = 0
     reject_sid: str = ""
@@ -77,6 +81,8 @@ class FakePinky(BaseHTTPRequestHandler):
         pass
 
     def _send(self, status: int, payload: dict | None = None, sid: str | None = None):
+        if getattr(self, "_record", None) is not None:
+            self._record["status"] = status
         self.send_response(status)
         if sid:
             self.send_header("Mcp-Session-Id", sid)
@@ -92,6 +98,16 @@ class FakePinky(BaseHTTPRequestHandler):
 
     def do_POST(self):
         msg = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        # Record every request, including unauthorized ones, so a test can prove the plugin
+        # made exactly one attempt instead of asserting "no authorized call" only.
+        self._record = {
+            "auth": self.headers.get("Authorization"),
+            "method": msg.get("method"),
+            "name": (msg.get("params") or {}).get("name"),
+            "args": (msg.get("params") or {}).get("arguments"),
+            "status": None,
+        }
+        FakePinky.requests.append(self._record)
         if self.headers.get("Authorization") != f"Bearer {self.server_token}":
             return self._send(401)
         if msg["method"] == "initialize":
@@ -146,6 +162,7 @@ class FakePinky(BaseHTTPRequestHandler):
 @pytest.fixture
 def pinky():
     FakePinky.sessions, FakePinky.inits, FakePinky.attempts = {}, [], []
+    FakePinky.requests = []
     FakePinky.pending_left = 0
     FakePinky.reject_status = 0
     FakePinky.mime = "image/png"
@@ -225,14 +242,21 @@ def _closed_port() -> str:
     return f"127.0.0.1:{port}"
 
 
-def test_registered_handler_reports_token_error_without_retrying(make_ctx, pinky):
+def test_401_is_not_retried_and_the_token_is_not_echoed(make_ctx, pinky):
     ctx = make_ctx(token="wrong")
     body = json.loads(handler_for(ctx, "phone_tap")({"ref": 1}))
     assert body["success"] is False
     assert "401" in body["error"] and "PINKY_TOKEN" in body["error"]
-    # no tool reached Pinky, and the secret is not echoed back to the model
-    assert FakePinky.attempts == []
+    # Every request is recorded, including the rejected one. Pinky refused the very first
+    # request, and the plugin must not retry it: a retry would resend the same bad token and
+    # would replay the action if 401 ever followed execution. One 401, zero authorized calls.
+    assert [r["status"] for r in FakePinky.requests] == [401], (
+        f"expected a single 401, got {[r['status'] for r in FakePinky.requests]}"
+    )
+    assert FakePinky.requests[0]["auth"] == "Bearer wrong"
+    assert FakePinky.attempts == [], "no authorized tool call reached Pinky"
     assert SERVER_TOKEN not in json.dumps(body)
+    assert SERVER_TOKEN not in json.dumps(FakePinky.requests)
 
 
 def test_registered_handler_reports_unreachable_endpoint(make_ctx):
@@ -244,7 +268,7 @@ def test_registered_handler_reports_unreachable_endpoint(make_ctx):
     assert "Is the Mac awake" in body["error"]
 
 
-@pytest.mark.parametrize("status", [400, 404])
+@pytest.mark.parametrize("status", [404])
 def test_session_error_reinitializes_once_and_retries(make_ctx, pinky, status):
     FakePinky.reject_status, FakePinky.reject_sid = status, "s1"
     ctx = make_ctx()
@@ -256,6 +280,46 @@ def test_session_error_reinitializes_once_and_retries(make_ctx, pinky, status):
     assert FakePinky.attempts[0][1:] == FakePinky.attempts[1][1:], (
         "retry re-sends the same tool call"
     )
+
+
+def test_400_is_not_retried_as_session_expiry(make_ctx, pinky):
+    """A 400 can arrive after the action was executed; replaying it would re-run the action.
+    Only 404 (the session/lease is gone) is retried, and only once."""
+    FakePinky.reject_status, FakePinky.reject_sid = 400, "s1"
+    ctx = make_ctx()
+    body = json.loads(handler_for(ctx, "phone_tap")({"ref": 1}))
+    assert body["success"] is False
+    assert "HTTP 400" in body["error"]
+    assert len(FakePinky.inits) == 1, "no re-init for a 400"
+    assert len(FakePinky.attempts) == 1, "a 400 must not replay the tool call"
+    calls = [r for r in FakePinky.requests if r["method"] == "tools/call"]
+    assert len(calls) == 1 and calls[0]["name"] == "phone_tap", "no second call at all"
+
+
+def test_wait_budget_is_below_the_host_tool_deadline():
+    """The host's sequential tool deadline is 420 s (agent/tool_executor.py:144), and plugin
+    tools carry no execution_timeout, so a longer wait would be abandoned as tool_timeout
+    before the person could answer."""
+    assert 0 < pu.WAIT_FOR_PERSON_S < 420
+
+
+def test_handler_returns_pending_with_approval_id_when_the_wait_expires(
+    make_ctx, pinky, monkeypatch
+):
+    """With a tiny budget the handler must stop polling, return the pending text with the
+    approval_id, and hand the model the re-call instruction instead of blocking out."""
+    FakePinky.pending_left = 1000
+    monkeypatch.setattr(pu, "WAIT_FOR_PERSON_S", 0.05)
+    ctx = make_ctx()
+    started = time.monotonic()
+    out = handler_for(ctx, "phone_request_approval")({"summary": "Deploy?"})
+    elapsed = time.monotonic() - started
+    assert out.startswith("approval_pending")
+    assert "approval_id: ap_42" in out
+    assert "re-call with this approval_id" in out
+    assert len(FakePinky.attempts) >= 1
+    assert len(ctx.messages) == 1, "the one-time chat notice still fires"
+    assert elapsed < 2.0, "must stop at the budget, not wait the full 600 s"
 
 
 def test_cron_handler_returns_pending_immediately_without_notifying(make_ctx, pinky):
@@ -330,8 +394,12 @@ def test_check_fn_requires_both_url_and_token(monkeypatch):
     assert rendered == "", "prompt section stays empty when unconfigured"
 
     monkeypatch.setattr(pu, "_token", lambda: SERVER_TOKEN)
-    pu.register(ctx)
-    assert ctx.tools[0]["check_fn"]() is False, "token alone is not enough"
+    token_only = Ctx({})
+    pu.register(token_only)
+    assert len(token_only.tools) == 14
+    assert all(t["check_fn"]() is False for t in token_only.tools), (
+        "token alone is not enough"
+    )
 
     configured = Ctx({"url": "10.0.0.5:7465"})
     pu.register(configured)
