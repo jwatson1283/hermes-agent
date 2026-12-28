@@ -2267,8 +2267,15 @@ def rename_profile(old_name: str, new_name: str) -> Path:
             _maybe_register_gateway_service(old_canon)
             if service_removed:
                 print(f"⚠ The gateway service was removed. Reinstall it with: hermes -p {old_canon} gateway install")
-    print(f"✓ Renamed {old_dir.name} → {new_dir.name}")
-
+    from hermes_cli.profile_identity import _migrate_profile_identity
+    if _migrate_profile_identity(old_canon, new_canon, live_mux):
+        print(f"✓ Renamed {old_dir.name} → {new_dir.name}")
+    else:
+        # The home moved, so success is not true: sessions, routing and API receipts still resolve
+        # under the old name and the operator needs to retry the migration.
+        print(f"⚠ Profile moved to {new_dir.name}, but the identity migration is incomplete: "
+              f"sessions, routing and API bindings may still resolve under {old_canon}. "
+              f"Run `hermes profile migrate-identity {old_canon} {new_canon}`.")
     # 2b. Record the rename so Bot Mode group chats can re-link persisted
     # member descriptors to the new slug (#110200). Best-effort: a metadata
     # write failure must never fail the rename itself.

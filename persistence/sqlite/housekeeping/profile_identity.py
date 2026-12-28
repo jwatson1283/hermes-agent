@@ -40,12 +40,21 @@ def _optional_table_columns(conn) -> dict[str, set[str]]:
     }
 
 
+def _namespace(profile: str) -> str:
+    """The session-key namespace *profile* owns, with the same rule route generation uses:
+    a profile literally named ``main`` lives in ``agent:main~:`` (``~`` is outside the profile-id
+    alphabet, so the marked form can never collide with a real profile id). Deriving it from the
+    same resolver keeps a rename from leaving ``agent:main~:`` rows behind."""
+    from session_rules.route_entries import _session_key_namespace
+    return _session_key_namespace(profile) + ":"
+
+
 def _moved_key(key: object, old: str, new: str) -> Optional[str]:
-    """*key* moved from the ``agent:<old>:`` session-key namespace to ``agent:<new>:``, or None when
-    it is not a string in that namespace."""
-    old_ns = f"agent:{old}:"
+    """*key* moved from the profile's session-key namespace to *new*'s, or None when it is not a
+    string in that namespace."""
+    old_ns, new_ns = _namespace(old), _namespace(new)
     if isinstance(key, str) and key.startswith(old_ns):
-        return f"agent:{new}:" + key[len(old_ns):]
+        return new_ns + key[len(old_ns):]
     return None
 
 
@@ -121,7 +130,7 @@ class SQLiteProfileIdentityRepository:
         counts: dict[str, int] = {}
         if not old or not new or old == new:
             return ProfileRekeyCounts()
-        old_ns, new_ns = f"agent:{old}:", f"agent:{new}:"
+        old_ns, new_ns = _namespace(old), _namespace(new)
         ns_len = len(old_ns)
 
         def _do(conn):
@@ -230,7 +239,7 @@ class SQLiteProfileIdentityRepository:
         counts: dict[str, int] = {}
         if not name:
             return ProfilePurgeCounts()
-        ns, ns_len = f"agent:{name}:", len(f"agent:{name}:")
+        ns, ns_len = _namespace(name), len(_namespace(name))
 
         def _do(conn):
             existing = {row[0] for row in conn.execute(
