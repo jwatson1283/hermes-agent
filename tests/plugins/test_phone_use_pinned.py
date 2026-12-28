@@ -188,6 +188,7 @@ def _upstream_tree() -> dict[str, str]:
     return upstream
 
 
+@pytest.mark.allow_real_home_io
 def test_catalog_entry_validates_and_matches_pin():
     module = _validator_module()
     stdout = io.StringIO()
@@ -335,6 +336,7 @@ def _rename_vendored_test(work: Path) -> None:
     vendored.rename(work / "tests" / "test_plugin_upstream.py")
 
 
+@pytest.mark.allow_real_home_io
 def test_vendored_upstream_suite_passes(tmp_path: Path, capsys):
     """The pinned plugin's own suite, run in-process on a tmp copy outside the repo.
 
