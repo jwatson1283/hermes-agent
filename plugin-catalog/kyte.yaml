@@ -1,0 +1,18 @@
+name: kyte
+title: Kyte
+repo: https://github.com/jwatson1283/hermes-kyte
+sha: 4e2e88fb0a91a38589eb201e2ac6a37121cab2d4
+version: "1.0.0"
+description: "Kyte, the non-custodial, fully collateralised options market on Robinhood Chain (chain id 4663), through its public keyless MCP server (Streamable HTTP at https://kyte.sh/api/mcp): live offers, prices with stock-token session state, a wallet's positions and stake, protocol stats and fee proof, Pons and FOBO launchpad tokens, USDG trading rewards and Autopilot rules; prepares covered calls, cash-secured puts, exercises, stakes and Autopilot rules as kyte.sh links the user signs in their own wallet. Bundles two skills: kyte-options (how to read the market and prepare an action, every number from the tools) and kyte-autopilot-watch (a cron recipe that reports new Autopilot triggers as ready-to-sign links and answers [SILENT] otherwise). The server is untrusted, so Hermes gates every tool call, read-only included, and unattended cron fails closed until the read-only tools are granted; prepare tools never sign or spend, and the server has no tool that can. Pinned to a jwatson1283 fork because the Kyte organisation repo is archived and read-only; the fork carries the two portability fixes required for the package to load (trust in plugin.json extensions, flat skill metadata). The tool set is served by the remote server at runtime and is not covered by the pinned sha."
+maintainer: Kyte
+tier: community
+category: tools
+docs_url: https://kyte.sh/mcp
+requires_hermes: ">=0.21.6"
+readme: true
+platforms: []
+capabilities:
+  provides_tools: []
+  provides_hooks: []
+  provides_middleware: []
+  requires_env: []
