@@ -117,7 +117,9 @@ class TestTitleRenameAlias:
     def test_rename_is_advertised_as_the_title_alias(self):
         entries = COMMANDS_BY_CATEGORY["Session"]
         assert entries["/rename"] == "Set a title for the current session (alias for /title)"
-        assert build_commands()["/rename"] == entries["/rename"]
+        # The grouped /help table keeps the alias label; the flat completion table mirrors
+        # /title's description so the two spellings read as one command.
+        assert build_commands()["/rename"] == build_commands()["/title"]
         assert "rename" in GATEWAY_KNOWN_COMMANDS
         assert "title" in GATEWAY_KNOWN_COMMANDS
 
@@ -209,12 +211,13 @@ class TestTitleRenameAlias:
         assert help_text.count("/title") == 1
 
     def test_rename_is_offered_by_slash_completion(self):
-        """Completion iterates the same COMMANDS table as /help, so the alias is offered too."""
+        """The flat COMMANDS table used for completion carries /rename with /title's description."""
         from hermes_cli.commands import COMMANDS
 
         assert COMMANDS["/rename"] == COMMANDS["/title"]
         completed = [c.text for c in _completions(SlashCommandCompleter(), "/ren")]
-        assert "/rename" in completed
+        assert "rename" in completed
+        assert any("/rename" in str(c.display) for c in _completions(SlashCommandCompleter(), "/ren"))
 
 
 

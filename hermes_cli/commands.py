@@ -469,11 +469,15 @@ def _build_description(cmd: CommandDef) -> str:
     return t("slash.shared.usage_suffix", description=cmd.describe(), name=cmd.name, args_hint=cmd.args_hint)
 
 
-def build_commands_by_category() -> dict[str, dict[str, str]]:
+def build_commands_by_category(canonical_aliases: bool = False) -> dict[str, dict[str, str]]:
     """Localized ``{category: {"/command": description}}`` (excludes gateway_only).
 
     Built per call so a ``display.language`` change applies without a restart; category keys are
     the registry identifiers -- render them with ``category_label``.
+
+    ``canonical_aliases`` makes alias rows mirror their canonical command's description. The grouped
+    table keeps the ``(alias for /x)`` label so ``/help`` shows the relationship; the flat table
+    (used for completion) uses the canonical text so /rename and /title read as one command.
     """
     grouped: dict[str, dict[str, str]] = {}
     for cmd in COMMAND_REGISTRY:
@@ -481,15 +485,22 @@ def build_commands_by_category() -> dict[str, dict[str, str]]:
             continue
         entries = {f"/{cmd.name}": _build_description(cmd)}
         for alias in cmd.aliases:
-            entries[f"/{alias}"] = t("slash.shared.alias_for", description=cmd.describe(), name=cmd.name)
+            entries[f"/{alias}"] = (
+                _build_description(cmd) if canonical_aliases
+                else t("slash.shared.alias_for", description=cmd.describe(), name=cmd.name)
+            )
         grouped.setdefault(cmd.category, {}).update(entries)
     return grouped
 
 
 def build_commands() -> dict[str, str]:
-    """Localized flat ``{"/command": description}`` (excludes gateway_only)."""
+    """Localized flat ``{"/command": description}`` (excludes gateway_only).
+
+    Aliases resolve to the canonical command's description here; the grouped table keeps the
+    ``(alias for /x)`` label for ``/help`` and the TUI command modal.
+    """
     flat: dict[str, str] = {}
-    for entries in build_commands_by_category().values():
+    for entries in build_commands_by_category(canonical_aliases=True).values():
         flat.update(entries)
     return flat
 
