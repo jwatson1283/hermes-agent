@@ -344,7 +344,7 @@ def _request(url: str):
             )
         else:
             print(f"  API error: HTTP {exc.code} {exc.reason}", file=sys.stderr)
-    except Exception as exc:  # network/DNS/JSON errors
+    except (urllib.error.URLError, json.JSONDecodeError, TimeoutError) as exc:
         print(f"  API error: {exc}", file=sys.stderr)
     return None
 
