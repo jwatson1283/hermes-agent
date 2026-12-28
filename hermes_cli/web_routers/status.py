@@ -614,6 +614,56 @@ async def _status_caller_verified(request: Request) -> bool:
     return True
 
 
+#: Top-level deployment recon an unauthenticated caller on a gated bind must not see: the
+#: tenancy map (names other profiles), the machine identity, the account-state oracle and the
+#: heartbeat wedge timer. Liveness/product fields (gateway_running/state/platforms/overall/
+#: components, version, auth shape) stay — Hermes Cloud reads the profile list over a gated bind
+#: without a session (#60585) and the dashboard renders them.
+_PUBLIC_STATUS_DROP_KEYS = frozenset({
+    "gateway_shared_with", "install_id", "nous_session_valid", "gateway_heartbeat_stale_s"})
+#: Per-platform deployment recon: the internal API listener address and the metrics endpoint.
+_PUBLIC_PLATFORM_DROP_KEYS = frozenset({"listener_base", "metrics"})
+
+
+def _redact_public_status(status: dict[str, Any]) -> dict[str, Any]:
+    """Strip deployment recon from a public ``/api/status`` body, in place, and return it.
+
+    Covers any gated bind, not only the gateway's Webapp: a standalone dashboard on a wildcard
+    listener is reachable by everyone on the network and leaks the same host/port/identity
+    fields through the full body. The rest of the payload is the liveness/product surface.
+    """
+    # Free-text diagnostics first: it rebuilds the platform map, so it must run before the
+    # recon drops and only for a dict-shaped map (a list must not reach its .items()).
+    platforms = status.get("gateway_platforms")
+    if isinstance(platforms, dict):
+        redact_status_for_unverified(status)
+    for key in _PUBLIC_STATUS_DROP_KEYS:
+        status.pop(key, None)
+    if isinstance(platforms, dict):
+        entries = platforms.values()
+    elif isinstance(platforms, list):
+        entries = platforms
+    else:
+        entries = ()
+    for entry in entries:
+        if isinstance(entry, dict):
+            for key in _PUBLIC_PLATFORM_DROP_KEYS:
+                entry.pop(key, None)
+    return status
+
+
+async def _caller_signed_out(request: Optional[Request]) -> bool:
+    """True when this request reached a gated route with no credential the gate would accept.
+
+    Surface-agnostic, unlike the Webapp allowlist below: the standalone dashboard leaks the
+    same recon through its full body, so its callers count too. ``None`` (in-process, no HTTP
+    request) is not a caller and keeps the full body.
+    """
+    if request is None:
+        return False
+    return not await _status_caller_verified(request)
+
+
 def _webapp_caller_signed_out(request: Request, verified: bool) -> bool:
     """True when this request reached the gateway's Webapp behind its sign-in gate unverified."""
     from hermes_cli.web_server_surface import surface
@@ -634,9 +684,13 @@ async def get_status(profile: Optional[str] = None,
     from hermes_cli.web_server import _GATEWAY_HEALTH_URL
     verified = await _status_caller_verified(request)
     signed_out = _webapp_caller_signed_out(request, verified)
+    # The standalone dashboard on a gated bind leaks the same recon through the full body, so
+    # its unsigned callers count here too (see _caller_signed_out). No HTTP request means no
+    # caller and keeps the full body.
+    caller_signed_out = signed_out or await _caller_signed_out(request)
     status_scope = None
     # A signed-out caller's ``?profile=`` is ignored: an unknown name's 404 would tell it which exist.
-    requested_profile = "" if signed_out else (profile or "").strip()
+    requested_profile = "" if caller_signed_out else (profile or "").strip()
     profile_dir: Optional[Path] = None
     if requested_profile and requested_profile.lower() != "current":
         profile_dir = _resolve_profile_dir(requested_profile)
@@ -781,6 +835,12 @@ async def get_status(profile: Optional[str] = None,
             redact_status_for_unverified(status)
         if signed_out:
             return {key: value for key, value in status.items() if key in _WEBAPP_SIGNED_OUT_STATUS_KEYS}
+        if caller_signed_out:
+            # Unverified callers must not see deployment recon: a wildcard bind without a
+            # session, or loopback without the SPA-injected token (which _require_token still
+            # demands for full detail). Verified callers — session, native principal, loopback
+            # token — keep the full payload.
+            status = _redact_public_status(status)
         return status
     finally:
         if status_scope is not None:
