@@ -339,6 +339,32 @@ class TestBuildPaths:
         assert kwargs["tools"] == [TOOL]
         _assert_no_unsupported(kwargs)
 
+    def test_profile_path_extra_body_additions_are_clamped(self, transport):
+        # extra_body_additions is merged after the profile's own extras, so it is a real
+        # carrier into the same payload — not just an override-shaped dict.
+        kwargs = _build(
+            transport,
+            provider_profile=_profile(),
+            base_url=SHIM_BASE,
+            reasoning_config=_reasoning("low"),
+            extra_body_additions={"reasoning_effort": "max"},
+        )
+        assert kwargs["extra_body"]["reasoning_effort"] == "high"
+        _assert_no_unsupported(kwargs)
+
+    def test_legacy_endpoint_reasoning_payload_is_clamped(self, transport):
+        # Endpoint-profile reasoning is injected as extra_body.reasoning by the legacy builder.
+        kwargs = _build(
+            transport,
+            provider_name="custom",
+            base_url=SHIM_BASE,
+            supports_reasoning=True,
+            profile_endpoint=True,
+            endpoint_reasoning={"enabled": True, "effort": "xhigh"},
+        )
+        assert kwargs["extra_body"]["reasoning"]["effort"] == "high"
+        _assert_no_unsupported(kwargs)
+
     def test_non_google_profile_build_is_not_clamped(self, transport):
         kwargs = _build(
             transport,
@@ -397,6 +423,31 @@ class TestAuxiliaryBuilder:
         )
         assert kwargs["extra_body"]["extra_body"]["reasoning_effort"] == "high"
         _assert_no_unsupported(kwargs)
+
+    def test_aux_on_google_shim_clamps_caller_extra_body_reasoning(self):
+        kwargs = _build_call_kwargs(
+            provider="custom",
+            model=MODEL,
+            messages=[{"role": "user", "content": "hi"}],
+            reasoning_config=_reasoning("high"),
+            extra_body={"reasoning": {"effort": "max"}},
+            base_url=SHIM_BASE,
+            task="title",
+        )
+        assert kwargs["extra_body"]["reasoning"]["effort"] == "high"
+        _assert_no_unsupported(kwargs)
+
+    def test_aux_on_non_google_route_keeps_extra_body_reasoning_xhigh(self):
+        kwargs = _build_call_kwargs(
+            provider="custom",
+            model="gpt-5",
+            messages=[{"role": "user", "content": "hi"}],
+            reasoning_config=_reasoning("xhigh"),
+            extra_body={"reasoning": {"effort": "xhigh"}},
+            base_url=NON_GOOGLE_BASE,
+            task="title",
+        )
+        assert kwargs["extra_body"]["reasoning"]["effort"] == "xhigh"
 
     def test_aux_on_non_google_route_keeps_xhigh(self):
         kwargs = _build_call_kwargs(
