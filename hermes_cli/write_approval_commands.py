@@ -65,15 +65,23 @@ def _approve(subsystem: str, rest: list[str], memory_store) -> str:
     if not rest:
         return _usage(subsystem)
     target = rest[0]
-    records = wa.list_pending(subsystem)
-    if not records:
-        return f"No pending {subsystem} writes."
     if target.lower() == "all":
+        records = wa.list_pending(subsystem)
+        if not records:
+            return f"No pending {subsystem} writes."
         targets = list(records)
     else:
-        rec = wa.get_pending(subsystem, target)
+        # An uncertain record is still resolved here so the operator gets its reason
+        # instead of "No pending ... with id" (or a silent discard on reject).
+        rec = wa.get_pending(subsystem, target) or wa.get_pending_or_uncertain(subsystem, target)
         if not rec:
             return f"No pending {subsystem} write with id '{target}'."
+        if wa._claim_uncertain(rec):
+            return (f"Pending {subsystem} write '{target}' is in an uncertain state left by a "
+                    f"previous process (claim: {rec['_claim'].get('owner')!r} pid "
+                    f"{rec['_claim'].get('pid')} at {rec['_claim'].get('started_at')}). "
+                    f"It may have applied part of a batch; inspect the skills before approving "
+                    f"or rejecting it again. Nothing was applied by this command.")
         targets = [rec]
 
     applied, failed, overwritten, patched, removed = 0, [], [], [], []
@@ -136,7 +144,11 @@ def _apply_one(subsystem: str, rec, memory_store):
             result = apply_memory_pending(payload, memory_store)
         else:
             from tools.skill_manager_tool import apply_skill_pending
-            result = json.loads(apply_skill_pending(payload, origin=rec.get("origin", "foreground")))
+            # Pass the record id so the replay claims it: exactly one approver applies a
+            # pending batch, and a failed attempt restores the record for a clean retry.
+            pending_id = rec.get("id") if isinstance(rec, dict) else None
+            result = json.loads(apply_skill_pending(payload, origin=rec.get("origin", "foreground"),
+                                                   pending_id=pending_id))
         return bool(result.get("success")), result.get("error", ""), result
     except Exception as e:
         return False, str(e), {}
@@ -151,6 +163,13 @@ def _reject(subsystem: str, rest: list[str]) -> str:
         return f"Rejected {n} pending {subsystem} write(s)."
     if wa.discard_pending(subsystem, target):
         return f"Rejected pending {subsystem} write '{target}'."
+    rec = wa.get_pending_or_uncertain(subsystem, target)
+    if rec is None:
+        return f"No pending {subsystem} write with id '{target}'."
+    if wa._claim_uncertain(rec):
+        return (f"Refusing to reject pending {subsystem} write '{target}': it is in an uncertain "
+                f"state left by a previous process and may have applied part of a batch. "
+                f"Inspect the skills, then reject or re-stage it manually.")
     return f"No pending {subsystem} write with id '{target}'."
 
 

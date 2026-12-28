@@ -74,21 +74,47 @@ def _pending_files(subsystem: str) -> list:
     return list(d.glob("*.json")) if d.exists() else []
 
 
+class StagingWriteError(RuntimeError):
+    """The pending record could not be persisted, or did not round-trip.
+
+    Raising — instead of returning a record the caller reports as staged — is what keeps
+    /skills approve from being sent to an id that does not exist (#151654 F9).
+    """
+
+
+def _read_json_file(path: Path) -> Optional[dict[str, Any]]:
+    """Parse a pending record, or None when it is missing/unreadable/not an object."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def stage_write(subsystem: str, payload: dict[str, Any], *, summary: str, origin: str) -> dict[str, Any]:
     """Persist a pending write and return its record (``id`` + metadata). ``payload`` is the exact
     kwargs to replay the write on approval; ``origin`` is ``foreground`` or ``background_review``.
-    Best-effort: on disk failure it logs and still returns a record — the write is lost, which is
-    the safe failure for an approval gate (nothing silently committed)."""
+    The write is verified by reading the record back: a staged id that is not on disk (or that
+    holds a different payload) is a phantom approval target, so this raises StagingWriteError
+    instead of returning a record the caller would report as staged."""
     pid = uuid.uuid4().hex[:8]
     record = {
         "id": pid, "subsystem": subsystem, "action": payload.get("action", ""),
         "summary": (summary or "").strip(), "origin": origin or "foreground",
         "created_at": time.time(), "payload": payload,
     }
+    path = _pending_path(subsystem, pid)
     try:
-        atomic_json_write(_pending_path(subsystem, pid), record)
-    except Exception as e:  # pragma: no cover - disk failure path
-        logger.error("Failed to stage pending %s write: %s", subsystem, e, exc_info=True)
+        atomic_json_write(path, record)
+        stored = _read_json_file(path)
+        if stored is None:
+            raise ValueError("the staged record is not readable JSON")
+        if stored.get("payload") != payload:
+            raise ValueError("the staged payload did not round-trip")
+    except Exception as e:
+        with suppress(OSError):
+            path.unlink()
+        raise StagingWriteError(f"could not persist pending {subsystem} write '{pid}': {e}") from e
     return record
 
 
@@ -129,6 +155,120 @@ def discard_pending(subsystem: str, pending_id: str) -> bool:
     except Exception as e:  # pragma: no cover
         logger.error("Failed to discard pending %s/%s: %s", subsystem, pending_id, e)
     return False
+
+
+_APPLYING_SUFFIX = ".applying"
+_CLAIM_TTL_SECONDS = 300.0
+
+
+def _applying_path(subsystem: str, pending_id: str) -> Path:
+    """The claimed form of a pending record: ``<id>.json`` while pending,
+    ``<id>.json.applying`` while one caller owns it (not listed as pending)."""
+    return Path(str(_pending_path(subsystem, pending_id)) + _APPLYING_SUFFIX)
+
+
+def _claim_is_live(claim: dict[str, Any], now: float | None = None) -> bool:
+    """True while a live process holds the claim. A dead pid, a marker without a start time,
+    or a claim older than the TTL after a hard kill is not live — and is treated as uncertain,
+    never as free."""
+    pid = claim.get("pid")
+    if pid:
+        try:
+            os.kill(int(pid), 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            pass  # exists, just not ours to signal
+        except (TypeError, ValueError):
+            return False
+    started = claim.get("started_at")
+    if not isinstance(started, (int, float)):
+        return False
+    return (now if now is not None else time.time()) - float(started) < _CLAIM_TTL_SECONDS
+
+
+def get_pending_or_uncertain(subsystem: str, pending_id: str) -> dict | None:
+    """The record for ``pending_id`` when it is still pending, or when an apply is in
+    flight and left a claim.  Used by /skills approve|reject <id> so an uncertain
+    record is REFUSED with its reason instead of reported as missing or discarded."""
+    record = get_pending(subsystem, pending_id)
+    if record is not None:
+        return record
+    record = _read_json_file(_applying_path(subsystem, pending_id))
+    if record is None or "_claim" not in record:
+        return None
+    return record
+
+
+def _claim_uncertain(record: dict) -> bool:
+    """True when the record is held by a claim that may hide a partial apply."""
+    claim = record.get("_claim")
+    return isinstance(claim, dict) and not _claim_is_live(claim)
+
+
+def claim_pending(subsystem: str, pending_id: str, owner: str) -> tuple[bool, str, dict | None]:
+    """Atomically take a pending record out of the pending store so exactly one caller applies it.
+
+    The rename ``<id>.json`` -> ``<id>.json.applying`` is the linearization point: two approvers
+    racing for the same record, one rename wins and the other sees either a live claim or no
+    record at all, so both can never apply it. Returns (claimed, reason, record).
+
+    A claim left by a process that is gone is NOT replayed automatically: that process may have
+    applied part of a batch before dying, and replaying would duplicate it. The caller surfaces
+    that as an uncertain state for human review rather than guessing.
+    """
+    src, dst = _pending_path(subsystem, pending_id), _applying_path(subsystem, pending_id)
+    if dst.exists():
+        record = _read_json_file(dst)
+        claim = (record or {}).get("_claim") or {}
+        if _claim_is_live(claim):
+            return False, f"is already being applied by {claim.get('owner', 'another process')}", record
+        return False, ("is in an uncertain state left by a previous process that may have applied "
+                       "part of it; refusing to replay to avoid a duplicate — inspect the skills "
+                       "and discard or re-issue the write manually"), record
+    try:
+        os.replace(src, dst)
+    except FileNotFoundError:
+        return False, "is no longer pending", None
+    except OSError as exc:
+        return False, f"could not be claimed ({exc})", None
+    record = _read_json_file(dst) or {}
+    record["_claim"] = {"owner": owner, "pid": os.getpid(), "started_at": time.time()}
+    try:
+        atomic_json_write(dst, record)
+    except Exception as e:  # pragma: no cover - the rename already took the record
+        logger.warning("pending %s/%s claimed but the claim marker was not written: %s",
+                       subsystem, pending_id, e)
+        # Put the record back: the caller must not hold a claim it cannot see, and the
+        # record must not sit in .applying without one (which would look "uncertain").
+        with suppress(OSError):
+            os.replace(dst, src)
+        return False, f"could not be claimed ({e})", None
+    return True, "", record
+
+
+def commit_pending_claim(subsystem: str, pending_id: str) -> None:
+    """The batch fully applied: drop the claimed record. Idempotent."""
+    with suppress(OSError):
+        _applying_path(subsystem, pending_id).unlink()
+
+
+def release_pending_claim(subsystem: str, pending_id: str) -> None:
+    """The batch did NOT fully apply: put the record back so a retry starts from the same state.
+    Safe only because the caller guarantees the apply was rolled back (or never began)."""
+    dst = _applying_path(subsystem, pending_id)
+    if not dst.exists():
+        return
+    record = _read_json_file(dst)
+    if record is not None:
+        record.pop("_claim", None)
+        try:
+            atomic_json_write(_pending_path(subsystem, pending_id), record)
+        except Exception as e:
+            logger.error("could not restore pending %s/%s after a failed apply: %s", subsystem, pending_id, e)
+            return
+    with suppress(OSError):
+        dst.unlink()
 
 
 def pending_count(subsystem: str) -> int:

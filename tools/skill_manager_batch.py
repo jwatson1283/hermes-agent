@@ -256,6 +256,14 @@ def _rollback(snapshots, find_skill, results):
     return ("; ".join(notes) if notes else "all touched skills rolled back"), bool(notes)
 
 
+def _rollback_safe(snapshots, find_skill, results) -> tuple[str, bool]:
+    """Run a batch rollback so a failure inside the rollback cannot mask the error that caused it."""
+    try:
+        return _rollback(snapshots, find_skill, results)
+    except Exception as exc:  # pragma: no cover - filesystem failure during rollback
+        return f"ROLLBACK FAILED for the batch ({exc})", True
+
+
 _ADVISORY_KEYS = ("lint_warnings", "lint_hint")
 
 
@@ -310,14 +318,25 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
         token = _smt._skill_gate_bypass.set(True)
         try:
             for i, op in enumerate(operations):
-                raw = _smt._skill_manage_from({**op, "name": names[i], "operations": None},
-                                              task_id=task_id, session_id=session_id)
                 try:
+                    raw = _smt._skill_manage_from({**op, "name": names[i], "operations": None},
+                                                  task_id=task_id, session_id=session_id)
                     parsed = json.loads(raw)
-                except Exception:
-                    parsed = {"success": False, "error": "unparseable op result"}
+                except Exception as exc:
+                    # An exception from an op (not just a reported failure) must roll back and
+                    # keep the snapshot too: half-applied plus a deleted snapshot is what made
+                    # a retry double-apply op0 (#151654 R3).
+                    note, rollback_failed = _rollback_safe(snapshots, _smt._find_skill, results)
+                    fail = {
+                        "success": False,
+                        "error": (f"operations[{i}] ({op['action']} on '{names[i]}') raised "
+                                  f"{type(exc).__name__}: {exc} — batch aborted, {note}."),
+                        "failed_index": i, "completed_before_failure": i}
+                    if rollback_failed:
+                        fail["rollback_failed"] = True
+                    return json.dumps(fail, ensure_ascii=False)
                 if not parsed.get("success"):
-                    note, rollback_failed = _rollback(snapshots, _smt._find_skill, results)
+                    note, rollback_failed = _rollback_safe(snapshots, _smt._find_skill, results)
                     fail = {  # key order is wire-visible
                         "success": False,
                         "error": (f"operations[{i}] ({op['action']} on '{names[i]}') failed: "
@@ -328,6 +347,8 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
                     for k, v in parsed.items():
                         if k not in ("success", "error") and v is not None:
                             fail.setdefault(k, v)
+                    if rollback_failed:
+                        fail["rollback_failed"] = True
                     return json.dumps(fail, ensure_ascii=False)
                 entry = {"name": names[i], "action": op["action"],
                          "file_path": op.get("file_path"), "success": True}
@@ -335,6 +356,14 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
                 # compact success row otherwise hides them and the model never sees a finding.
                 entry.update({k: parsed[k] for k in _ADVISORY_KEYS if parsed.get(k) is not None})
                 results.append(entry)
+        except BaseException:
+            # KeyboardInterrupt/SystemExit or anything the per-op guard did not catch: roll
+            # back before unwinding so a retry cannot double-apply.
+            if not rollback_failed:
+                note, rollback_failed = _rollback_safe(snapshots, _smt._find_skill, results)
+                if rollback_failed:
+                    logger.warning("skill batch interrupted, rollback incomplete: %s", note)
+            raise
         finally:
             _smt._skill_gate_bypass.reset(token)
             if rollback_failed:

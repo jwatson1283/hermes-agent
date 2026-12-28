@@ -715,7 +715,12 @@ def _run_write_gate(build_staging):
     if decision.blocked:
         return tool_error(decision.message, success=False)
     payload, gist = build_staging(wa)
-    record = wa.stage_write(wa.SKILLS, payload, summary=gist, origin=wa.current_origin())
+    try:
+        record = wa.stage_write(wa.SKILLS, payload, summary=gist, origin=wa.current_origin())
+    except wa.StagingWriteError as exc:
+        # The gate must not report an id it cannot prove exists; a phantom pending id is
+        # what /skills approve would fail on later (#151654 F9).
+        return tool_error(f"staging failed: {exc}; nothing was staged or approved", success=False)
     return json.dumps({"success": True, "staged": True, "pending_id": record["id"],
                        "gist": gist, "message": decision.message}, ensure_ascii=False)
 
@@ -745,18 +750,64 @@ def _skill_manage_from(payload: dict[str, Any], **extra) -> str:
         **{k: payload.get(k) for k in _FLAT_OP_KEYS}, **extra)
 
 
-def apply_skill_pending(payload: dict[str, Any], origin: str = "foreground") -> str:
-    """Replay a staged skill write, bypassing the gate (the /skills approve handler). A write the
-    background-review fork staged keeps its mandatory scan; only the scan, not the fork's other
-    guards, follows it, since the approving user has not skill_view'd the target."""
+def _apply_skill_payload(payload: dict[str, Any], origin: str) -> str:
+    """Replay a staged skill write with the gate bypassed. A batch envelope goes to the batch
+    applier explicitly — the flat passthrough is a projection of known flat keys and is lossy
+    by construction (#151654 R1), so a batch must never depend on it forwarding ``operations``."""
     from tools.skill_provenance import BACKGROUND_REVIEW
     token = _skill_gate_bypass.set(True)
     bg_token = _replaying_background_write.set(origin == BACKGROUND_REVIEW)
     try:
+        if payload.get("action") == "batch":
+            operations = payload.get("operations")
+            if operations is None:
+                # An envelope with no operations must not fall through to the flat path and
+                # surface as "Skill name is required." / "Unknown action 'batch'."
+                return tool_error("batch payload has no 'operations' array; nothing was applied",
+                                  success=False)
+            return _skill_manage_batch(operations, default_name=payload.get("name") or None,
+                                      task_id=payload.get("task_id"), session_id=payload.get("session_id"))
         return _skill_manage_from(payload)
     finally:
         _replaying_background_write.reset(bg_token)
         _skill_gate_bypass.reset(token)
+
+
+def apply_skill_pending(payload: dict[str, Any], origin: str = "foreground",
+                       pending_id: str | None = None) -> str:
+    """Replay a staged skill write, bypassing the gate (the /skills approve handler). A write the
+    background-review fork staged keeps its mandatory scan; only the scan, not the fork's other
+    guards, follows it, since the approving user has not skill_view'd the target.
+
+    With ``pending_id`` the record is claimed before the first side effect and committed only
+    when the batch fully succeeded: two approvers cannot both apply it, and any failed or
+    interrupted attempt puts the record back so a retry re-runs the whole batch once.
+    """
+    if pending_id is None:
+        return _apply_skill_payload(payload, origin)
+    from approval import write_approval as wa
+    claimed, reason, _ = wa.claim_pending(wa.SKILLS, pending_id, owner=origin)
+    if not claimed:
+        return json.dumps({"success": False,
+                           "error": f"pending skill write '{pending_id}' {reason}; nothing was applied",
+                           "replayed": False}, ensure_ascii=False)
+    try:
+        raw = _apply_skill_payload(payload, origin)
+        result = json.loads(raw) if isinstance(raw, str) else raw
+    except BaseException:
+        wa.release_pending_claim(wa.SKILLS, pending_id)
+        raise
+    if result.get("success"):
+        wa.commit_pending_claim(wa.SKILLS, pending_id)
+    elif result.get("rollback_failed"):
+        # The batch could not restore the skills it touched; keep the claimed record (with its
+        # marker) so a retry cannot stack another apply on top of an unknown partial state.
+        logger.error("skill batch %s could not roll back; leaving the claimed record for manual recovery",
+                     pending_id)
+    else:
+        wa.release_pending_claim(wa.SKILLS, pending_id)
+    # Public contract: always a tool-result JSON string (callers json.loads it).
+    return json.dumps(result, ensure_ascii=False)
 
 
 def _act_patch(a):
