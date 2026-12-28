@@ -124,14 +124,13 @@ async def test_renamed_profile_api_session_survives_repeated_renames(tmp_path, m
         restored = restore_api_session(gamma, 'api-hop')
         live = gamma.sessions[restored.session_id]
         assert (live.source.profile, live.route) == ('gamma', 'agent:gamma:api_server:dm:api-hop')
-        bind_api_session(gamma, 'api-hop', declared_key='hop-key')
         assert declared_api_session(authority_persistence(gamma), 'hop-key') == 'api-hop'
 
 
 @pytest.mark.asyncio
 async def test_missing_api_session_after_rename_raises_not_found(tmp_path, monkeypatch):
     """After a rename, resuming an id that does not exist — and one that lives in another profile —
-    is ``not_found``; the old profile is never falled back to."""
+    is ``not_found``; the old profile is never fallen back to."""
     root, homes = _reserve_homes(tmp_path, monkeypatch, names=('alpha', 'beta'))
     async with _serving(root, homes, homes[1][1]) as alpha:
         authority_persistence(alpha).sessions.create(NewSession(session_id='api-alpha', source='api_server'))
@@ -164,8 +163,7 @@ async def test_refused_rename_to_existing_target_keeps_source_api_session(tmp_pa
     async with _serving(root, homes, homes[1][1]) as alpha:
         authority_persistence(alpha).sessions.create(NewSession(session_id='api-kept', source='api_server'))
         bind_api_session(alpha, 'api-kept', declared_key='kept-key')
-        with patch('hermes_cli.profiles.check_alias_collision', return_value='skip'), \
-             patch('hermes_cli.profiles._live_default_multiplexer', return_value=False):
+        with patch('hermes_cli.profiles._live_default_multiplexer', return_value=False):
             with pytest.raises(FileExistsError):
                 rename_profile('alpha', 'beta')  # beta already exists
 
@@ -174,10 +172,11 @@ async def test_refused_rename_to_existing_target_keeps_source_api_session(tmp_pa
         restored = restore_api_session(alpha, 'api-kept')
         live = alpha.sessions[restored.session_id]
         assert (live.source.profile, live.route) == ('alpha', 'agent:alpha:api_server:dm:api-kept')
-        bind_api_session(alpha, 'api-kept', declared_key='kept-key')
         assert declared_api_session(authority_persistence(alpha), 'kept-key') == 'api-kept'
-        # And no half-made profile appeared under the new name.
-        assert not (root / 'profiles' / 'gamma').exists()
+        # The refused target beta is untouched: it still exists, and alpha still exists with its
+        # session (nothing moved into beta or away from alpha).
+        assert (root / 'profiles' / 'beta').is_dir()
+        assert (root / 'profiles' / 'alpha').is_dir()
 
 
 def test_failed_live_gateway_migration_reports_incomplete(tmp_path, monkeypatch, capsys):

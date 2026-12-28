@@ -2,6 +2,8 @@
 
 A profile is an identity inside a store. The store carries that identity in two shapes: the ``agent:<profile>:`` KEY NAMESPACE on session keys (sessions, gateway routing entries, delivery obligations, topic bindings, the route and entry key of API binding and local creation receipts) and OWNER TAGS on rows (``sessions.profile_name``, ``gateway_heartbeats.profile``, ``delivery_obligations.adapter_profile``, the telegram topic tables' ``profile_name``), plus the ``profile`` field of stored origin payloads (session origins, routing payloads, receipt entries). A receipt's ``profile_id`` is the home that minted it and is never rewritten. Renaming a profile rewrites every shape at once; deleting one purges its bookkeeping. A caller working on several stores (the routing home and the profile home, hermes_cli/profile_identity.py:128, :228; gateway/run_profile_reconcile.py:675-720) opens one handle per store and calls the verb on each.
 
+One key namespace has a reserved form: an empty or ``default`` profile uses ``agent:main``, and a profile literally named ``main`` uses ``agent:main~`` (``~`` is outside the profile-id alphabet, so the marked form can never be another profile's id). The rule lives with the route resolver in :mod:`session_rules.route_entries`; this facade delegates to it so rebuilding the prefix from the name alone cannot drift back to ``agent:main:`` for a profile named ``main``.
+
 Both verbs are one write transaction:
 
 - Names are stripped. An empty name, or a rekey whose stripped names are equal, returns empty counts without touching the store. The built-in ``default`` profile is not refused here; the callers refuse it first.
@@ -27,8 +29,15 @@ __all__ = [
 
 
 def profile_namespace(profile: str) -> str:
-    """The key namespace a profile owns: ``agent:<profile>:`` over the stripped name."""
-    return f"agent:{(profile or '').strip()}:"
+    """The key namespace a profile owns, using the route resolver's reserved rule.
+
+    ``agent:<profile>:`` over the stripped name, except the built-in ``default``/empty name
+    (``agent:main``) and the profile literally named ``main`` (``agent:main~``): the marked form
+    keeps a profile called ``main`` from sharing the default profile's namespace and sessions. The
+    resolver owns the rule, so this facade cannot reintroduce a plain ``agent:main:`` for ``main``.
+    """
+    from session_rules.route_entries import _session_key_namespace
+    return _session_key_namespace((profile or "").strip()) + ":"
 
 
 class ProfileIdentityCollision(Conflict, ValueError):
@@ -74,6 +83,8 @@ class ProfilePurgeCounts:
     delivery_obligations: Optional[int] = None
     telegram_dm_topic_mode: Optional[int] = None
     telegram_dm_topic_bindings: Optional[int] = None
+    api_binding_receipts: Optional[int] = None
+    local_policy_receipts: Optional[int] = None
 
     def as_dict(self) -> dict[str, int]:
         """The count dict: one key per facet the store has."""
@@ -89,5 +100,5 @@ class ProfileIdentityRepository(Protocol):
         ...
 
     def purge_profile(self, profile: str) -> ProfilePurgeCounts:
-        """Settle ``profile``'s identity in one write: delete its routing entries (every routing scope), heartbeat rows, topic-mode rows and topic bindings (owner tag OR key namespace); mark its non-terminal delivery obligations ``abandoned``; never touch session rows. An empty stripped name returns empty counts with no write. Idempotent: a second purge counts zero."""
+        """Settle ``profile``'s identity in one write: delete its routing entries (every routing scope), heartbeat rows, topic-mode rows and topic bindings (owner tag OR key namespace), API binding and local creation receipts under its namespace, mark its non-terminal delivery obligations ``abandoned``; never touch session rows. An empty stripped name returns empty counts with no write. Idempotent: a second purge counts zero."""
         ...

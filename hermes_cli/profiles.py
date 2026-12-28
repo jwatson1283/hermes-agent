@@ -2267,15 +2267,28 @@ def rename_profile(old_name: str, new_name: str) -> Path:
             _maybe_register_gateway_service(old_canon)
             if service_removed:
                 print(f"⚠ The gateway service was removed. Reinstall it with: hermes -p {old_canon} gateway install")
+    # Migrate profile-name-keyed identity (session keys, profile_name, heartbeats, delivery + routing
+    # index) from the old name to the new one. This is the one migration: a live gateway owns it in
+    # its control verb, otherwise this process rewrites the durable stores. It reports the facets
+    # separately (see IdentityMigrationResult), so a partial migration is never printed as success.
     from hermes_cli.profile_identity import _migrate_profile_identity
-    if _migrate_profile_identity(old_canon, new_canon, live_mux):
+    result = _migrate_profile_identity(old_canon, new_canon, live_mux)
+    if result.ok:
         print(f"✓ Renamed {old_dir.name} → {new_dir.name}")
+    elif result.core_ok:
+        # The home moved, so the core identity is already under the new name; only the checkpoint
+        # and Kanban owners did not follow. Say that instead of implying sessions/routing are stale.
+        print(f"⚠ Profile was renamed to {new_dir.name}, but checkpoint/Kanban identity migration "
+              f"failed; sessions and routing are already under {new_dir.name}. "
+              f"Run `hermes profile migrate-identity {old_canon} {new_canon}`.")
     else:
         # The home moved, so success is not true: sessions, routing and API receipts still resolve
         # under the old name and the operator needs to retry the migration.
+        checkpoint_note = ("; checkpoint/Kanban owners may still point at " + old_canon
+                          if not result.checkpoint_ok else "")
         print(f"⚠ Profile moved to {new_dir.name}, but the identity migration is incomplete: "
-              f"sessions, routing and API bindings may still resolve under {old_canon}. "
-              f"Run `hermes profile migrate-identity {old_canon} {new_canon}`.")
+              f"sessions, routing and API bindings may still resolve under {old_canon}"
+              f"{checkpoint_note}. Run `hermes profile migrate-identity {old_canon} {new_canon}`.")
     # 2b. Record the rename so Bot Mode group chats can re-link persisted
     # member descriptors to the new slug (#110200). Best-effort: a metadata
     # write failure must never fail the rename itself.
@@ -2298,13 +2311,7 @@ def rename_profile(old_name: str, new_name: str) -> Path:
     # 5. Update active_profile if it pointed to old name
     _retarget_active_profile(old_canon, new_canon, f"✓ Active profile updated: {new_canon}")
 
-    # 6. Migrate profile-name-keyed session/routing state (session keys, profile_name, heartbeats,
-    # delivery + routing index) from the old name to the new one. A stale ``agent:<old>:*`` routing
-    # key otherwise resolves to a profile that no longer exists on every inbound event.
-    from hermes_cli.profile_identity import _migrate_profile_identity
-    _migrate_profile_identity(old_canon, new_canon, live_mux)
-
-    # 7. Hot-serve the renamed profile now (mirrors create; a missed signal only delays it).
+    # 6. Hot-serve the renamed profile now (mirrors create; a missed signal only delays it).
     if live_mux:
         _notify_multiplexer(new_canon)
     _maybe_register_gateway_service(new_canon)

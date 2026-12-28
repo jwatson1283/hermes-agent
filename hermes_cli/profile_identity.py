@@ -23,7 +23,33 @@ from __future__ import annotations
 
 import contextlib
 import sys
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
+
+
+@dataclass(frozen=True, slots=True)
+class IdentityMigrationResult:
+    """Which facets of a rename's identity migration landed.
+
+    ``core_ok`` covers session/routing/API identity; ``checkpoint_ok`` covers checkpoint project
+    refs and Kanban board owners. They are reported separately because a live gateway can migrate
+    the core while checkpoint work still fails, and the operator message has to name what
+    actually failed instead of implying the core identity is stale.
+    """
+
+    core_ok: bool
+    checkpoint_ok: bool
+    error: Optional[str] = None
+
+    @property
+    def ok(self) -> bool:
+        """True when every applicable identity migrated."""
+        return self.core_ok and self.checkpoint_ok
+
+    def __bool__(self) -> bool:
+        """Truthiness follows ``ok``: an assert-style caller means 'fully migrated', not 'did not raise'."""
+        return self.ok
 
 
 def migrate_profile_identity(old_name: str, new_name: str) -> bool:
@@ -49,7 +75,8 @@ def migrate_profile_identity(old_name: str, new_name: str) -> bool:
         raise ValueError("Identity migration applies to named profiles only.")
     if not get_profile_dir(new_canon).is_dir():
         raise _unknown_profile_error(new_canon)
-    return _migrate_profile_identity(old_canon, new_canon, _live_default_multiplexer())
+    result = _migrate_profile_identity(old_canon, new_canon, _live_default_multiplexer())
+    return result.ok
 
 
 def purge_profile_identity(profile: str) -> bool:
@@ -208,16 +235,20 @@ def _migrate_kanban_board_owners(old_canon: str, new_canon: str) -> bool:
     return True
 
 
-def _migrate_profile_identity(old_canon: str, new_canon: str, live_mux: bool) -> bool:
+def _migrate_profile_identity(
+    old_canon: str, new_canon: str, live_mux: bool
+) -> IdentityMigrationResult:
     """Rekey renamed-profile identity without racing a live gateway's in-memory routing index.
 
-    Returns True when every applicable identity was migrated. Session/routing identity is handled
-    by the gateway's control verb when it owns the live store, otherwise by this process; checkpoint
-    project identity is always durable-only. Never fatal to the rename, which has already happened
-    by this point.
+    Returns which facets migrated: ``core_ok`` for session/routing/API identity (the gateway's
+    control verb when it owns the live store, otherwise this process) and ``checkpoint_ok`` for
+    checkpoint project refs and Kanban board owners (always durable-only). The facets are separate
+    because a live gateway can migrate the core while checkpoint work still fails, and the caller
+    must report what actually failed instead of implying the core identity is stale. Never fatal
+    to the rename, which has already happened by this point.
     """
-    checkpoint_migrated = _migrate_checkpoint_identity(old_canon, new_canon)
-    checkpoint_migrated = _migrate_kanban_board_owners(old_canon, new_canon) and checkpoint_migrated
+    checkpoint_ok = _migrate_checkpoint_identity(old_canon, new_canon)
+    checkpoint_ok = _migrate_kanban_board_owners(old_canon, new_canon) and checkpoint_ok
 
     if live_mux:
         from hermes_constants import get_default_hermes_root
@@ -229,7 +260,7 @@ def _migrate_profile_identity(old_canon: str, new_canon: str, live_mux: bool) ->
             reason = f"{type(exc).__name__}: {exc}"
         else:
             if isinstance(answer, dict) and answer.get("ok") is True:
-                return checkpoint_migrated
+                return IdentityMigrationResult(core_ok=True, checkpoint_ok=checkpoint_ok)
             reason = _control_answer_failure(answer)
             if answer is None and _gateway_accepts_profile_identity_verb(root):
                 reason += (" — the gateway is running but does not implement "
@@ -239,13 +270,13 @@ def _migrate_profile_identity(old_canon: str, new_canon: str, live_mux: bool) ->
             f" ({reason}). Restart the gateway, then run:\n"
             f"    hermes profile migrate-identity {old_canon} {new_canon}",
             file=sys.stderr)
-        return False
+        return IdentityMigrationResult(core_ok=False, checkpoint_ok=checkpoint_ok, error=reason)
 
+    core_ok = True
     from hermes_cli.profiles import get_profile_dir
     from hermes_constants import get_default_hermes_root
     from persistence_assembly import open_persistence, profile_scope, store_exists, store_location
     root = get_default_hermes_root()
-    migrated = checkpoint_migrated
     for scope in (profile_scope(home=root), profile_scope(home=get_profile_dir(new_canon))):
         if not store_exists(scope):
             continue
@@ -254,7 +285,7 @@ def _migrate_profile_identity(old_canon: str, new_canon: str, live_mux: bool) ->
             store = open_persistence(scope)
             store.profile_identity.rekey_profile(old_canon, new_canon)
         except Exception as exc:
-            migrated = False
+            core_ok = False
             print(
                 f"⚠ Profile was renamed, but identity migration failed for {store_location(scope) or scope.profile_dir}: "
                 f"{_store_error_text(exc)}",
@@ -263,7 +294,7 @@ def _migrate_profile_identity(old_canon: str, new_canon: str, live_mux: bool) ->
             if store is not None:
                 with contextlib.suppress(Exception):
                     store.close()
-    return migrated
+    return IdentityMigrationResult(core_ok=core_ok, checkpoint_ok=checkpoint_ok)
 
 
 def _record_profile_rename(new_dir: Path, old_canon: str) -> None:
