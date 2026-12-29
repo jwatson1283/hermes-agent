@@ -17,7 +17,7 @@ category: tools
 requires_hermes: ">=0.20.0"
 docs_url: https://github.com/EricBlack47/hermes-persona-stickers#readme
 version: "1.0.1"
-platforms: [linux, macos, windows]
+platforms: [linux, windows]
 capabilities:
   provides_tools: [generate_persona_sticker]
   provides_hooks: []
