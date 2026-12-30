@@ -13,15 +13,23 @@ should extend the entry path — this test pins the invariant the catalog depend
 from __future__ import annotations
 
 import importlib.util
+import pytest
 from pathlib import Path
 
 import hermes_yaml as yaml
 from hermes_cli import plugin_catalog as pc
 
+pytestmark = pytest.mark.allow_real_home_io
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CATALOG_DIR = REPO_ROOT / "plugin-catalog"
 ENTRY = CATALOG_DIR / "hermes-phone-use.yaml"
-PIN_SHA = "a2fc998c4a23351d8659654d8db3338a05a8b349"
+# The catalog entry is re-pinned to RedWar Studio's fork of hermes-agent, which carries the
+# vendored patched plugin in plugins/hermes-phone-use. Upstream brucexu-eth/hermes-phone-use is
+# still at a2fc998c with WAIT_FOR_PERSON_S = 600, so it is not what the catalog installs.
+FORK_REPO = "https://github.com/jwatson1283/hermes-agent"
+FORK_SHA = "73155a5ba5074f82a0e926e46693caa4521aa4cf"
+CATALOG_SUBDIR = "plugins/hermes-phone-use"
 
 TOOLS = [
     "phone_apps",
@@ -61,11 +69,12 @@ def test_entry_parses_the_pinned_fields():
     entry = _entry()
     assert entry["name"] == "hermes-phone-use"
     assert entry["title"] == "Hermes Phone Use"
-    assert entry["repo"] == "https://github.com/brucexu-eth/hermes-phone-use"
-    assert entry["sha"] == PIN_SHA
+    assert entry["repo"] == FORK_REPO
+    assert entry["sha"] == FORK_SHA
+    assert entry["subdir"] == CATALOG_SUBDIR
     assert entry["version"] == "0.2.0"
     assert entry["requires_hermes"] == ">=0.22.7"
-    assert entry["maintainer"] == "brucexu-eth"
+    assert entry["maintainer"] == "jwatson1283"
     assert entry["tier"] == "community"
     assert entry["category"] == "tools"
 
@@ -109,7 +118,7 @@ def test_entry_loads_through_the_runtime_parser():
     entry = pc.entry_from_mapping(_entry(), "catalog-entry")
     assert entry is not None
     assert entry.name == "hermes-phone-use"
-    assert entry.sha == PIN_SHA
+    assert entry.sha == FORK_SHA
     assert entry.version == "0.2.0"
     assert entry.requires_hermes == ">=0.22.7"
     assert entry.tier == "community"
@@ -124,7 +133,7 @@ def test_catalog_has_exactly_one_entry_for_this_plugin():
     entries = pc.load_catalog(CATALOG_DIR)
     matches = [e for e in entries if e.name == "hermes-phone-use"]
     assert len(matches) == 1
-    assert matches[0].sha == PIN_SHA
+    assert matches[0].sha == FORK_SHA
     assert list(matches[0].capabilities.provides_tools) == TOOLS
 
 
@@ -139,5 +148,5 @@ def test_catalog_names_are_unique():
 def test_get_catalog_entry_returns_the_pinned_entry():
     entry = pc.get_catalog_entry("hermes-phone-use", CATALOG_DIR)
     assert entry is not None
-    assert entry.sha == PIN_SHA
+    assert entry.sha == FORK_SHA
     assert entry.capabilities.provides_tools == TOOLS

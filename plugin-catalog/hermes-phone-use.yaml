@@ -1,9 +1,13 @@
+# The catalog installs the vendored patched build from RedWar Studio's fork of hermes-agent
+# (subdir plugins/hermes-phone-use). Upstream brucexu-eth/hermes-phone-use@a2fc998c is still
+# WAIT_FOR_PERSON_S = 600, so the catalog does not pin it: a fresh install must get the 300s build.
 name: hermes-phone-use
 title: Hermes Phone Use
-repo: https://github.com/brucexu-eth/hermes-phone-use
-sha: a2fc998c4a23351d8659654d8db3338a05a8b349
+repo: https://github.com/jwatson1283/hermes-agent
+sha: 73155a5ba5074f82a0e926e46693caa4521aa4cf
+subdir: plugins/hermes-phone-use
 description: "Operate your real iPhone or Android from any Hermes (for example one on a Linux server) through Pinky on the Mac the phone is connected to. Approvals and hand-offs wait for the person and are announced in chat; screenshots come back as images. Disclosure — talks only to the Pinky URL you set (plain HTTP intended for a private network such as Tailscale), sending PINKY_TOKEN read through Hermes's secret route; Pinky decides which apps the agent may use, gates risky steps behind the person's approval and never lets the agent type passwords or codes; screen text and screenshots reach your model provider like any tool output, and screenshots are saved under $HERMES_HOME/plugin-data/hermes-phone-use/screenshots/; while Pinky waits for an approval the tool posts one line to the chat and waits up to 5 minutes (cron runs return approval_pending at once); no shell commands, no background processes, no telemetry, no self-update."
-maintainer: brucexu-eth
+maintainer: jwatson1283
 tier: community
 category: tools
 requires_hermes: ">=0.22.7"

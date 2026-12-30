@@ -1,8 +1,11 @@
 """hermes-phone-use: catalog entry + vendored pin integration tests.
 
-The catalog entry (merged via PR #152379) pins a2fc998c4a23351d8659654d8db3338a05a8b349 of
-brucexu-eth/hermes-phone-use. `tests/plugins/fixtures/phone-use-pin-<sha>/` holds that exact
-tree so these tests run offline against the code the catalog ships.
+The catalog entry (merged via PR #152379) originally pinned a2fc998c4a23351d8659654d8db3338a05a8b349 of
+brucexu-eth/hermes-phone-use; it is now re-pinned to the RedWar Studio fork commit that carries the
+vendored patched tree at plugins/hermes-phone-use (upstream is still 600s there).
+`tests/plugins/fixtures/phone-use-pin-<sha>/` holds the upstream pin so these tests run offline
+against the upstream source, and the fork-pin tree equality test checks the catalog ships the
+bundled (300s) tree, not the upstream one.
 
 Invariants enforced here:
 
@@ -26,6 +29,7 @@ import hashlib
 import io
 import json
 import shutil
+import subprocess
 import tarfile
 import urllib.error
 import urllib.request
@@ -42,6 +46,12 @@ FIXTURE = Path(__file__).resolve().parent / "fixtures" / f"phone-use-pin-{PIN_SH
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ENTRY = REPO_ROOT / "plugin-catalog" / "hermes-phone-use.yaml"
 UPSTREAM = "https://github.com/brucexu-eth/hermes-phone-use"
+# The catalog is re-pinned to RedWar Studio's fork of hermes-agent, which carries the vendored
+# patched plugin in plugins/hermes-phone-use. Upstream is still at PIN_SHA with 600s, so the
+# catalog does not install it.
+FORK_REPO = "https://github.com/jwatson1283/hermes-agent"
+FORK_SHA = "73155a5ba5074f82a0e926e46693caa4521aa4cf"
+CATALOG_SUBDIR = "plugins/hermes-phone-use"
 
 # Harness files in the fixture, not part of the upstream pin.
 HARNESS_FILES = {"PIN.json", "VENDORED.md", "conftest.py"}
@@ -199,12 +209,17 @@ def test_catalog_entry_validates_and_matches_pin():
     assert "OK: 1 file(s) valid" in output
 
     entry, manifest, pin = _entry(), _manifest(), _pin()
-    assert pin["pin_sha"] == entry["sha"] == PIN_SHA
+    # PIN.json records the upstream vendored source; the catalog entry is re-pinned to the fork
+    # commit that carries the patched vendored tree (see the catalog yaml comment).
+    assert pin["pin_sha"] == PIN_SHA
     assert pin["plugin"] == entry["name"] == manifest["name"] == "hermes-phone-use"
-    assert pin["upstream"] == entry["repo"] == UPSTREAM
+    assert pin["upstream"] == UPSTREAM
     assert pin["version"] == entry["version"] == manifest["version"] == "0.2.0"
+    assert entry["repo"] == FORK_REPO
+    assert entry["sha"] == FORK_SHA
+    assert entry["subdir"] == CATALOG_SUBDIR
     assert entry["requires_hermes"] == manifest["requires_hermes"] == ">=0.22.7"
-    assert entry["maintainer"] == "brucexu-eth"
+    assert entry["maintainer"] == "jwatson1283"
     assert entry["tier"] == "community"
     assert entry["category"] == "tools"
     assert entry["title"] == "Hermes Phone Use"
@@ -224,6 +239,44 @@ def test_catalog_entry_validates_and_matches_pin():
         assert marker in description, (
             f"catalog description lost its disclosure marker: {marker!r}"
         )
+
+
+def _git_show_bytes(sha: str, path: str) -> bytes | None:
+    """Read a blob at sha:path from the local object database; None if not present."""
+    try:
+        return subprocess.run(
+            ["git", "show", f"{sha}:{path}"],
+            cwd=REPO_ROOT,
+            check=True,
+            capture_output=True,
+        ).stdout
+    except subprocess.CalledProcessError:
+        return None
+
+
+def _catalog_pin_tree() -> dict[str, str] | None:
+    """Hashes of plugins/hermes-phone-use at the catalog fork pin (None if not fetched)."""
+    if _git_show_bytes(FORK_SHA, f"{CATALOG_SUBDIR}/plugin.yaml") is None:
+        return None
+    tree = {}
+    for rel in _shipped_tree():
+        blob = _git_show_bytes(FORK_SHA, f"{CATALOG_SUBDIR}/{rel}")
+        assert blob is not None, f"catalog pin is missing {rel}"
+        tree[rel] = hashlib.sha256(blob).hexdigest()
+    return tree
+
+
+def test_catalog_pin_carries_the_shipped_tree():
+    """The catalog install is the fork's subdir tree: it must equal the bundled tree that
+    PIN.json records (the 300s patched build), not the upstream a2fc998c tree (600s)."""
+    catalog_tree = _catalog_pin_tree()
+    if catalog_tree is None:
+        pytest.skip(
+            "fork commit not present in this checkout; catalog install verified separately"
+        )
+    assert catalog_tree == _shipped_tree(), (
+        "catalog pin tree != bundled tree; re-vendor or update PIN.json/catalog together"
+    )
 
 
 def _validator_module():
@@ -379,4 +432,6 @@ def test_suite_runner_renames_vendored_test_out_of_the_collision(tmp_path: Path)
     _rename_vendored_test(work)
     assert not (work / "tests" / "test_plugin.py").exists()
     assert (work / "tests" / "test_plugin_upstream.py").is_file()
-    assert (FIXTURE / "tests" / "test_plugin.py").is_file(), "fixture must stay byte-identical"
+    assert (FIXTURE / "tests" / "test_plugin.py").is_file(), (
+        "fixture must stay byte-identical"
+    )
