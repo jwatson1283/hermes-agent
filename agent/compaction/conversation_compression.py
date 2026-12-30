@@ -123,6 +123,47 @@ COMPACTION_HEARTBEAT_STATUS = CompactionProgressText(
 
 COMPACTION_DONE_STATUS = "✓ Context compaction complete — continuing turn..."
 
+# A non-committing attempt must still retire the phase, but it must not say compaction happened.
+# `ready` is the manual /compress cleanup kind and the one the desktop/TUI clients already clear
+# their compacting phase on (see apps/desktop .../gateway-event/status.ts); it avoids inventing a
+# new status kind.
+NO_COMPRESSION_PERFORMED_STATUS = "No compaction performed — the conversation continues unchanged."
+# A rewrite that survived a later bookkeeping failure did change what the model sees, so it is not
+# a no-op; the session split simply did not confirm.
+IN_MEMORY_REWRITE_STATUS = (
+    "Compaction rewrote the transcript in memory; the session split did not confirm. "
+    "The conversation continues with the compacted context."
+)
+
+
+def _compaction_terminal_edge(
+    lifecycle: CompactionLifecycle | None,
+) -> tuple[str, str]:
+    """Return the (kind, text) terminal edge for an attempt, truthful about what it left behind."""
+    if lifecycle is None or lifecycle.commit_status == "committed":
+        return "compacted", COMPACTION_DONE_STATUS
+    if lifecycle.history_kept:
+        return "compacted", IN_MEMORY_REWRITE_STATUS
+    return "ready", NO_COMPRESSION_PERFORMED_STATUS
+
+
+def _emit_compaction_edge(agent: Any, kind: str, text: str) -> None:
+    """Emit one status edge, falling back to the host's printed status when there is no gateway sink."""
+    status_callback = agent.status_callback if isinstance(agent, NoticeSink) else None
+    if status_callback:
+        with _swallow("status_callback error in compaction completion", exc_info=True):
+            status_callback(kind, text)
+    elif hasattr(agent, "_emit_status"):
+        # CLI hosts without a gateway callback print the clear (the start already went through _emit_status).
+        with _swallow("status error in compaction completion", exc_info=True):
+            agent._emit_status(text)
+
+
+def _emit_compaction_done(agent: Any, lifecycle: CompactionLifecycle | None = None) -> None:
+    """Emit the terminal edge for a started compaction, truthful about what the attempt left behind."""
+    kind, text = _compaction_terminal_edge(lifecycle)
+    _emit_compaction_edge(agent, kind, text)
+
 
 def _strip_marker_for_comparison(msgs: Any) -> Any:
     """Copy ``msgs`` with the ``_db_persisted`` marker removed for no-op comparison.
@@ -167,15 +208,6 @@ def _hard_cancel_event(agent: Any) -> Optional[threading.Event]:
     """The agent's hard-stop event, or None when it has none (an agent built without init)."""
     event = agent._hard_interrupt_requested
     return event if isinstance(event, threading.Event) else None
-
-
-def _emit_compaction_done(agent: Any) -> None:
-    """Emit the structured terminal edge for a started compaction."""
-    status_callback = agent.status_callback if isinstance(agent, NoticeSink) else None
-    if not status_callback:
-        return
-    with _swallow('status_callback error in compaction completion', exc_info=True):
-        status_callback("compacted", COMPACTION_DONE_STATUS)
 
 
 # Every ROUTINE compression status line lives here: suppressed on chat platforms
@@ -1509,7 +1541,9 @@ def _announce_compression_start(
         )
     if status:
         agent._emit_status(status)
-    return CompactionLifecycle(agent, bool(status), deferred=deferred, emit_done=lambda: _emit_compaction_done(agent))
+    return CompactionLifecycle(
+        agent, bool(status), deferred=deferred, emit_done=lambda lifecycle: _emit_compaction_done(agent, lifecycle)
+    )
 
 
 def compress_context(

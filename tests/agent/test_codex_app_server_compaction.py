@@ -5,7 +5,12 @@ import pytest
 
 from agent.codex_runtime import _record_codex_app_server_compaction
 from agent.session_activity import ActivityProvenance
-from agent.compaction.conversation_compression import COMPACTION_DONE_STATUS, COMPACTION_STATUS, compress_context
+from agent.compaction.conversation_compression import (
+    COMPACTION_DONE_STATUS,
+    COMPACTION_STATUS,
+    NO_COMPRESSION_PERFORMED_STATUS,
+    compress_context,
+)
 from agent.transports.codex_app_server_session import TurnResult
 
 
@@ -96,6 +101,14 @@ class DummyAgent:
     def event_callback(self, name, payload):
         self.events.append((name, payload))
 
+    # NoticeSink members the real AIAgent has; the dummy only needs them for the
+    # same protocol check so the terminal edge carries an explicit kind.
+    def _warn_uncompressed_context_overflow(self, *args, **kwargs):
+        pass
+
+    def _clear_context_overflow_warn(self):
+        pass
+
 
 def test_codex_app_server_native_auto_mode_leaves_thread_compaction_to_codex():
     agent = DummyAgent(
@@ -178,6 +191,9 @@ def test_codex_app_server_compression_failure_preserves_bookkeeping():
     assert agent.status_events == [
         ("lifecycle", COMPACTION_STATUS),
         ("warn", "⚠ Codex app-server compaction failed: compact failed"),
+        # The failure retires the announced phase with a non-success clear instead of
+        # leaving Desktop/Mobile compacting until the next stream delta (#179583).
+        ("ready", NO_COMPRESSION_PERFORMED_STATUS),
     ]
 
 

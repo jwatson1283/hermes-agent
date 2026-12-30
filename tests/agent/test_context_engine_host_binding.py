@@ -159,7 +159,7 @@ def test_surviving_history_write_reports_committed_even_when_split_status_aborts
     engine = _ProbeEngine(_SUMMARY)
     agent = SimpleNamespace(context_compressor=engine, session_id="session", platform="cli", _delegate_depth=0,
                             _memory_write_origin="assistant_tool", _parent_session_id=None)
-    lifecycle = CompactionLifecycle(agent, status_emitted=False, deferred=deferred, emit_done=lambda: None)
+    lifecycle = CompactionLifecycle(agent, status_emitted=False, deferred=deferred, emit_done=lambda lifecycle: None)
     lifecycle.engine_attempt = start_engine_attempt(
         agent, _MESSAGES, attempt_id="att-1", trigger="auto", approx_tokens=10_000, focus_topic=None,
     )

@@ -73,7 +73,7 @@ def test_lease_refresher_bounds_interval_and_failure_threshold(ttl: float, refre
 def test_lease_release_holder_only_is_idempotent(calls: int):
     db = _FakeDb()
     agent = SimpleNamespace(_active_compression_lock_holder="holder-1")
-    lifecycle = CompactionLifecycle(agent, False, deferred=False, emit_done=lambda: None)
+    lifecycle = CompactionLifecycle(agent, False, deferred=False, emit_done=lambda lifecycle: None)
     lease = _CompressionLease(
         agent, db=db, sid="sess-1", ttl=300.0, refresh_interval=None, commit_fence=None, lifecycle=lifecycle
     )

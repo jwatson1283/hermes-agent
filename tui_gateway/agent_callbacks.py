@@ -119,9 +119,10 @@ def _agent_status_update(sid: str, kind: str, text: str | None = None) -> None:
     if not _agent_presentation_enabled(sid, diagnostic=is_warning_status(kind, text if text is not None else kind)):
         return
     out_kind = compaction_status_kind(kind, text)
-    # A pinned manual /compress closes with its own typed edge (outcome included); the engine's untyped one would
-    # reach viewers first and settle a rejected attempt as a success.
-    if out_kind == "compacted" and (_sessions.get(sid) or {}).get(MANUAL_EDGES_OWNER_KEY):  # ty: ignore[unresolved-reference]  # bound by server.py
+    # A pinned manual /compress closes with its own typed edge (outcome included); the engine's untyped
+    # one would reach viewers first and settle a rejected attempt as a success. The engine's
+    # non-success "ready" clear is likewise redundant while the manual owner is active.
+    if out_kind in {"compacted", "ready"} and (_sessions.get(sid) or {}).get(MANUAL_EDGES_OWNER_KEY):  # ty: ignore[unresolved-reference]  # bound by server.py
         return
     _status_update(sid, out_kind, None if text is None else str(text))
 

@@ -1036,8 +1036,9 @@ def _compress_context_via_codex_app_server(
     from agent.compaction.ui.telemetry import _emit_bypassed_attempt_telemetry
     from agent.context_engine import ContextEngine  # the pre-package flat module defines it too
     from agent.compaction.conversation_compression import (
-        COMPACTION_STATUS, _CompressionActivityHeartbeat, _emit_compaction_done, _existing_system_prompt,
-        _reset_read_dedup_caches, _swallow,
+        COMPACTION_STATUS, NO_COMPRESSION_PERFORMED_STATUS, _CompressionActivityHeartbeat,
+        _emit_compaction_done, _emit_compaction_edge, _existing_system_prompt, _reset_read_dedup_caches,
+        _swallow,
     )
     from agent.session_activity import compaction_persists_session_activity
 
@@ -1095,6 +1096,9 @@ def _compress_context_via_codex_app_server(
     if failed:
         with contextlib.suppress(Exception):
             agent._emit_warning(f"⚠ Codex app-server compaction failed: {result.error}")
+        # Retire the announced phase with a non-success clear: the failure return above would
+        # otherwise leave Desktop/Mobile stuck on "Compacting context" until the next stream delta.
+        _emit_compaction_edge(agent, "ready", NO_COMPRESSION_PERFORMED_STATUS)
         # The transcript is returned unchanged, so the session is still over
         # threshold. Without a brake the next turn retries immediately.
         _record_codex_compaction_failure(agent, str(result.error or "compaction interrupted"))
@@ -1115,7 +1119,6 @@ def _compress_context_via_codex_app_server(
     )
     existing_prompt = _existing_system_prompt(agent, system_message)
     _record("committed", None, method="provider")
-    # Terminal edge only on success — failure/interrupt paths above return
-    # without it, matching the main compress_context() gating.
+    # Success emits the completion edge; the failure/interrupt path above emits a non-success "ready" clear.
     _emit_compaction_done(agent)
     return messages, existing_prompt

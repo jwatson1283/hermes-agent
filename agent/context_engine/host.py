@@ -260,11 +260,13 @@ class DeferredEngineNotice:
 
 class CompactionLifecycle:
     """Owns the one-shot terminal edge of the compaction status lifecycle and of the engine's attempt.
-    ``commit_status`` is rebound to "committed" only on success and read at ``complete()`` time, so abort
-    paths keep the terminal edge suppressed."""
+    ``commit_status`` is rebound to "committed" only on success and read at ``complete()`` time.
+    A started attempt always retires its phase on the way out (commit → success edge, abort →
+    non-success clear) so clients never sit on "Compacting context" until the next stream delta;
+    the emitter chooses a truthful edge from ``commit_status``/``history_kept``."""
 
     def __init__(self, agent: EngineOwner, status_emitted: bool, *, deferred: bool,
-                 emit_done: Callable[[], None]) -> None:
+                 emit_done: Callable[["CompactionLifecycle"], None]) -> None:
         self._agent = agent
         self._emit_done = emit_done
         self.status_emitted = status_emitted
@@ -293,8 +295,10 @@ class CompactionLifecycle:
             return
         self._done_emitted = True
         self._end_engine_attempt()
-        # Suppressed start → no terminal edge. Non-compacting aborts (lock contender,
-        # cancelled fence) opt in via force_terminal so clients can retire their phase.
-        # Failure warnings go through _emit_warning and are never suppressed here.
-        if self.status_emitted and (self.commit_status == "committed" or force_terminal):
-            self._emit_done()
+        # A started attempt always retires its phase. The emitter picks a truthful edge: a commit
+        # gets the success text, a refused/aborted attempt gets a non-success clear. Suppressing the
+        # edge left Desktop/Mobile showing "Compacting context" until the next stream delta
+        # (#179583). force_terminal is kept for call-site compatibility; announced attempts now
+        # retire on every exit, so it no longer gates the edge.
+        if self.status_emitted:
+            self._emit_done(self)
