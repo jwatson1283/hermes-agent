@@ -1124,7 +1124,12 @@ def _resolve_direct_alias_runtime(requested_provider: str, explicit_api_key: Opt
     # custom_providers entry gets its api_key from the pool instead of env fallbacks. An explicit
     # launch key still wins over the pool (R2-M1).
     explicit_key = (explicit_api_key or "").strip()
-    pool_result = None if rp.has_usable_secret(explicit_key) else rp._try_resolve_from_custom_pool(base_url, "custom", None)
+    # The configured wire applies to this route, so read it before the pool branch: the pool returns
+    # early and would otherwise fall back to URL detection, which misses loopback/Anthropic-compatible
+    # hosts (#180500). An invalid value yields None and still falls back to URL detection.
+    model_cfg = rp._get_model_config()
+    api_mode = rp._configured_api_mode("custom", model_cfg)
+    pool_result = None if rp.has_usable_secret(explicit_key) else rp._try_resolve_from_custom_pool(base_url, "custom", api_mode)
     if pool_result:
         pool_result["source"] = "direct-alias"
         return pool_result
@@ -1135,14 +1140,13 @@ def _resolve_direct_alias_runtime(requested_provider: str, explicit_api_key: Opt
     # A ``providers:`` entry that owns the URL and declares a credential supplies it instead of
     # the host-gated env keys (on the entry's built-in's host those are another account's).
     declared, entry_key = _owning_entry_credential(rp, base_url)
-    model_cfg = rp._get_model_config()
     own_block = _is_model_base_url(model_cfg, base_url) and _clean(model_cfg.get("provider")).lower() == "custom"
     model_literal = _clean(model_cfg.get("api_key") or model_cfg.get("api")) if own_block else ""
     candidates = [(explicit_api_key or "").strip(), "" if "${" in model_literal else model_literal,
                   _model_cfg_key_env_for(model_cfg, base_url),
                   *([] if declared else rp._host_gated_env_key_candidates(base_url, ollama=True))]
     api_key = next((c for c in candidates if rp.has_usable_secret(c)), "") or entry_key
-    return _custom_runtime(rp, base_url, api_key, None, source="direct-alias", requested_provider=requested_provider)
+    return _custom_runtime(rp, base_url, api_key, api_mode, source="direct-alias", requested_provider=requested_provider)
 
 
 def _opencode_family_for_custom(requested_provider: str, base_url: str) -> Optional[str]:

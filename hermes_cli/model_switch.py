@@ -1140,6 +1140,21 @@ def _config_declares_model(
     return False
 
 
+def _direct_alias_api_mode(st: _Switch, resolved_runtime: dict) -> str:
+    """Wire for a direct-alias endpoint, replacing URL detection (#180500).
+
+    The configured ``model.api_mode`` wins (validated, provider-guarded so a mode recorded for
+    another provider isn't inherited); then the mode the resolver just computed for this exact
+    endpoint; then detection. Detection alone falls back to ``chat_completions`` for loopback /
+    Anthropic-compatible hosts, which are neither built-in transports nor recognizable URLs, so an
+    explicit mode must not be lost when the endpoint is applied by ``/model``.
+    """
+    from hermes_cli.runtime_provider import _configured_api_mode, _get_model_config
+    return (_configured_api_mode(st.target_provider, _get_model_config())
+            or resolved_runtime.get("api_mode", "")
+            or determine_api_mode(st.target_provider, st.base_url))
+
+
 def _apply_direct_alias_endpoint(st: _Switch, da: DirectAlias) -> None:
     """Route a direct alias to its own base_url and decide its credential (mutates ``st``).
 
@@ -1152,6 +1167,7 @@ def _apply_direct_alias_endpoint(st: _Switch, da: DirectAlias) -> None:
     from hermes_cli.runtime_provider import resolve_runtime_provider
     alias_key = direct_alias_api_key(da)
     same_host = _may_reuse_session_credential(st.base_url, da.base_url)
+    alias_runtime: dict = {}
     if alias_key:
         st.base_url, st.api_key = da.base_url, alias_key
     elif st.api_key and st.api_key != "no-key-required" and same_host:
@@ -1185,7 +1201,10 @@ def _apply_direct_alias_endpoint(st: _Switch, da: DirectAlias) -> None:
             # Different origin, or no configured root to safely associate the headers with.
             st.validation_headers, st.suppress_ollama_headers, st.api_key = {}, True, "no-key-required"
     st.api_key = st.api_key or "no-key-required"
-    st.api_mode = ""  # clear so determine_api_mode re-detects from URL
+    # Wire for the endpoint (see #180500): the configured api_mode, else what the resolver just
+    # resolved for this exact URL, else detection. Clearing and re-detecting alone would drop an
+    # explicit anthropic_messages on a loopback/Anthropic-compatible host.
+    st.api_mode = _direct_alias_api_mode(st, alias_runtime)
 
 
 def _moa_default_preset() -> str:
