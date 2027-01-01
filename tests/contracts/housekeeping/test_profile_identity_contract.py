@@ -56,6 +56,16 @@ def keys_of(backend, scope: ProfileScope, profile: str, tag: str, *, owner: str 
     }
 
 
+def test_profile_namespace_uses_the_resolver_reserved_main_form():
+    """Contract: the facade mirrors the route resolver, so a profile literally named ``main`` owns
+    the marked ``agent:main~:`` namespace, never the default's ``agent:main:``; whitespace is trimmed
+    and the empty/default name is the default namespace. The facade must not reintroduce Gap A."""
+    assert profile_namespace("main") == "agent:main~:"
+    assert profile_namespace(" default ") == "agent:main:"
+    assert profile_namespace("") == "agent:main:"
+    assert profile_namespace(f" {NEW} ") == "agent:beta:"
+
+
 def test_rekey_moves_every_facet_and_counts_them(backend, scope_a):
     store_a = backend.open(scope_a)
     seed_profile(backend, scope_a, OLD, "t1")

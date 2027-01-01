@@ -2,6 +2,8 @@
 
 A profile is an identity inside a store. The store carries that identity in two shapes: the ``agent:<profile>:`` KEY NAMESPACE on session keys (sessions, gateway routing entries, delivery obligations, topic bindings, the route and entry key of API binding and local creation receipts) and OWNER TAGS on rows (``sessions.profile_name``, ``gateway_heartbeats.profile``, ``delivery_obligations.adapter_profile``, the telegram topic tables' ``profile_name``), plus the ``profile`` field of stored origin payloads (session origins, routing payloads, receipt entries). A receipt's ``profile_id`` is the home that minted it and is never rewritten. Renaming a profile rewrites every shape at once; deleting one purges its bookkeeping. A caller working on several stores (the routing home and the profile home, hermes_cli/profile_identity.py:128, :228; gateway/run_profile_reconcile.py:675-720) opens one handle per store and calls the verb on each.
 
+One key namespace has a reserved form: an empty or ``default`` profile uses ``agent:main``, and a profile literally named ``main`` uses ``agent:main~`` (``~`` is outside the profile-id alphabet, so the marked form can never be another profile's id). The rule lives with the route resolver in :mod:`session_rules.route_entries`; this facade delegates to it so rebuilding the prefix from the name alone cannot drift back to ``agent:main:`` for a profile named ``main``.
+
 Both verbs are one write transaction:
 
 - Names are stripped. An empty name, or a rekey whose stripped names are equal, returns empty counts without touching the store. The built-in ``default`` profile is not refused here; the callers refuse it first.
@@ -46,10 +48,14 @@ def rehome_text(text: str, pairs: list[tuple[str, str]]) -> str:
 
 
 def profile_namespace(profile: str) -> str:
-    """The key namespace a profile owns, as the gateway writes it (``gateway.session._session_key_namespace``
-    plus ``:``) over the stripped name: ``agent:main:`` for ``default``, ``agent:main~:`` for a profile
-    named ``main``, else ``agent:<profile>:``."""
-    from gateway.session import _session_key_namespace
+    """The key namespace a profile owns, using the route resolver's reserved rule.
+
+    ``agent:<profile>:`` over the stripped name, except the built-in ``default``/empty name
+    (``agent:main``) and the profile literally named ``main`` (``agent:main~``): the marked form
+    keeps a profile called ``main`` from sharing the default profile's namespace and sessions. The
+    resolver owns the rule, so this facade cannot reintroduce a plain ``agent:main:`` for ``main``.
+    """
+    from session_rules.route_entries import _session_key_namespace
     return _session_key_namespace((profile or "").strip()) + ":"
 
 
@@ -96,6 +102,8 @@ class ProfilePurgeCounts:
     delivery_obligations: Optional[int] = None
     telegram_dm_topic_mode: Optional[int] = None
     telegram_dm_topic_bindings: Optional[int] = None
+    api_binding_receipts: Optional[int] = None
+    local_policy_receipts: Optional[int] = None
 
     def as_dict(self) -> dict[str, int]:
         """The count dict: one key per facet the store has."""
@@ -110,10 +118,6 @@ class ProfileIdentityRepository(Protocol):
         """Rewrite ``old_name``'s identity to ``new_name`` in one write: owner tags (sessions, heartbeats, delivery obligations, topic tables), the ``agent:<old>:`` namespace on session keys (sessions, delivery obligations, topic bindings, routing entries with the payload's ``session_key``), and the ``profile`` field of session origins and routing payload origins. API binding and local creation receipts move too, each counted once when it changed: the top-level ``route`` and ``entry['session_key']`` leave the old namespace, ``entry['origin']['profile']`` names the new profile, and ``profile_id``, the ids and the lineage stay as stored; a receipt that does not decode as an object is left alone. Both receipt counts are present whenever the names are valid. Empty or equal stripped names return empty counts with no write. A collision raises ``ProfileIdentityCollision`` before anything is written. Idempotent: a repeated rename counts zero."""
         ...
 
-    def rehome_paths(self, prefixes: Mapping[str, str], homes: Optional[Mapping[str, str]] = None) -> int:
-        """Rewrite what the profile's store says about where it lives, after its home moved (a copy to another machine), in one write. Every occurrence of each ``old`` prefix of *prefixes* becomes its ``new`` prefix in every stored copy of a message (its content and the ``api_content`` the model replays), in the form it is stored: structured (list/dict) content is decoded, its strings rewritten and re-encoded, so a Windows or non-ASCII path escaped inside JSON matches too. Each ``old`` home of *homes* stamped in a frozen config credential reference (its ``home`` and ``profile``) becomes its ``new`` home. Literal, case-sensitive replacement; a pair whose sides are empty or equal is skipped. Returns the number of message rows and receipts changed. Idempotent once no ``old`` remains."""
-        ...
-
-    def purge_profile(self, profile: str, *, routes_only: bool = False) -> ProfilePurgeCounts:
-        """Settle ``profile``'s identity in one write: delete its routing entries (every routing scope), heartbeat rows, topic-mode rows and topic bindings (owner tag OR key namespace); mark its non-terminal delivery obligations ``abandoned``; never touch session rows. *routes_only*: only the routing entries and topic rows (what a rekey onto ``profile`` would collide with), never heartbeats or obligations, whose ``profile`` names the transport and can be another agent's. An empty stripped name returns empty counts with no write. Idempotent: a second purge counts zero."""
+    def purge_profile(self, profile: str) -> ProfilePurgeCounts:
+        """Settle ``profile``'s identity in one write: delete its routing entries (every routing scope), heartbeat rows, topic-mode rows and topic bindings (owner tag OR key namespace), API binding and local creation receipts under its namespace, mark its non-terminal delivery obligations ``abandoned``; never touch session rows. An empty stripped name returns empty counts with no write. Idempotent: a second purge counts zero."""
         ...

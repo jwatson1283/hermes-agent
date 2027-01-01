@@ -11,8 +11,18 @@ import time
 
 import pytest
 
+from persistence.sqlite.conversation._store.local import API_BINDING_PREFIX, POLICY_PREFIX
 from persistence.sqlite.conversation._store.sessions import create_session
 from persistence.sqlite.gateway._delivery_ledger import _ensure_obligations_table
+
+
+def _session_receipt(name, sid, platform, **extra):
+    """A session receipt minted by profile *name* for *sid*: its route and entry key sit in the
+    ``agent:<name>:`` namespace, its origin names the profile."""
+    route = f"agent:{name}:{platform}:dm:{sid}"
+    return {"profile_id": f"/homes/{name}", "session_id": sid, "route": route, **extra,
+            "entry": {"session_id": sid, "session_key": route,
+                      "origin": {"platform": platform, "chat_id": sid, "profile": name}}}
 
 
 @pytest.fixture
@@ -112,6 +122,53 @@ class TestPurgeProfileState:
             ("be-keep",))["profile"] == "keepme"
         assert db._read_one(
             "SELECT COUNT(*) AS n FROM gateway_heartbeats WHERE profile = ?", ("gone",))["n"] == 0
+
+    def test_purge_removes_the_main_tilde_namespace_and_leaves_plain_main(self, db, store):
+        """A profile literally named main owns ``agent:main~:``, not the default's ``agent:main:``;
+        purging it must not delete the default profile's plain rows (the main-namespace regression)."""
+        store.routing.upsert_routing_entry(
+            "agent:main~:feishu:dm:chatA",
+            json.dumps({"session_key": "agent:main~:feishu:dm:chatA"}),
+            routing_scope="/root/sessions")
+        store.routing.upsert_routing_entry(
+            "agent:main:feishu:dm:keep",
+            json.dumps({"session_key": "agent:main:feishu:dm:keep"}),
+            routing_scope="/root/sessions")
+        store.maintenance.register_backend_heartbeat(
+            backend_id="be-main", pid=1, started_at=time.time(), profile="main", host="h")
+        store.maintenance.register_backend_heartbeat(
+            backend_id="be-default", pid=2, started_at=time.time(), profile="default", host="h")
+
+        counts = _purge(store, "main")
+
+        assert counts["gateway_routing"] == 1
+        assert counts["gateway_heartbeats"] == 1
+        routing = store.routing.load_routing_entries(routing_scope="/root/sessions")
+        assert "agent:main~:feishu:dm:chatA" not in routing
+        assert "agent:main:feishu:dm:keep" in routing
+        assert db._read_one(
+            "SELECT COUNT(*) AS n FROM gateway_heartbeats WHERE profile = 'main'")["n"] == 0
+        assert db._read_one(
+            "SELECT profile FROM gateway_heartbeats WHERE backend_id = 'be-default'"
+        )["profile"] == "default"
+
+    def test_purge_removes_session_receipts_a_rekey_would_move(self, db, store):
+        """A purge deletes the API binding and local receipt rows the rekey would move, so no receipt
+        keeps resolving a session id under the deleted profile; another profile's receipt stays."""
+        bound = _session_receipt("gone", "sess_gone", "api_server")
+        keeper = _session_receipt("keepme", "sess_keep", "api_server")
+        local = _session_receipt("gone", "local_gone", "local")
+        db.set_meta(API_BINDING_PREFIX + "sess_gone", json.dumps(bound))
+        db.set_meta(API_BINDING_PREFIX + "sess_keep", json.dumps(keeper))
+        db.set_meta(POLICY_PREFIX + "local_gone", json.dumps(local))
+
+        counts = _purge(store, "gone")
+
+        assert db.get_meta(API_BINDING_PREFIX + "sess_gone") is None
+        assert db.get_meta(POLICY_PREFIX + "local_gone") is None
+        assert json.loads(db.get_meta(API_BINDING_PREFIX + "sess_keep")) == keeper
+        assert counts["api_binding_receipts"] == 1
+        assert counts["local_policy_receipts"] == 1
 
     def test_abandons_pending_deliveries_instead_of_deleting_them(self, db, store):
         """A pending obligation is delivery state, not identity: terminalize it, never drop it."""

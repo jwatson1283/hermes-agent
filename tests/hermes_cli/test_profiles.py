@@ -1226,6 +1226,46 @@ class TestRenameProfile:
         assert verb.call_args.args[1:] == ("oldname", "newname")
         open_store.assert_not_called()
 
+    def test_rename_under_live_gateway_reports_a_clean_success(self, profile_env, capsys):
+        """A live gateway that migrates everything prints the clean rename and one verb call — no
+        contradictory warning, and no second migration attempt."""
+        create_profile("oldname", no_alias=True)
+
+        with patch("hermes_cli.profiles.check_alias_collision", return_value="skip"), \
+             patch("hermes_cli.profiles._live_default_multiplexer", return_value=True), \
+             patch("hermes_cli.profiles._notify_multiplexer"), \
+             patch("gateway.control_socket.migrate_gateway_profile_identity",
+                   return_value={"ok": True, "rekeyed": 1, "db": {}}) as verb:
+            rename_profile("oldname", "newname")
+
+        assert verb.call_count == 1
+        out = capsys.readouterr().out
+        assert "✓ Renamed oldname → newname" in out
+        # The alias-collision skip note is unrelated; no migration warning may accompany the success.
+        assert "incomplete" not in out
+        assert "live gateway" not in out
+
+    def test_rename_under_live_gateway_reports_checkpoint_only_failure(self, profile_env, capsys):
+        """A live gateway that migrates the core while checkpoint work still fails must say the
+        checkpoint/Kanban migration failed — not that sessions, routing or API bindings are stale."""
+        create_profile("oldname", no_alias=True)
+
+        with patch("hermes_cli.profiles.check_alias_collision", return_value="skip"), \
+             patch("hermes_cli.profiles._live_default_multiplexer", return_value=True), \
+             patch("hermes_cli.profiles._notify_multiplexer"), \
+             patch("hermes_cli.profile_identity._migrate_checkpoint_identity", return_value=False), \
+             patch("gateway.control_socket.migrate_gateway_profile_identity",
+                   return_value={"ok": True, "rekeyed": 1, "db": {}}) as verb:
+            rename_profile("oldname", "newname")
+
+        assert verb.call_count == 1
+        captured = capsys.readouterr()
+        out = captured.out + captured.err
+        assert "✓ Renamed" not in out
+        assert "checkpoint/Kanban identity migration failed" in out
+        assert "sessions and routing are already under newname" in out
+        assert "sessions, routing and API bindings may still resolve" not in out
+
 
 
     def test_migrate_identity_command_repairs_a_failed_live_migration(self, profile_env, capsys):

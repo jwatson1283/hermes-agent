@@ -31,7 +31,8 @@ def _disk_io_error(*_args):
 def test_rename_warning_names_the_sqlite_error(root, monkeypatch, capsys):
     monkeypatch.setattr(SQLiteProfileIdentityRepository, "rekey_profile", _disk_io_error)
 
-    assert _migrate_profile_identity("old", "new", False) is False
+    # The private helper returns a structured result (N3); the warning text is the contract.
+    assert _migrate_profile_identity("old", "new", False).ok is False
     assert (f"identity migration failed for {root / 'state.db'}: OperationalError: disk I/O error"
             in capsys.readouterr().err)
 
@@ -50,6 +51,6 @@ def test_rename_collision_warning_names_value_error(root, capsys):
         for key in ("agent:old:feishu:dm:chatA", "agent:new:feishu:dm:chatA"):
             store.routing.upsert_routing_entry(key, json.dumps({"session_key": key}), routing_scope=scope)
 
-    assert _migrate_profile_identity("old", "new", False) is False
+    assert _migrate_profile_identity("old", "new", False).ok is False
     assert (f"identity migration failed for {root / 'state.db'}: ValueError: profile routing collision in scope"
             in capsys.readouterr().err)

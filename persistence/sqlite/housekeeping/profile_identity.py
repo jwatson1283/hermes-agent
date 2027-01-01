@@ -41,12 +41,21 @@ def _optional_table_columns(conn) -> dict[str, set[str]]:
     }
 
 
+def _namespace(profile: str) -> str:
+    """The session-key namespace *profile* owns, with the same rule route generation uses:
+    a profile literally named ``main`` lives in ``agent:main~:`` (``~`` is outside the profile-id
+    alphabet, so the marked form can never collide with a real profile id). Deriving it from the
+    same resolver keeps a rename from leaving ``agent:main~:`` rows behind."""
+    from session_rules.route_entries import _session_key_namespace
+    return _session_key_namespace(profile) + ":"
+
+
 def _moved_key(key: object, old: str, new: str) -> Optional[str]:
-    """*key* moved from *old*'s session-key namespace to *new*'s (:func:`profile_namespace`), or None
-    when it is not a string in that namespace."""
-    old_ns = profile_namespace(old)
+    """*key* moved from the profile's session-key namespace to *new*'s, or None when it is not a
+    string in that namespace."""
+    old_ns, new_ns = _namespace(old), _namespace(new)
     if isinstance(key, str) and key.startswith(old_ns):
-        return profile_namespace(new) + key[len(old_ns):]
+        return new_ns + key[len(old_ns):]
     return None
 
 
@@ -79,6 +88,32 @@ def _rebind_config_reference(payload: dict, homes: tuple[str, str]) -> bool:
         return False
     policy["config_secret_ref"] = PREFIX + json.dumps(dict(source, home=homes[1], profile=homes[1]), sort_keys=True)
     return True
+
+
+def _purge_session_receipts(conn, prefix: str, ns: str) -> int:
+    """Delete the session receipts under *prefix* that belong to *ns*; returns how many.
+
+    A rename rewrites a receipt's route and entry key, so a deletion has to remove the same rows
+    instead of leaving a receipt that resolves a session id under a profile that no longer exists.
+    Only the profile's namespace is matched, so a receipt minted elsewhere is left alone.
+    """
+    deleted = 0
+    rows = conn.execute("SELECT key, value FROM state_meta WHERE key GLOB ?", (prefix + "*",)).fetchall()
+    for key, raw in rows:
+        if (payload := _receipt(raw)) is None:
+            continue
+        entry = payload.get("entry")
+        if _key_in_ns(payload.get("route"), ns) or (
+            isinstance(entry, dict) and _key_in_ns(entry.get("session_key"), ns)
+        ):
+            conn.execute("DELETE FROM state_meta WHERE key=?", (key,))
+            deleted += 1
+    return deleted
+
+
+def _key_in_ns(value: object, ns: str) -> bool:
+    """*value* starts with the profile namespace *ns*; None/foreign keys do not."""
+    return isinstance(value, str) and value.startswith(ns)
 
 
 def _rekey_session_receipts(conn, prefix: str, old: str, new: str, homes: Optional[tuple[str, str]] = None) -> int:
@@ -198,7 +233,7 @@ class SQLiteProfileIdentityRepository:
         counts: dict[str, int] = {}
         if not old or not new or old == new:
             return ProfileRekeyCounts()
-        old_ns, new_ns = profile_namespace(old), profile_namespace(new)
+        old_ns, new_ns = _namespace(old), _namespace(new)
         ns_len = len(old_ns)
 
         def _do(conn):
@@ -307,8 +342,7 @@ class SQLiteProfileIdentityRepository:
         counts: dict[str, int] = {}
         if not name:
             return ProfilePurgeCounts()
-        ns = profile_namespace(name)
-        ns_len = len(ns)
+        ns, ns_len = _namespace(name), len(_namespace(name))
 
         def _do(conn):
             existing = {row[0] for row in conn.execute(
@@ -348,6 +382,11 @@ class SQLiteProfileIdentityRepository:
                 counts["telegram_dm_topic_bindings"] = conn.execute(
                     "DELETE FROM telegram_dm_topic_bindings "
                     f"WHERE {by_profile}substr(session_key, 1, ?) = ?", params).rowcount
+            if "state_meta" in existing:
+                # A rekey moves these receipts with the name; a purge must delete them rather than
+                # leave a receipt resolving a session id under a profile that no longer exists.
+                counts["api_binding_receipts"] = _purge_session_receipts(conn, API_BINDING_PREFIX, ns)
+                counts["local_policy_receipts"] = _purge_session_receipts(conn, POLICY_PREFIX, ns)
 
         with translated():
             self._store.holder()._execute_write(_do)
